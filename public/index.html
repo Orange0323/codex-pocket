@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0b0b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Codex Pocket">
+  <meta name="referrer" content="same-origin">
+  <title>Pocket · 你的远程工作台</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/pocket-icon-180.png">
+  <link rel="stylesheet" href="/styles.css?v=controls-20261214">
+  <script src="/app.js?v=performance-20261115" type="module"></script>
+</head>
+<body>
+  <section id="login-view" class="login-view" hidden>
+    <div class="login-decoration" aria-hidden="true"><span></span><span></span><span></span></div>
+    <form id="login-form" class="login-card">
+      <div class="brand-mark" aria-hidden="true">p.</div>
+      <p class="eyebrow">YOUR PERSONAL WORKSPACE</p>
+      <h1>把工作台，带在身边。</h1>
+      <p class="login-copy">连接家里的 Codex，随时接着做。<br>使用家里电脑生成的访问密码登录。</p>
+      <label for="password">访问密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="输入你的访问密码">
+      <p id="login-error" class="inline-error" role="alert" hidden></p>
+      <button id="login-submit" class="button primary" type="submit">进入工作台 <span aria-hidden="true">↗</span></button>
+      <p class="login-footnote">登录后 6 小时内无需重复输入密码<br>同步本机 Codex 历史，接着家里的任务聊</p>
+    </form>
+  </section>
+
+  <div id="app-view" class="app-shell" hidden>
+    <button id="sidebar-scrim" class="sidebar-scrim" aria-label="关闭会话列表" hidden></button>
+    <aside id="sidebar" class="sidebar" aria-label="会话导航">
+      <div class="sidebar-heading"><a class="wordmark" href="/" aria-label="Pocket 首页"><span class="brand-mark small" aria-hidden="true">p.</span><span>Pocket<span class="wordmark-sub">个人工作台</span></span></a><button id="sidebar-close" class="icon-button mobile-menu" type="button" aria-label="关闭会话列表">×</button></div>
+      <div class="thread-modes" role="group" aria-label="工作台模式"><button id="codex-view-mode" type="button" aria-pressed="true">Codex</button><button id="chat-view-mode" type="button" aria-pressed="false">聊天</button></div>
+      <button id="new-thread" class="button new-thread"><span aria-hidden="true">＋</span> <span id="new-thread-label">新建会话</span> <span class="shortcut" aria-hidden="true">N</span></button>
+      <label class="search-wrap"><span class="sr-only">搜索会话</span><span aria-hidden="true">⌕</span><input id="thread-search" type="search" placeholder="搜索会话" autocomplete="off"></label>
+      <div class="history-filters"><select id="history-filter" aria-label="会话来源"><option value="all">全部会话</option><option value="desktop">桌面历史</option><option value="web">网页会话</option><option value="archived">已归档</option></select><button id="sync-history" class="text-button" type="button">同步历史</button></div><select id="history-workspace" class="history-workspace" aria-label="筛选会话工作区"><option value="">所有工作区</option></select><p id="history-status" class="history-status" role="status"></p>
+      <div class="section-caption"><span>你的会话</span><span id="thread-count">0</span></div>
+      <nav id="thread-list" class="thread-list" aria-label="会话列表"></nav>
+      <button id="workspaces-button" class="network-button workspaces-button" type="button"><span class="network-icon" aria-hidden="true">▱</span><span class="network-button-copy"><strong>工作区</strong><small id="workspaces-sidebar-status">家里电脑上的项目</small></span><span id="workspaces-count" class="workspace-count-badge">0</span></button>
+      <button id="network-button" class="network-button" type="button"><span class="network-icon" aria-hidden="true">◎</span><span class="network-button-copy"><strong>网络与节点</strong><small id="network-sidebar-status">模型请求出口</small></span><span class="network-chevron" aria-hidden="true">›</span></button>
+      <div class="sidebar-footer"><div class="home-status"><span class="home-symbol" aria-hidden="true">⌂</span><div><strong>家里的工作台</strong><small id="account-status">正在连接…</small></div></div><button id="logout" class="text-button" type="button">退出登录</button></div>
+    </aside>
+
+    <main class="main-panel">
+      <header class="topbar">
+        <button id="menu-toggle" class="icon-button mobile-menu" type="button" aria-label="打开会话列表" aria-expanded="false" aria-controls="sidebar"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 7h16M4 12h12M4 17h8"/></svg></button>
+        <div class="title-group"><h1 id="thread-title">开始一件新事情</h1><p id="thread-subtitle">你的想法，在家里的电脑上继续</p></div>
+        <button id="usage-button" class="usage-button" type="button" aria-haspopup="dialog" aria-controls="usage-dialog"><strong id="usage-summary">周额度</strong><small id="usage-reset" hidden></small></button>
+        <span id="connection-status" class="status-pill connecting"><span class="status-dot" aria-hidden="true"></span><span id="connection-text">连接中</span></span>
+      </header>
+      <div id="connection-banner" class="connection-banner" role="status" hidden></div>
+      <div id="handoff-banner" class="handoff-banner" hidden><span>正在查看桌面历史。接着聊会保留已有上下文。</span><button id="continue-desktop" class="button secondary" type="button">接着聊 →</button></div>
+      <div id="release-banner" class="handoff-banner" hidden><span>正在网页接着聊。切回桌面前先结束网页接管，再退出并重新启动 Codex。</span><button id="release-desktop" class="button secondary" type="button">结束网页接管</button></div>
+      <div id="messages" class="messages" tabindex="0" aria-label="聊天记录">
+        <div id="welcome" class="welcome"><div class="welcome-symbol" aria-hidden="true"><span class="chatgpt-mark"></span></div><p class="eyebrow">A LITTLE SPACE FOR BIG IDEAS</p><h2 id="welcome-title">今天，想一起做点什么？</h2><p id="welcome-copy">选一个工作区，开始提问、整理思路或推进任务。<br>你离开页面后，家里的工作台仍会继续运行。</p><div id="starter-grid" class="starter-grid"><button class="starter" data-prompt="帮我梳理这个项目的结构，解释主要模块之间的关系。"><span aria-hidden="true">⌘</span><strong>读懂一个项目</strong><small>从结构开始，理清脉络</small></button><button class="starter" data-prompt="帮我制定一个清晰可执行的任务计划，先询问你需要了解的信息。"><span aria-hidden="true">↗</span><strong>推进一个想法</strong><small>把想法拆成下一步</small></button></div></div>
+        <button id="load-older" class="button secondary load-older" type="button" hidden>加载更早记录</button><div id="message-list" class="message-list"></div>
+        <div id="activity" class="activity" role="status" hidden><span class="activity-dots" aria-hidden="true">•••</span><span id="activity-text">正在思考…</span></div>
+      </div>
+      <div class="bottom-area">
+        <section id="goal-panel" class="goal-panel" aria-label="持续目标" hidden><div><strong id="goal-status"></strong><p id="goal-objective"></p><small id="goal-usage"></small></div><div class="goal-actions"><button id="goal-toggle" class="text-button" type="button">暂停</button><button id="goal-edit" class="text-button" type="button">编辑</button><button id="goal-clear" class="text-button" type="button">清除</button></div></section>
+        <section id="requests" class="requests" aria-label="待你确认" hidden></section>
+        <form id="composer" class="composer">
+          <div id="attachments" class="attachments" aria-label="本条消息的附件" hidden></div>
+          <div id="composer-tools" class="file-toolbar"><button id="attach-button" class="text-button" type="button">＋ 上传附件</button><button id="files-button" class="text-button" type="button">▱ 工作区文件</button><label id="work-mode-control"><span class="sr-only">工作模式</span><select id="mode-select" aria-label="工作模式"><option value="default">普通模式</option><option value="plan">计划模式</option></select></label><label id="permission-control"><span class="sr-only">访问权限</span><select id="permission-select" aria-label="访问权限"><option value="read-only">只读</option><option value="workspace-write">工作区访问</option><option value="danger-full-access">完全访问</option></select></label><button id="goal-button" class="text-button" type="button">/goal 持续目标</button></div>
+          <span id="upload-status" class="upload-status" role="status"></span>
+          <input id="file-input" type="file" multiple hidden>
+          <label for="message-input" class="sr-only">发送消息</label>
+          <textarea id="message-input" rows="1" placeholder="描述你的想法，或交给我一件事…" maxlength="64000"></textarea>
+          <div class="composer-toolbar">
+            <button id="composer-tools-toggle" class="icon-button mobile-menu" type="button" aria-label="附件与工作模式" aria-expanded="false" aria-controls="composer-tools"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>
+            <div class="model-controls">
+              <label><span class="sr-only">模型</span><select id="model-select" aria-label="模型"><option value="">默认模型</option></select></label>
+              <span class="control-divider" aria-hidden="true"></span>
+              <label><span class="sr-only">思考强度</span><select id="effort-select" aria-label="思考强度"><option value="">default</option></select></label>
+              <label id="fast-control" class="fast-control" hidden><input id="fast-mode" type="checkbox" role="switch" aria-label="Fast 快速响应（消耗更多额度）" autocomplete="off"><span>Fast</span></label>
+            </div>
+            <div class="send-controls"><button id="stop-button" class="stop-button" type="button" hidden><span aria-hidden="true">■</span> 停止</button><button id="send-button" class="send-button" type="submit" aria-label="发送消息" disabled>↑</button></div>
+          </div>
+        </form>
+        <div class="composer-footnote"><span id="permission-label">连接后即可开始</span><span class="keyboard-hint">Enter 发送 · Shift + Enter 换行</span></div>
+      </div>
+    </main>
+  </div>
+  <div id="boot-view" class="boot-view" role="status"><div class="brand-mark">p.</div><p>正在打开你的工作台…</p></div>
+  <dialog id="goal-dialog" class="new-thread-dialog goal-dialog" aria-labelledby="goal-dialog-title"><form id="goal-form"><div class="dialog-heading"><h2 id="goal-dialog-title">持续目标 /goal</h2><button id="goal-close" class="icon-button" type="button" aria-label="关闭目标设置">×</button></div><p>Codex 会持续推进这个目标。你可以继续补充要求，也可以暂停或清除目标。</p><label for="goal-input">要完成的目标</label><textarea id="goal-input" rows="4" maxlength="4000" required placeholder="描述要达到的结果…"></textarea><label for="goal-budget">Token 预算（可选）</label><input id="goal-budget" type="number" min="1" step="1" placeholder="留空，不设置预算上限"><p id="goal-error" class="inline-error" role="alert" hidden></p><div class="dialog-actions"><button id="goal-save" class="button primary" type="submit">开始 / 更新目标</button></div></form></dialog>
+  <dialog id="usage-dialog" class="new-thread-dialog usage-dialog" aria-labelledby="usage-title">
+    <div class="dialog-heading"><h2 id="usage-title">Codex 周额度</h2><button id="usage-close" class="icon-button" type="button" aria-label="关闭额度面板">×</button></div>
+    <p>家里 Codex 当前登录账号的额度。重置时间为北京时间。</p>
+    <div id="usage-windows" class="usage-windows"></div>
+    <p id="usage-status" class="usage-status" role="status"></p>
+    <div class="dialog-actions"><button id="usage-refresh" class="button secondary" type="button">刷新额度</button></div>
+  </dialog>
+  <dialog id="new-thread-dialog" class="new-thread-dialog"><form id="new-thread-form"><div class="dialog-heading"><h2>开始新会话</h2><button id="close-dialog" class="icon-button" type="button" aria-label="关闭">×</button></div><p>选择家里电脑上的工作区。</p><div class="workspace-select-label"><label for="workspace-select">工作区</label><button id="manage-workspaces-from-new" class="text-button" type="button">管理 / 创建工作区</button></div><select id="workspace-select" required></select><p id="workspace-hint" class="muted">会话会保存在这个网页工作台中。</p><p id="create-error" class="inline-error" role="alert" hidden></p><div class="dialog-actions"><button id="cancel-dialog" class="button secondary" type="button">取消</button><button id="create-thread-button" class="button primary" type="submit">开始会话 →</button></div></form></dialog>
+  <dialog id="workspaces-dialog" class="workspaces-dialog" aria-labelledby="workspaces-title">
+    <div class="dialog-heading"><h2 id="workspaces-title">家里的工作区</h2><button id="close-workspaces" class="icon-button" type="button" aria-label="关闭工作区面板">×</button></div>
+    <p class="workspace-intro">浏览家里电脑上的项目，为下一段会话选择工作区。</p>
+    <div class="workspace-list-tools"><label class="network-search workspace-search"><span aria-hidden="true">⌕</span><span class="sr-only">搜索工作区</span><input id="workspace-search" type="search" autocomplete="off" placeholder="搜索名称或路径"></label><button id="sync-workspaces" class="network-refresh" type="button">刷新同步</button></div>
+    <div class="network-list-heading"><span id="workspace-list-count">工作区</span><span id="workspace-sync-time"></span></div>
+    <p id="workspace-list-status" class="workspace-list-status" role="status" hidden></p>
+    <div id="workspace-list" class="workspace-list" role="radiogroup" aria-label="选择工作区"></div>
+    <p id="workspace-list-error" class="inline-error" role="alert" hidden></p>
+    <details id="workspace-create-section" class="workspace-create-section"><summary>＋ 创建新工作区</summary><form id="workspace-create-form"><label for="workspace-name">工作区名称</label><input id="workspace-name" name="workspace-name" type="text" autocomplete="off" maxlength="80" placeholder="例如：我的新项目" required><p class="workspace-create-location">新文件夹将建在家里电脑的：<code id="workspace-creation-root">正在读取…</code></p><p id="workspace-create-status" class="workspace-create-status" role="status" hidden></p><p id="workspace-create-error" class="inline-error" role="alert" hidden></p><div class="workspace-create-actions"><span>只创建文件夹，不会自动发起聊天。</span><button id="create-workspace-button" class="button secondary" type="submit">创建工作区</button></div></form></details>
+    <div class="workspace-dialog-footer"><p id="workspace-selection-note" class="network-selection-note">选择一个可用工作区。</p><div class="dialog-actions"><button id="dismiss-workspaces" class="button secondary" type="button">返回聊天</button><button id="use-workspace" class="button primary" type="button" disabled>用于新会话 →</button></div></div>
+  </dialog>
+  <dialog id="network-dialog" class="network-dialog" aria-labelledby="network-title">
+    <form id="network-form" class="network-form">
+      <div class="dialog-heading"><h2 id="network-title">网络与节点</h2><button id="close-network" class="icon-button" type="button" aria-label="关闭节点面板">×</button></div>
+      <p class="network-intro">选择本工作台模型请求使用的节点，不影响其他应用。</p>
+      <div class="network-current"><span class="network-current-icon" aria-hidden="true">◎</span><div class="network-current-copy"><span id="network-current-label">当前节点</span><strong id="network-current-name">正在读取…</strong></div><button id="refresh-network" class="network-refresh" type="button">刷新</button></div>
+      <p id="network-status" class="network-status" role="status" hidden></p>
+      <div id="network-picker" class="network-picker" hidden>
+        <label class="network-search"><span aria-hidden="true">⌕</span><span class="sr-only">搜索节点</span><input id="node-search" type="search" autocomplete="off" placeholder="搜索节点名称"></label>
+        <div class="network-list-heading"><span>可用节点</span><span id="node-count"></span></div>
+        <div id="node-list" class="node-list" role="radiogroup" aria-label="选择节点"></div>
+        <p class="network-latency-note">延迟为 Clash 最近的检测记录，仅供参考。</p>
+      </div>
+      <p id="network-warning" class="network-warning">任务结束或停止后切换，新消息使用所选节点。</p>
+      <p id="network-error" class="inline-error" role="alert" hidden></p>
+      <div class="network-dialog-footer"><p id="network-selection-note" class="network-selection-note">选中节点后，点击按钮确认切换。</p><div class="dialog-actions"><button id="dismiss-network" class="button secondary" type="button">返回聊天</button><button id="switch-node" class="button primary" type="submit" disabled>切换节点</button></div></div>
+    </form>
+  </dialog>
+  <dialog id="files-dialog" class="files-dialog" aria-labelledby="files-title"><div class="dialog-heading"><h2 id="files-title">工作区文件</h2><button id="close-files" class="icon-button" type="button" aria-label="关闭文件面板">×</button></div><p id="files-workspace" class="muted"></p><p id="files-description" class="muted">下载家里电脑上的文件，或附加到当前消息。上传文件保存在此工作区的 .pocket-uploads 文件夹。</p><form id="files-path-form" class="files-path-form"><button id="files-up" class="button secondary" type="button" aria-label="上一级目录">↑</button><input id="files-path" aria-label="工作区内相对目录" placeholder="工作区根目录（可输入相对目录）"><button class="button secondary" type="submit">打开</button></form><p id="files-status" role="status"></p><div id="files-list" class="files-list"></div><div class="dialog-actions"><button id="files-refresh" class="button secondary" type="button">刷新</button><button id="files-upload" class="button primary" type="button">上传文件</button></div></dialog>
+  <dialog id="continue-dialog" class="new-thread-dialog" aria-labelledby="continue-title"><div class="dialog-heading"><h2 id="continue-title">接着桌面任务聊</h2><button id="close-continue" class="icon-button" type="button" aria-label="关闭续聊选项">×</button></div><p>继续原会话会把新消息写回同一份历史。桌面与网页不能同时在这段会话中发起任务；回到桌面前，请结束网页接管，退出并重新启动 Codex，再打开会话。</p><label class="handoff-confirm"><input id="desktop-idle" type="checkbox">我已结束桌面端这段会话的任务，并改在网页继续</label><p id="continue-error" class="inline-error" role="alert" hidden></p><div class="dialog-actions"><button id="fork-desktop" class="button secondary" type="button">保留原会话，分支续聊</button><button id="resume-desktop" class="button primary" type="button" disabled>继续原会话</button></div><p class="muted">分支会继承已有对话，并继续使用原工作目录。桌面正在执行的进程、审批及插件界面不会迁移。</p></dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

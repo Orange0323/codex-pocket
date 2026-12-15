@@ -1,0 +1,203 @@
+// Runs against an isolated gateway and browser profile; never touches live chats.
+import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
+import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { WebSocket } from 'ws';
+import { createGateway } from '../lib/gateway.mjs';
+const root = path.resolve(import.meta.dirname, '..');
+const scratch = await mkdtemp(path.join(tmpdir(), 'pocket-browser-check-'));
+const pause = ms => new Promise(r => setTimeout(r, ms));
+const until = async fn => { for (let i = 0; i < 100; i++) { const v = await fn(); if (v) return v; await pause(100); } throw new Error('Condition timed out'); };
+class Backend extends EventEmitter {
+  connected = true; calls = []; answers = []; goal = null;
+  thread = { id: 'browser-fixture', turns: [] };
+  async request(method, params) {
+    this.calls.push({ method, params });
+    if (method === 'model/list') return { data: [{ id: 'test', model: 'test', displayName: 'Test model', isDefault: true, supportedReasoningEfforts: [] }] };
+    if (method === 'account/read') return { account: { type: 'chatgpt', planType: 'plus' } };
+    if (method === 'account/rateLimits/read') return {};
+    if (['thread/start', 'thread/resume', 'thread/read'].includes(method)) return { thread: this.thread };
+    if (method === 'thread/goal/get') return { goal: this.goal };
+    if (method === 'thread/goal/set') { this.goal = { ...this.goal, ...params, status: params.status || 'active', tokensUsed: 0, timeUsedSeconds: 0 }; return { goal: this.goal }; }
+    if (method === 'thread/goal/clear') { this.goal = null; return {}; }
+    if (method === 'turn/start') return { turn: { id: 'test-turn', status: 'completed', items: [] } };
+    throw new Error('Unexpected method ' + method);
+  }
+  respond(id, result) { this.answers.push({ id, result }); }
+  respondError(id, message) { throw new Error(message); }
+}
+const backend = new Backend();
+const performanceCheck = process.argv.includes('--performance');
+if (performanceCheck) {
+  backend.thread.turns = Array.from({ length: 60 }, (_, i) => ({ id: `history-${i}`, status: 'completed', items: [
+    { id: `user-${i}`, type: 'userMessage', content: [{ type: 'text', text: `性能验收问题 ${i}：检查记录，不包含真实会话数据。` }] },
+    { id: `command-${i}`, type: 'commandExecution', status: 'completed', command: `test-command-${i}`, aggregatedOutput: (`${i} sample output: preserving every line of the log\n`).repeat(2200) },
+    { id: `tool-${i}`, type: 'mcpToolCall', status: 'completed', result: { lines: Array.from({ length: 500 }, (_, j) => `${i}:${j} synthetic tool output with complete details`) } },
+    { id: `reply-${i}`, type: 'agentMessage', text: `## 第 ${i} 段回复\n\n` + '这是一段用于检查长会话渲染的文字，包含 **加粗**、列表和 `代码`。\n\n'.repeat(12) + '\n|项目|结果|\n|---|---|\n|测试|通过|\n' },
+  ] }));
+}
+await mkdir(path.join(scratch, 'data'));
+await writeFile(path.join(scratch, 'data', 'threads.json'), JSON.stringify([{ id: backend.thread.id, title: '交互验证', workspaceId: 'default' }]));
+const gateway = createGateway({ root, dataDir: path.join(scratch, 'data'), password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
+let edge, socket;
+try {
+  const port = await gateway.listen(), origin = `http://127.0.0.1:${port}`;
+  const profile = path.join(scratch, 'edge');
+  edge = spawn('C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--remote-debugging-port=0', `--user-data-dir=${profile}`, 'about:blank'], { windowsHide: true, stdio: 'ignore' });
+  const debugPort = await until(() => readFile(path.join(profile, 'DevToolsActivePort'), 'utf8').then(s => s.split('\n')[0]).catch(() => null));
+  const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+  socket = new WebSocket(targets.find(t => t.type === 'page').webSocketDebuggerUrl);
+  await once(socket, 'open');
+  let seq = 0; const pending = new Map(), errors = [];
+  socket.on('message', raw => { const m = JSON.parse(raw); if (m.id) { const p = pending.get(m.id); if (p) { clearTimeout(p.timer); pending.delete(m.id); m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result); } } else if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails); });
+  const cdp = (method, params = {}) => new Promise((resolve, reject) => { const id = ++seq; const timer = setTimeout(() => reject(new Error('CDP timeout ' + method)), 10000); pending.set(id, { resolve, reject, timer }); socket.send(JSON.stringify({ id, method, params })); });
+  const evaluate = async expression => { const r = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }); if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails)); return r.result.value; };
+  const click = async selector => {
+    const point = await evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});e.scrollIntoView({block:'nearest'});const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
+    await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
+    await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
+  };
+  await cdp('Runtime.enable');
+  if (performanceCheck) await cdp('Performance.enable');
+  const mobile = process.argv.includes('--mobile');
+  await cdp('Emulation.setDeviceMetricsOverride', { width: mobile ? 390 : 1280, height: mobile ? 844 : 900, deviceScaleFactor: 1, mobile });
+  await cdp('Page.navigate', { url: origin });
+  await until(() => evaluate(`!document.getElementById('login-view').hidden`));
+  await evaluate(`document.getElementById('password').value='browser-fixture-password'`);
+  await click('#login-submit');
+  await until(() => evaluate(`document.getElementById('connection-text').textContent==='已连接'`));
+  if (mobile) { await click('#menu-toggle'); await pause(350); }
+  const openStarted = performance.now();
+  await click('.thread-button');
+  await until(() => evaluate(`document.getElementById('thread-title').textContent==='交互验证'`));
+  if (performanceCheck) {
+    await until(() => evaluate(`document.querySelectorAll('#message-list > *').length>=240`));
+    const initialOpenMs = Math.round(performance.now() - openStarted);
+    await cdp('HeapProfiler.collectGarbage');
+    const metrics = async () => Object.fromEntries((await cdp('Performance.getMetrics')).metrics.map(m => [m.name, m.value]));
+    const initial = await metrics();
+    const initialDom = await cdp('Memory.getDOMCounters');
+    await evaluate(`window.benchmarkMutations=0;window.benchmarkLongTasks=[];window.benchmarkObserver=new MutationObserver(records=>{for(const r of records) if(r.target.id==='message-list') window.benchmarkMutations+=r.addedNodes.length+r.removedNodes.length});window.benchmarkObserver.observe(document.getElementById('message-list'),{childList:true});window.benchmarkPerformance=new PerformanceObserver(list=>window.benchmarkLongTasks.push(...list.getEntries().map(e=>e.duration)));window.benchmarkPerformance.observe({type:'longtask',buffered:false});`);
+    const turn = { id: 'stream-turn', status: 'inProgress', items: [{ id: 'stream-output', type: 'agentMessage', text: '' }] };
+    backend.emit('notification', { method: 'turn/started', params: { threadId: backend.thread.id, turn } });
+    await until(() => evaluate(`document.querySelectorAll('#message-list > *').length===241`));
+    await evaluate(`window.benchmarkMutations=0;window.benchmarkLongTasks=[]`);
+    const start = await metrics();
+    for (let i = 0; i < 100; i++) {
+      backend.emit('notification', { method: 'item/agentMessage/delta', params: { threadId: backend.thread.id, turnId: turn.id, itemId: 'stream-output', delta: `stream-${i} ` } });
+      await pause(25);
+    }
+    await until(() => evaluate(`document.querySelector('#message-list > :last-child').textContent.includes('stream-99')`));
+    const end = await metrics();
+    // A closed tool must still reveal its complete output when requested.
+    await evaluate(`document.querySelector('#message-list details').open=true`);
+    await until(() => evaluate(`document.querySelector('#message-list details pre').textContent.includes('sample output')`));
+    const logVerified = await evaluate(`document.querySelector('#message-list details pre').textContent.length>100000`);
+    await evaluate(`document.querySelector('#message-list details').open=false`);
+    await pause(100);
+    await cdp('HeapProfiler.collectGarbage');
+    const final = await metrics();
+    const changes = await evaluate(`({mutations:window.benchmarkMutations,longTasks:window.benchmarkLongTasks.length,maxLongTaskMs:Math.round(Math.max(0,...window.benchmarkLongTasks))})`);
+    const report = { mobile, fixtureTurns: 60, initialOpenMs, initialHeapMB: +(initial.JSHeapUsedSize/1048576).toFixed(2), finalHeapMB: +(final.JSHeapUsedSize/1048576).toFixed(2), initialDomNodes: initialDom.nodes, streamTaskMs: Math.round((end.TaskDuration-start.TaskDuration)*1000), streamScriptMs: Math.round((end.ScriptDuration-start.ScriptDuration)*1000), streamLayoutMs: Math.round((end.LayoutDuration-start.LayoutDuration)*1000), streamLayouts: end.LayoutCount-start.LayoutCount, ...changes, logVerified };
+    console.log(JSON.stringify(report));
+    const name = process.argv.find(a => a.startsWith('--report='))?.slice(9) || 'performance-latest';
+    if (!/^[a-z0-9-]+$/.test(name)) throw Error('Invalid report filename');
+    await writeFile(path.join(root, '.data', name+'.json'), JSON.stringify(report,null,2));
+    assert.equal(logVerified,true);assert.equal(errors.length,0);
+    const expectedStream = Array.from({ length: 100 }, (_, i) => `stream-${i} `).join('');
+    assert.equal(await evaluate(`document.querySelector('#message-list > :last-child .message-body').textContent.trim()`), expectedStream.trim());
+    // Existing selections, scroll position and open records survive structural updates too.
+    await evaluate(`(()=>{const e=document.querySelector('#message-list .message-body');window.savedHistoryNode=e;const r=document.createRange();r.selectNodeContents(e);const s=getSelection();s.removeAllRanges();s.addRange(r);document.getElementById('messages').scrollTo({top:200,behavior:'instant'});window.savedScroll=document.getElementById('messages').scrollTop;})()`);
+    const selectedText = await evaluate(`getSelection().toString()`);
+    backend.emit('notification', { method: 'item/started', params: { threadId: backend.thread.id, turnId: turn.id, item: { id: 'new-command', type: 'commandExecution', command: 'stream command', status: 'inProgress', aggregatedOutput: 'first line' } } });
+    await until(() => evaluate(`document.querySelectorAll('#message-list > *').length===242`));
+    assert.equal(await evaluate(`document.querySelector('#message-list .message-body')===window.savedHistoryNode`), true);
+    assert.equal(await evaluate(`getSelection().toString()`), selectedText);
+    assert.ok(await evaluate(`Math.abs(document.getElementById('messages').scrollTop-window.savedScroll)<5`));
+    await evaluate(`document.querySelector('#message-list > :last-child').open=true`);
+    await until(() => evaluate(`document.querySelector('#message-list > :last-child pre')?.textContent.includes('first line')`));
+    backend.emit('notification', { method: 'item/commandExecution/outputDelta', params: { threadId: backend.thread.id, turnId: turn.id, itemId: 'new-command', delta: '\nsecond line' } });
+    await until(() => evaluate(`document.querySelector('#message-list > :last-child pre').textContent.includes('second line')`));
+    await evaluate(`document.querySelector('#message-list > :last-child').open=false`);
+    await until(() => evaluate(`!document.querySelector('#message-list > :last-child pre')`));
+    backend.emit('notification', { method: 'item/completed', params: { threadId: backend.thread.id, turnId: turn.id, item: { id: 'new-command', type: 'commandExecution', status: 'completed', command: 'stream command', aggregatedOutput: 'complete output without truncation' } } });
+    await until(() => evaluate(`document.querySelector('#message-list > :last-child summary').textContent.includes('已完成')`));
+    await evaluate(`document.querySelector('#message-list > :last-child').open=true`);
+    await until(() => evaluate(`document.querySelector('#message-list > :last-child pre')?.textContent===${JSON.stringify('stream command\n\ncomplete output without truncation')}`));
+    // Simulate the visibility event independently from OS focus in headless CI.
+    await evaluate(`Object.defineProperty(document,'hidden',{configurable:true,value:true})`);
+    backend.emit('notification', { method: 'item/agentMessage/delta', params: { threadId: backend.thread.id, turnId: turn.id, itemId: 'stream-output', delta: 'background-tail' } });
+    await pause(150);
+    assert.equal(await evaluate(`document.querySelector('#message-list').textContent.includes('background-tail')`), false);
+    await evaluate(`delete document.hidden;document.dispatchEvent(new Event('visibilitychange'))`);
+    await until(() => evaluate(`document.querySelector('#message-list').textContent.includes('background-tail')`));
+    await evaluate(`getSelection().removeAllRanges();delete window.savedHistoryNode`);
+    for (let i=0; i<6; i++) {
+      const calls = backend.calls.filter(c => c.method==='thread/read').length;
+      await evaluate(`document.querySelector('.thread-button').click()`);
+      await until(() => backend.calls.filter(c => c.method==='thread/read').length>calls);
+      await until(() => evaluate(`document.querySelectorAll('#message-list > *').length===240`));
+    }
+    await cdp('HeapProfiler.collectGarbage');
+    const reopened = await metrics();
+    assert.ok(reopened.JSHeapUsedSize < initial.JSHeapUsedSize*1.35+1024*1024, 'Reopening history must not retain old DOM and logs');
+    assert.equal(errors.length,0);
+    console.log(JSON.stringify({regression:'streaming-history',mobile,selectedTextPreserved:true,scrollPreserved:true,completeLogs:true,backgroundCaughtUp:true,heapAfterSixReopensMB:+(reopened.JSHeapUsedSize/1048576).toFixed(2)}));
+  } else {
+  backend.emit('request', { id: 81, method: 'item/tool/requestUserInput', params: { threadId: backend.thread.id, itemId: 'question', turnId: 'turn-question', isBlocking: true, questions: [{ id: 'choice', header: '方案', question: '选择一种测试方案', options: [{ label: '方案 A', description: '第一种方案' }, { label: '方案 B', description: '第二种方案' }] }] } });
+  await until(() => evaluate(`document.querySelectorAll('.answer-option').length===2`));
+  await click('.answer-option:nth-of-type(2) span');
+  console.log(JSON.stringify({ phase: 'selected', mobile, options: await evaluate(`Array.from(document.querySelectorAll('.answer-option input'),e=>({value:e.value,checked:e.checked}))`) }));
+  assert.equal(await evaluate(`document.querySelectorAll('.answer-option input')[1].checked`), true, 'Clicking the option label must select it');
+  await click('.request-actions button');
+  await until(() => backend.answers.length);
+  assert.deepEqual(backend.answers[0].result, { answers: { choice: { answers: ['方案 B'] } } });
+  backend.emit('request', { id: 82, method: 'item/tool/requestUserInput', params: { threadId: backend.thread.id, itemId: 'async-question', turnId: 'async-turn', isBlocking: false, questions: [{ id: 'async-choice', header: '继续', question: '异步问题在回合完成后仍应可选择', options: [{ label: '继续 A', description: '选项 A' }, { label: '继续 B', description: '选项 B' }] }] } });
+  await until(() => evaluate(`document.querySelectorAll('.answer-option').length===2`));
+  backend.emit('notification', { method: 'turn/completed', params: { threadId: backend.thread.id, turn: { id: 'async-turn', status: 'completed', items: [] } } });
+  await pause(200);
+  assert.equal(await evaluate(`document.querySelectorAll('.answer-option').length`), 2, 'An unanswered nonblocking question must remain selectable after turn completion');
+  await click('.answer-option:nth-of-type(2) span');
+  await click('.request-actions button');
+  await until(() => backend.answers.length===2);
+  assert.deepEqual(backend.answers[1].result, { answers: { 'async-choice': { answers: ['继续 B'] } } });
+  if (mobile) await click('#composer-tools-toggle');
+  await evaluate(`(()=>{const s=document.getElementById('permission-select');s.value='danger-full-access';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await until(() => backend.calls.some(c => c.method === 'thread/resume' && c.params.sandbox === 'danger-full-access'));
+  await until(() => evaluate(`document.getElementById('permission-label').textContent.includes('完全访问')`));
+  await click('#goal-button');
+  await evaluate(`document.getElementById('goal-input').value='浏览器目标验证'; document.getElementById('goal-budget').value='40000'`);
+  await click('#goal-save');
+  await until(() => evaluate(`!document.getElementById('goal-dialog').open && !document.getElementById('goal-panel').hidden`));
+  assert.equal(backend.goal.objective, '浏览器目标验证');
+  assert.equal(backend.goal.tokenBudget, 40000);
+  assert.equal(backend.goal.origin, 'user');
+  assert.equal(backend.calls.filter(c => c.method === 'turn/start').length, 0);
+  if (process.argv.includes('--capture')) {
+    const shot = await cdp('Page.captureScreenshot', { format: 'png' });
+    await writeFile(path.join(root, '.data', `controls-check-${mobile ? 'mobile' : 'desktop'}.png`), Buffer.from(shot.data, 'base64'));
+  }
+  await click('#goal-toggle'); await until(() => backend.goal.status === 'paused');
+  await until(() => evaluate(`document.getElementById('goal-toggle').textContent==='继续'`));
+  await click('#goal-toggle'); await until(() => backend.goal.status === 'active');
+  await until(() => evaluate(`!document.getElementById('goal-clear').disabled`));
+  await click('#goal-clear'); await until(() => !backend.goal);
+  await evaluate(`(()=>{const e=document.getElementById('message-input');e.value='/goal 通过命令设置目标';e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await until(() => evaluate(`!document.getElementById('send-button').disabled`));
+  await click('#send-button'); await until(() => backend.goal?.objective === '通过命令设置目标');
+  assert.equal(backend.calls.filter(c => c.method === 'turn/start').length, 0);
+  console.log(JSON.stringify({ phase: 'permissions-and-goals', mobile, fullAccessApplied: true, duplicateTurns: 0 }));
+  console.log(JSON.stringify({ phase: 'submitted', mobile, errors: errors.map(e => e.text) }));
+  assert.equal(errors.length, 0);
+  }
+  await cdp('Browser.close');
+} finally {
+  socket?.terminate();
+  if (edge && edge.exitCode === null) { edge.kill(); await Promise.race([once(edge, 'exit'), pause(2000)]); }
+  await gateway.close();
+  if (path.dirname(path.resolve(scratch)) !== path.resolve(tmpdir()) || !path.basename(scratch).startsWith('pocket-browser-check-')) throw new Error('Unexpected cleanup path');
+  await rm(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
+}

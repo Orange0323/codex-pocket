@@ -1,0 +1,69 @@
+import MarkdownIt from 'markdown-it';
+import cjkFriendly from 'markdown-it-cjk-friendly';
+
+const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true }).use(cjkFriendly);
+const escapeHtml = markdown.utils.escapeHtml;
+
+function replyLink(href, workspace) {
+  if (/^https?:\/\//i.test(href)) return { href, download: false };
+  const root = workspace?.path?.replaceAll('\\', '/').replace(/\/$/, '');
+  if (!root) return null;
+  let target;
+  try { target = decodeURIComponent(href).replaceAll('\\', '/'); }
+  catch { return null; }
+  if (!target.toLowerCase().startsWith(root.toLowerCase() + '/')) return null;
+  const path = target.slice(root.length + 1).replace(/:\d+(?::\d+)?$/, '');
+  return { href: '/api/files/download?' + new URLSearchParams({ workspaceId: workspace.id, path }), download: true };
+}
+
+markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
+  const token = tokens[index];
+  const href = token.attrGet('href');
+  const link = replyLink(href, env.workspace);
+  if (link) {
+    token.attrSet('href', link.href);
+    if (link.download) token.attrSet('download', '');
+    else {
+      token.attrSet('target', '_blank');
+      token.attrSet('rel', 'noopener noreferrer');
+    }
+  } else {
+    token.attrs = token.attrs.filter(([name]) => name !== 'href');
+    token.attrSet('title', href);
+  }
+  return renderer.renderToken(tokens, index, options);
+};
+
+// Generated image cards use the authenticated image API. Markdown image URLs
+// are shown as links so displaying a reply never fetches third-party images.
+markdown.renderer.rules.image = (tokens, index, options, env, renderer) => {
+  const token = tokens[index];
+  const label = escapeHtml(renderer.renderInlineAsText(token.children || [], options, env) || '图片');
+  const link = replyLink(token.attrGet('src'), env.workspace);
+  if (!link) return label;
+  const attrs = link.download ? 'download' : 'target="_blank" rel="noopener noreferrer"';
+  return `<a href="${escapeHtml(link.href)}" ${attrs}>${label}</a>`;
+};
+
+function codeBlock(tokens, index) {
+  const token = tokens[index];
+  const language = token.info.trim().split(/\s+/, 1)[0];
+  return `<figure class="code-block"><figcaption><span>${escapeHtml(language || '代码')}</span><button type="button" class="copy-button">复制</button></figcaption><pre><code>${escapeHtml(token.content)}</code></pre></figure>\n`;
+}
+
+markdown.renderer.rules.fence = codeBlock;
+markdown.renderer.rules.code_block = codeBlock;
+markdown.renderer.rules.table_open = () => '<div class="markdown-table" tabindex="0" aria-label="表格"><table>\n';
+markdown.renderer.rules.table_close = () => '</table></div>\n';
+for (const name of ['th_open', 'td_open']) {
+  markdown.renderer.rules[name] = (tokens, index, options, env, renderer) => {
+    const token = tokens[index];
+    const align = /^text-align:(left|center|right)$/.exec(token.attrGet('style'));
+    token.attrs = align ? [['class', `markdown-align-${align[1]}`]] : null;
+    return renderer.renderToken(tokens, index, options);
+  };
+}
+
+export function renderReply(text, workspace) {
+  return markdown.render(String(text ?? ''), { workspace });
+}

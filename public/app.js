@@ -1,0 +1,1758 @@
+'use strict';
+
+const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
+
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const mobileLayout = matchMedia('(max-width:680px)');
+  const selectedThreadKey = 'codex-pocket:selected-thread';
+  const automaticNode = 'CODEX-Pocket-Auto';
+  const nodeLabel = name => name === automaticNode ? '自动优选' : name;
+  const pendingWorkspaceKey = 'codex-pocket:pending-workspace';
+  const postRequestHeaders = { 'X-Pocket-Request': '1' };
+  function readSavedThreadId() {
+    try { const id = localStorage.getItem(selectedThreadKey); return id && id.length < 256 ? id : null; }
+    catch { return null; }
+  }
+  function rememberSelectedThread(id) {
+    try { if (id) localStorage.setItem(selectedThreadKey, id); else localStorage.removeItem(selectedThreadKey); }
+    catch { /* Storage may be disabled in a restricted browser. */ }
+  }
+  function readPendingWorkspace() {
+    try {
+      const request = JSON.parse(sessionStorage.getItem(pendingWorkspaceKey) || 'null');
+      if (request && typeof request.name === 'string' && request.name.length <= 80 && /^[0-9a-f-]{36}$/i.test(request.requestId)) return { name: request.name, requestId: request.requestId, uncertain: true };
+    } catch { /* An interrupted create can still be recovered within this page. */ }
+    return null;
+  }
+  function rememberPendingWorkspace(request) {
+    try {
+      if (request) sessionStorage.setItem(pendingWorkspaceKey, JSON.stringify({ name: request.name, requestId: request.requestId }));
+      else sessionStorage.removeItem(pendingWorkspaceKey);
+    } catch { /* Keep the request in memory if browser storage is unavailable. */ }
+  }
+  const state = {
+    socket: null, authenticated: false, ready: false, backend: { connected: false },
+    workspaces: [], threads: [], models: [], requests: new Map(), pending: new Map(),
+    thread: null, meta: null, viewKind: 'codex', selectedId: readSavedThreadId(), optimistic: [], activeTurnId: null,
+    requestSequence: 0, openSequence: 0, reconnectAttempt: 0, reconnectTimer: null,
+    loggingOut: false, sending: false, creating: false, readOnly: true, account: null,
+    defaultPermission: 'read-only', permissionChoice: null, permissionSaving: false, goals: new Map(), goalBusy: false, goalVersions: new Map(),
+    weeklyUsage: null, usageLoading: false, usageError: false,
+    renderTimer: null, renderAll: false, dirtyItems: new Map(), nodes: new Map(), drafts: new Map(), requestDrafts: new Map(),
+    clash: null, clashFresh: false, clashLoading: false, clashSwitching: false,
+    clashSelection: '', clashError: '', clashLoadSequence: 0,
+    workspaceManagement: { canCreate: false, creationRoot: '', lastSyncedAt: null },
+    workspaceChoice: '', workspacesLoading: false, workspaceLoadMode: 'list', workspaceLoadSequence: 0,
+    workspaceError: '', workspaceCreating: false, workspaceCreateError: '',
+    workspaceCreatePending: readPendingWorkspace(), workspacesReturnToNew: false,
+    attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
+    history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false,
+  };
+  const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const quotaPercent = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
+  let toastTimer;
+  let composing = false;
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+  function errorMessage(error, fallback = '暂时无法完成，请稍后再试。') {
+    return typeof error?.message === 'string' && error.message ? error.message : fallback;
+  }
+  function toast(message, isError = false) {
+    clearTimeout(toastTimer);
+    $('toast').textContent = message;
+    $('toast').className = `toast${isError ? ' error' : ''}`;
+    $('toast').hidden = false;
+    toastTimer = setTimeout(() => { $('toast').hidden = true; }, isError ? 9000 : 4500);
+  }
+  async function api(path, options = {}) {
+    const response = await fetch(path, { mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', ...options,
+      headers: { 'Content-Type': 'application/json', ...(options.method === 'POST' ? postRequestHeaders : {}), ...options.headers } });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(result.error?.message || (typeof result.error === 'string' ? result.error : '') || result.message || (response.status === 401 ? '密码不正确，或登录已过期。' : `请求未完成（${response.status}）`));
+      error.status = response.status;
+      throw error;
+    }
+    return result;
+  }
+  function showLogin(message = '') {
+    state.authenticated = false;
+    state.ready = false;
+    clearTimeout(state.reconnectTimer);
+    if (state.socket) state.socket.close();
+    $('boot-view').hidden = true;
+    $('app-view').hidden = true;
+    $('login-view').hidden = false;
+    $('login-error').textContent = message;
+    $('login-error').hidden = !message;
+    closeSidebar();
+    setComposerTools(false);
+    if ($('new-thread-dialog').open) $('new-thread-dialog').close();
+    if ($('network-dialog').open) $('network-dialog').close();
+    if ($('workspaces-dialog').open) $('workspaces-dialog').close();
+    if ($('files-dialog').open) $('files-dialog').close();
+    if ($('continue-dialog').open) $('continue-dialog').close();
+    if ($('usage-dialog').open) $('usage-dialog').close();
+    if ($('goal-dialog').open) $('goal-dialog').close();
+    if (!mobileLayout.matches) $('password').focus();
+  }
+  function showApp() {
+    state.authenticated = true;
+    $('boot-view').hidden = true;
+    $('login-view').hidden = true;
+    $('app-view').hidden = false;
+    connect();
+  }
+  function rpc(method, params = {}, timeout = 45000) {
+    if (state.socket?.readyState !== WebSocket.OPEN) return Promise.reject(new Error('连接尚未恢复，请稍后再试。'));
+    const id = `p-${++state.requestSequence}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        state.pending.delete(id);
+        const error = new Error('等待结果超时。任务可能已经开始，请先检查会话；不会自动重发。');
+        error.uncertain = true;
+        reject(error);
+      }, timeout);
+      state.pending.set(id, { resolve, reject, timer });
+      try { state.socket.send(JSON.stringify({ id, method, params })); }
+      catch (error) { clearTimeout(timer); state.pending.delete(id); reject(error); }
+    });
+  }
+  function rejectPending() {
+    for (const request of state.pending.values()) {
+      clearTimeout(request.timer);
+      const error = new Error('连接中断，请在重连后检查任务状态。消息没有自动重发。');
+      error.uncertain = true;
+      request.reject(error);
+    }
+    state.pending.clear();
+  }
+  function connect() {
+    if (!state.authenticated || state.loggingOut || [WebSocket.OPEN, WebSocket.CONNECTING].includes(state.socket?.readyState)) return;
+    clearTimeout(state.reconnectTimer);
+    state.ready = false;
+    state.weeklyUsage = null;
+    state.usageLoading = false;
+    state.usageError = false;
+    updateStatus();
+    const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
+    state.socket = socket;
+    socket.addEventListener('open', async () => {
+      try {
+        const data = await rpc('bootstrap');
+        if (state.socket !== socket) return;
+        applyWorkspaceData(data);
+        state.threads = Array.isArray(data.threads) ? data.threads : [];
+        state.history = data.history || { enabled: false };
+        reconcileSelection();
+        state.models = Array.isArray(data.models) ? data.models : [];
+        state.backend = data.backend || { connected: true };
+        state.account = data.account || null;
+        state.readOnly = data.readOnly !== false;
+        state.defaultPermission = data.defaultPermission || (state.readOnly ? 'read-only' : 'workspace-write');
+        state.requests = new Map((data.pendingRequests || []).map((r) => [String(r.id), r]));
+        state.ready = true;
+        state.reconnectAttempt = 0;
+        renderModels();
+        renderThreads();
+        renderRequests();
+        updateStatus();
+        loadWeeklyUsage();
+        loadClashStatus();
+        if (state.selectedId && state.backend.connected) await openThread(state.selectedId, { reconnect: true });
+      } catch (error) {
+        if (state.socket !== socket) return;
+        state.backend = { connected: false, error: errorMessage(error) };
+        updateStatus();
+        toast(errorMessage(error), true);
+        socket.close();
+      }
+    });
+    socket.addEventListener('message', (event) => {
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (Object.prototype.hasOwnProperty.call(message, 'id') && !message.method) {
+        const request = state.pending.get(message.id);
+        if (!request) return;
+        state.pending.delete(message.id);
+        clearTimeout(request.timer);
+        if (message.error) {
+          const error = new Error(message.error.message || '操作未完成。');
+          error.code = message.error.code;
+          request.reject(error);
+        } else request.resolve(message.result);
+        return;
+      }
+      if (message.method === 'codex/event') handleEvent(message.params?.method, message.params?.params || {});
+      else if (message.method === 'codex/request') {
+        const request = message.params;
+        if (!request || request.id === undefined) return;
+        state.requests.set(String(request.id), request);
+        renderRequests(); renderThreads(); updateComposer();
+        if (request.params?.threadId !== state.selectedId) toast('有一个会话在等待你确认。');
+      } else if (message.method === 'request/resolved') {
+        const id = String(message.params?.id ?? message.params?.requestId);
+        state.requests.delete(id); state.requestDrafts.delete(id);
+        renderRequests(); renderThreads(); updateComposer();
+      } else if (message.method === 'gateway/status') {
+        const wasConnected = state.backend.connected;
+        state.backend = message.params || { connected: false };
+        if (!state.backend.connected) { state.requests.clear(); state.requestDrafts.clear(); renderRequests(); renderThreads(); }
+        updateStatus();
+        if (!wasConnected && state.backend.connected && state.ready) refreshState();
+      } else if (message.method === 'threads/changed') {
+        state.threads = message.params?.threads || [];
+        state.meta = state.threads.find(t => t.id === state.selectedId) || state.meta;
+        renderThreads(); updateTitle(); updateComposer();
+      } else if (message.method === 'thread/released') {
+        if (state.selectedId === message.params?.threadId) { state.needsHandoff = true; state.activeTurnId = null; updateComposer(); }
+      } else if (message.method === 'clash/changed') {
+        ++state.clashLoadSequence;
+        state.clashLoading = false;
+        applyClashStatus(message.params);
+      } else if (message.method === 'workspaces/changed') {
+        ++state.workspaceLoadSequence;
+        state.workspacesLoading = false;
+        applyWorkspaceData(message.params);
+      }
+    });
+    socket.addEventListener('close', async (event) => {
+      if (state.socket !== socket) return;
+      state.ready = false;
+      state.clashFresh = false;
+      state.clashLoading = false;
+      ++state.clashLoadSequence;
+      ++state.workspaceLoadSequence;
+      state.workspacesLoading = false;
+      rejectPending();
+      updateStatus();
+      if (!state.authenticated || state.loggingOut) return;
+      // An HTTP 401 during the WebSocket handshake is surfaced as code 1006,
+      // so re-check the cookie for every reconnect instead of relying on codes.
+      try { const session = await api('/api/session'); if (!session.authenticated) { showLogin('登录已过期，请重新输入访问密码。'); return; } } catch (error) { if (error.status === 401) { showLogin('请重新登录。'); return; } }
+      if (!state.authenticated || state.loggingOut || state.socket !== socket) return;
+      const delay = Math.min(15000, 1000 * 2 ** Math.min(state.reconnectAttempt++, 4));
+      state.reconnectTimer = setTimeout(connect, delay);
+    });
+    socket.addEventListener('error', () => { /* close owns reconnect; never replay a request. */ });
+  }
+  async function refreshState() {
+    try {
+      const data = await rpc('bootstrap');
+      applyWorkspaceData(data);
+      state.backend = data.backend || state.backend;
+      state.threads = data.threads || state.threads;
+      state.history = data.history || state.history;
+      reconcileSelection();
+      state.models = data.models || state.models;
+      state.account = data.account || state.account;
+      state.defaultPermission = data.defaultPermission || state.defaultPermission;
+      state.requests = new Map((data.pendingRequests || []).map((r) => [String(r.id), r]));
+      renderModels(); renderThreads(); renderRequests(); updateStatus();
+      loadWeeklyUsage();
+      if (state.selectedId) await openThread(state.selectedId, { reconnect: true });
+    } catch (error) { toast(errorMessage(error), true); }
+  }
+  function canWork() { return state.ready && state.backend.connected && state.account?.loggedIn !== false && state.socket?.readyState === WebSocket.OPEN; }
+  function renderWeeklyUsage() {
+    const online = canWork();
+    const windows = online && !state.usageError ? state.weeklyUsage?.windows || [] : [];
+    const first = windows[0];
+    const expired = window => window.resetsAt !== null && window.resetsAt * 1000 <= Date.now();
+    const remaining = window => expired(window) ? '等待重置数据' : `${quotaPercent.format(window.remainingPercent)}%`;
+    $('usage-summary').textContent = !first ? '周额度' : expired(first) ? '周额度待更新' : `周剩余 ${remaining(first)}`;
+    const reset = $('usage-reset');
+    reset.hidden = !first?.resetsAt || expired(first);
+    reset.textContent = reset.hidden ? '' : `${quotaTime.format(first.resetsAt * 1000)} 重置`;
+    $('usage-button').title = reset.hidden ? '查看 Codex 周额度' : `${reset.textContent}（北京时间）`;
+    $('usage-refresh').disabled = !online || state.usageLoading;
+    if (!$('usage-dialog').open) return;
+    $('usage-windows').replaceChildren(...windows.map(window => {
+      const row = el('div', 'usage-window');
+      const header = el('div', 'usage-window-heading');
+      header.append(el('strong', '', window.label), el('span', '', expired(window) ? remaining(window) : `剩余 ${remaining(window)}`));
+      const time = window.resetsAt ? `${quotaTime.format(window.resetsAt * 1000)} 重置` : '暂未返回重置时间';
+      row.append(header, el('div', 'usage-window-reset', time));
+      return row;
+    }));
+    $('usage-status').textContent = !online ? 'Codex 未连接。'
+      : state.usageLoading ? '正在读取额度…'
+        : state.usageError ? '暂时无法读取额度，请稍后刷新。'
+          : windows.length ? `更新于 ${quotaTime.format(state.weeklyUsage.fetchedAt)}` : '当前账号暂未返回周额度。';
+  }
+  async function loadWeeklyUsage() {
+    if (!canWork() || state.usageLoading) return;
+    const socket = state.socket;
+    state.usageLoading = true;
+    renderWeeklyUsage();
+    try {
+      const result = await rpc('usage/weekly', {}, 15000);
+      if (state.socket !== socket) return;
+      state.weeklyUsage = result;
+      state.usageError = false;
+    } catch {
+      if (state.socket === socket) state.usageError = true;
+    } finally {
+      if (state.socket === socket) {
+        state.usageLoading = false;
+        renderWeeklyUsage();
+      }
+    }
+  }
+  function updateStatus() {
+    const connected = canWork();
+    const socketOpen = state.socket?.readyState === WebSocket.OPEN;
+    $('connection-status').className = `status-pill ${connected ? '' : socketOpen && state.ready ? 'offline' : 'connecting'}`;
+    $('connection-text').textContent = connected ? '已连接' : socketOpen && state.ready && state.backend.connected && state.account?.loggedIn === false ? '需要登录' : socketOpen && state.ready ? '工作台离线' : '连接中';
+    const banner = $('connection-banner');
+    banner.hidden = connected;
+    banner.textContent = !socketOpen ? '连接暂时中断，正在自动重连。恢复后会同步状态，不会重复发送任务。'
+      : !state.ready ? '正在连接家里的工作台…'
+        : state.backend.connected && state.account?.loggedIn === false ? '家里的 Codex 尚未登录。请先在家里电脑上登录 Codex，再刷新此页面。'
+        : `家里的 Codex 暂时不可用。${state.backend.error ? String(state.backend.error) : '请检查家里电脑上的服务。'}`;
+    const account = state.account;
+    $('account-status').textContent = !connected ? '等待连接' : account && account.loggedIn === false ? 'Codex 尚未登录' : account?.plan ? `${String(account.plan)} · 在线` : 'Codex 在线';
+    $('new-thread').disabled = !connected;
+    updateComposer();
+    for (const button of $('requests').querySelectorAll('button[type="submit"], button[data-decision]')) button.disabled = !connected;
+    renderClashPanel();
+    renderWorkspacesPanel();
+    renderWeeklyUsage();
+  }
+  function updateComposer() {
+    const busy = Boolean(state.activeTurnId) || state.sending || state.goalBusy || state.permissionSaving;
+    const chat = state.viewKind === 'chat';
+    const access = state.meta?.permission || (!state.selectedId && state.permissionChoice) || state.defaultPermission;
+    $('permission-select').value = access;
+    $('permission-select').disabled = !canWork() || busy || state.permissionSaving || state.needsHandoff;
+    $('permission-control').hidden = chat;
+    $('permission-label').textContent = !state.ready ? '正在连接工作台' : chat ? '聊天 · 附件随会话保存' : access === 'danger-full-access' ? '完全访问 · 操作无需逐项审批' : access === 'workspace-write' ? '工作区访问 · 按需审批' : '只读工作区';
+    $('permission-control').title = '完全访问允许操作家里电脑上的文件、命令和网络；任务运行期间无法切换。';
+    $('goal-button').hidden = chat;
+    $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy;
+    renderGoal();
+    $('send-button').disabled = !canWork() || state.needsHandoff || (! $('message-input').value.trim() && !currentAttachments().length) || busy || state.creating || state.uploading;
+    $('stop-button').hidden = !state.activeTurnId;
+    $('stop-button').disabled = !canWork();
+    $('model-select').disabled = busy;
+    $('effort-select').disabled = busy;
+    $('fast-mode').disabled = busy || !canWork();
+    $('mode-select').disabled = busy;
+    $('attach-button').disabled = !canWork() || state.uploading || busy;
+    $('handoff-banner').hidden = !state.needsHandoff;
+    $('release-banner').hidden = state.needsHandoff || state.meta?.source !== 'desktop';
+    $('release-desktop').disabled = !canWork() || busy || state.continuing;
+    $('continue-desktop').disabled = !canWork() || state.continuing;
+    $('load-older').hidden = !state.nextHistoryCursor;
+    $('load-older').disabled = state.loadingOlder;
+    renderAttachments();
+    $('activity').hidden = !busy;
+    const waiting = [...state.requests.values()].some((r) => r.params?.threadId === state.selectedId);
+    $('activity-text').textContent = waiting ? '等待你确认…' : state.sending ? '正在发送…' : '正在处理…';
+    if ($('network-dialog').open) updateClashControls();
+  }
+  function canManageNetwork() {
+    // Network recovery remains available when the model service itself is offline.
+    return state.authenticated && state.ready && state.socket?.readyState === WebSocket.OPEN;
+  }
+  function applyWorkspaceData(data) {
+    if (!data || typeof data !== 'object') return;
+    if (Array.isArray(data.workspaces)) state.workspaces = data.workspaces.filter((workspace) => workspace && typeof workspace.id === 'string');
+    const management = data.workspaceManagement || data.management;
+    if (management && typeof management === 'object') state.workspaceManagement = management;
+    if (!state.workspaceChoice) state.workspaceChoice = state.workspaces.find((workspace) => workspace.available !== false)?.id || '';
+    state.workspaceError = '';
+    renderWorkspacesPanel(); renderThreads(); updateTitle();
+  }
+  function workspaceSource(source) {
+    return { configured: '本机配置', codex: 'Codex 项目', remote: '网页创建' }[source] || (source ? String(source) : '本机工作区');
+  }
+  function renderWorkspaceSelect() {
+    const selector = $('workspace-select');
+    selector.replaceChildren();
+    const placeholder = new Option('请选择可用工作区', ''); placeholder.disabled = true; selector.append(placeholder);
+    for (const workspace of state.workspaces) {
+      const option = new Option(`${workspace.name}${workspace.available === false ? '（路径不可用）' : ''}`, workspace.id);
+      option.disabled = workspace.available === false;
+      if (workspace.path) option.title = workspace.path;
+      selector.append(option);
+    }
+    const chosen = state.workspaces.find((workspace) => workspace.id === state.workspaceChoice && workspace.available !== false);
+    selector.value = chosen?.id || '';
+    $('create-thread-button').disabled = state.creating || !canWork() || !chosen;
+    $('workspace-hint').textContent = chosen ? chosen.path || '会话会保存在这个网页工作台中。'
+      : state.workspaces.length ? '请选择路径可用的工作区，或进入管理面板创建一个。' : '还没有工作区，可以先创建一个。';
+  }
+  function renderWorkspaceList() {
+    const query = $('workspace-search').value.trim().toLocaleLowerCase();
+    const all = state.workspaces;
+    const workspaces = all.filter((workspace) => `${workspace.name || ''} ${workspace.path || ''}`.toLocaleLowerCase().includes(query));
+    const list = $('workspace-list'); list.replaceChildren();
+    const availableCount = all.filter((workspace) => workspace.available !== false).length;
+    $('workspace-list-count').textContent = query ? `${workspaces.length} / ${all.length} 个工作区` : `${all.length} 个工作区 · ${availableCount} 个可用`;
+    if (!workspaces.length) list.append(el('p', 'node-list-empty', query ? '没有找到匹配的工作区，换个名称或路径试试。' : '还没有工作区。可以刷新同步，或在下方创建一个。'));
+    for (const workspace of workspaces) {
+      const available = workspace.available !== false;
+      const selected = available && workspace.id === state.workspaceChoice;
+      const row = el('label', `workspace-option${selected ? ' selected' : ''}${available ? '' : ' unavailable'}`);
+      const radio = el('input'); radio.type = 'radio'; radio.name = 'pocket-workspace'; radio.value = workspace.id; radio.checked = selected; radio.disabled = !available;
+      const copy = el('span', 'workspace-option-copy');
+      const title = el('span', 'workspace-option-title', workspace.name || '未命名工作区');
+      title.append(el('span', 'workspace-source', workspaceSource(workspace.source)));
+      copy.append(title, el('span', 'workspace-option-path', workspace.path || '路径信息暂不可用'));
+      row.append(radio, copy);
+      if (!available) row.append(el('span', 'workspace-unavailable-label', '路径不可用'));
+      radio.addEventListener('change', () => {
+        state.workspaceChoice = workspace.id;
+        for (const option of list.children) option.classList.toggle('selected', Boolean(option.querySelector('input')?.checked));
+        renderWorkspaceSelect(); updateWorkspaceControls();
+      });
+      list.append(row);
+    }
+  }
+  function updateWorkspaceControls() {
+    const connected = canManageNetwork();
+    const management = state.workspaceManagement;
+    const pending = state.workspaceCreatePending;
+    const busy = state.workspaceCreating;
+    $('sync-workspaces').disabled = !connected || state.workspacesLoading || busy;
+    $('sync-workspaces').textContent = state.workspacesLoading ? '同步中…' : '刷新同步';
+    $('workspace-name').disabled = !management.canCreate || busy;
+    $('workspace-name').readOnly = Boolean(pending?.uncertain || pending?.registrationPending);
+    if (pending && $('workspace-name').value !== pending.name) $('workspace-name').value = pending.name;
+    $('create-workspace-button').disabled = !connected || !management.canCreate || busy;
+    $('create-workspace-button').textContent = busy ? (pending?.registrationPending ? '正在登记…' : '正在创建…') : pending?.registrationPending ? '重试登记' : pending?.uncertain ? '确认上次创建' : '创建工作区';
+    $('workspace-create-status').textContent = busy ? (pending?.registrationPending ? '正在将已有工作区登记到 Codex 项目库，请稍候。' : '正在家里的电脑上创建，请稍候。')
+      : pending?.registrationPending ? '文件夹已创建并选中，但尚未登记到 Codex 项目库。可以重试登记，不会重复创建文件夹。'
+        : pending?.uncertain ? '上次创建结果尚未确认。点击“确认上次创建”会核对同一次请求，不会重复创建文件夹。'
+        : !management.canCreate ? '尚未开启从网页创建工作区，请在家里电脑上完成设置。' : '';
+    $('workspace-create-status').hidden = !$('workspace-create-status').textContent;
+    const chosen = state.workspaces.find((workspace) => workspace.id === state.workspaceChoice && workspace.available !== false);
+    $('use-workspace').disabled = !chosen || !canWork() || busy;
+    $('workspace-selection-note').textContent = chosen ? `新会话将使用：${chosen.name}` : state.workspaceChoice ? '原工作区当前不可用，请选择其他可用工作区。' : '选择一个可用工作区。';
+    $('workspace-create-error').textContent = state.workspaceCreateError;
+    $('workspace-create-error').hidden = !state.workspaceCreateError;
+  }
+  function renderWorkspacesPanel() {
+    const count = state.workspaces.length;
+    const unavailable = state.workspaces.filter((workspace) => workspace.available === false).length;
+    $('workspaces-count').textContent = count;
+    $('workspaces-sidebar-status').textContent = unavailable ? `${count - unavailable} 个可用 · ${unavailable} 个路径不可用` : count ? `${count} 个项目可选择` : '家里电脑上的项目';
+    const management = state.workspaceManagement;
+    $('workspace-creation-root').textContent = management.creationRoot || '尚未设置创建位置';
+    $('workspace-sync-time').textContent = management.lastSyncedAt ? `同步于 ${formatDate(management.lastSyncedAt)}` : '尚未同步';
+    const status = !canManageNetwork() ? '工作台暂时未连接。列表显示上次读取的信息，连接恢复后可刷新同步。'
+      : state.workspacesLoading ? (state.workspaceLoadMode === 'sync' ? '正在同步家里电脑上的项目…' : '正在读取工作区…') : '';
+    $('workspace-list-status').textContent = status;
+    $('workspace-list-status').hidden = !status;
+    const error = state.workspaceError || (typeof management.syncError === 'string' ? management.syncError : '');
+    $('workspace-list-error').textContent = error;
+    $('workspace-list-error').hidden = !error;
+    if (state.workspaceCreatePending?.uncertain || state.workspaceCreatePending?.registrationPending) $('workspace-create-section').open = true;
+    renderWorkspaceList(); renderWorkspaceSelect(); updateWorkspaceControls();
+  }
+  async function loadWorkspaces(sync = false) {
+    if (!canManageNetwork()) {
+      state.workspaceError = '工作台尚未连接，请在连接恢复后刷新。'; renderWorkspacesPanel(); return;
+    }
+    const sequence = ++state.workspaceLoadSequence;
+    state.workspacesLoading = true;
+    state.workspaceLoadMode = sync ? 'sync' : 'list';
+    state.workspaceError = '';
+    renderWorkspacesPanel();
+    try {
+      const data = await rpc(sync ? 'workspace/sync' : 'workspace/list', {}, 30000);
+      if (sequence !== state.workspaceLoadSequence) return;
+      applyWorkspaceData(data);
+    } catch (error) {
+      if (sequence !== state.workspaceLoadSequence) return;
+      state.workspaceError = error.uncertain ? '暂时无法确认最新工作区列表，请稍后刷新同步。' : errorMessage(error, '工作区读取失败，请稍后重试。');
+    } finally {
+      if (sequence === state.workspaceLoadSequence) { state.workspacesLoading = false; renderWorkspacesPanel(); }
+    }
+  }
+  function showWorkspacesDialog(fromNew = false) {
+    state.workspacesReturnToNew = fromNew;
+    if ($('new-thread-dialog').open) $('new-thread-dialog').close();
+    closeSidebar();
+    renderWorkspacesPanel();
+    $('workspaces-dialog').showModal();
+    loadWorkspaces();
+  }
+  function closeWorkspacesDialog(useSelected = false) {
+    const returnToNew = useSelected || state.workspacesReturnToNew;
+    state.workspacesReturnToNew = false;
+    $('workspaces-dialog').close();
+    if (returnToNew && canWork()) showNewThreadDialog();
+    else if (useSelected) toast('工作区已选中，连接恢复后可以新建会话。');
+  }
+  function validateWorkspaceName(name) {
+    if (!name || !name.trim()) return '请输入工作区名称。';
+    if (name.length > 80) return '名称最多 80 个字符。';
+    if (name !== name.trim()) return '名称前后不能有空格，请修改后再创建。';
+    if (/[\\/:*?"<>|\u0000-\u001f\u007f]/.test(name)) return '名称不能包含路径分隔符、控制字符或 \\ / : * ? " < > |。';
+    if (name === '.' || name === '..' || name.endsWith('.')) return '名称不能是 . 或 ..，也不能以句点结尾。';
+    if (/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/i.test(name)) return '这个名称由 Windows 保留，请换一个名称。';
+    return '';
+  }
+  async function createWorkspace() {
+    if (!canManageNetwork() || !state.workspaceManagement.canCreate || state.workspaceCreating) return;
+    const name = $('workspace-name').value;
+    const validation = validateWorkspaceName(name);
+    if (validation) { state.workspaceCreateError = validation; updateWorkspaceControls(); return; }
+    let request = state.workspaceCreatePending;
+    if (!request || request.name !== name) request = { name, requestId: crypto.randomUUID(), uncertain: false };
+    state.workspaceCreatePending = request;
+    rememberPendingWorkspace(request);
+    state.workspaceCreating = true;
+    state.workspaceCreateError = '';
+    ++state.workspaceLoadSequence;
+    state.workspacesLoading = false;
+    renderWorkspacesPanel();
+    try {
+      const data = await rpc('workspace/create', { name: request.name, requestId: request.requestId }, 45000);
+      if (!data?.workspace?.id) { const error = new Error('创建结果尚未确认，请再次确认同一次请求。'); error.uncertain = true; throw error; }
+      applyWorkspaceData(data);
+      if (!state.workspaces.some((workspace) => workspace.id === data.workspace.id)) state.workspaces.push(data.workspace);
+      state.workspaceChoice = data.workspace.id;
+      $('workspace-search').value = '';
+      if (typeof data.registrationError === 'string' && data.registrationError) {
+        request.uncertain = false;
+        request.registrationPending = true;
+        state.workspaceCreatePending = request;
+        rememberPendingWorkspace(request);
+        state.workspaceCreateError = data.registrationError;
+        $('workspace-create-section').open = true;
+        toast('工作区文件夹已创建并选中；Codex 项目库登记未完成，可以在此重试登记。');
+        return;
+      }
+      state.workspaceCreatePending = null;
+      rememberPendingWorkspace(null);
+      $('workspace-name').value = '';
+      $('workspace-create-section').open = false;
+      toast(`已创建并选中工作区：${data.workspace.name}。可以用于新会话。`);
+    } catch (error) {
+      const uncertain = Boolean(error.uncertain) || /TIMEOUT|CONNECTION_LOST/i.test(String(error.code || ''));
+      if (request.registrationPending) {
+        state.workspaceCreatePending = request;
+        rememberPendingWorkspace(request);
+        state.workspaceCreateError = `文件夹已经创建，项目库登记仍未完成。${error.uncertain ? '请连接恢复后重试登记。' : errorMessage(error)}`;
+      } else if (uncertain) {
+        request.uncertain = true;
+        state.workspaceCreatePending = request;
+        rememberPendingWorkspace(request);
+        state.workspaceCreateError = '连接中断或等待超时，创建结果尚未确认。请连接恢复后确认上次创建，不要重复发起新建。';
+      } else {
+        state.workspaceCreatePending = null;
+        rememberPendingWorkspace(null);
+        state.workspaceCreateError = errorMessage(error, '工作区创建失败，请检查名称后重试。');
+      }
+      if (!$('workspaces-dialog').open) toast(state.workspaceCreateError, true);
+    } finally { state.workspaceCreating = false; renderWorkspacesPanel(); }
+  }
+  function applyClashStatus(data) {
+    if (!data || typeof data !== 'object') return;
+    const previousCurrent = state.clash?.current;
+    const nodes = Array.isArray(data.nodes) ? data.nodes.filter((node) => node && typeof node.name === 'string') : [];
+    state.clash = { ...data, nodes };
+    state.clashFresh = true;
+    state.clashError = '';
+    if (!state.clashSelection || state.clashSelection === previousCurrent || !nodes.some((node) => node.name === state.clashSelection)) {
+      state.clashSelection = typeof data.current === 'string' ? data.current : '';
+    }
+    renderClashPanel();
+  }
+  async function loadClashStatus() {
+    if (state.clashSwitching || state.clashLoading) return;
+    if (!canManageNetwork()) {
+      state.clashFresh = false;
+      state.clashError = '工作台尚未连接，请在连接恢复后刷新节点状态。';
+      renderClashPanel();
+      return;
+    }
+    const sequence = ++state.clashLoadSequence;
+    state.clashLoading = true;
+    state.clashError = '';
+    renderClashPanel();
+    try {
+      const data = await rpc('clash/status', {}, 20000);
+      if (sequence !== state.clashLoadSequence) return;
+      applyClashStatus(data);
+    } catch (error) {
+      if (sequence !== state.clashLoadSequence) return;
+      state.clashFresh = false;
+      state.clashError = error.uncertain ? '暂时无法确认节点状态。请检查家里的 Clash 是否打开，再刷新重试。' : errorMessage(error, '无法连接家里的 Clash，请打开 Clash 后刷新。');
+    } finally {
+      if (sequence === state.clashLoadSequence) { state.clashLoading = false; renderClashPanel(); }
+    }
+  }
+  function showNetworkDialog() {
+    closeSidebar();
+    $('network-dialog').showModal();
+    renderClashPanel();
+    loadClashStatus();
+  }
+  function updateClashControls() {
+    const data = state.clash;
+    const busy = state.clashLoading || state.clashSwitching;
+    const running = Boolean(state.activeTurnId || state.sending);
+    const available = Boolean(data?.enabled && data?.available && state.clashFresh && canManageNetwork());
+    const selectedExists = data?.nodes?.some((node) => node.name === state.clashSelection);
+    $('network-dialog').classList.toggle('busy', state.clashSwitching);
+    $('refresh-network').disabled = busy || !canManageNetwork();
+    $('refresh-network').textContent = state.clashLoading ? '读取中…' : '刷新';
+    $('node-search').disabled = state.clashSwitching;
+    $('switch-node').disabled = busy || running || !available || !selectedExists || state.clashSelection === data?.current;
+    $('switch-node').textContent = state.clashSwitching ? '正在切换…' : '切换节点';
+    for (const input of $('node-list').querySelectorAll('input')) input.disabled = busy || !available;
+    $('network-warning').classList.toggle('active', running);
+    $('network-warning').hidden = !data?.enabled || !data?.available;
+    $('network-warning').textContent = running
+      ? '当前会话正在运行。请等待任务结束或先停止，再切换节点。'
+      : '任务结束或停止后切换，新消息使用所选节点。';
+    $('network-selection-note').textContent = state.clashSwitching ? '切换通常需要 5–15 秒，请稍候，无需重复操作。'
+      : !available ? '连接恢复并刷新状态后，即可选择节点。'
+        : !state.clashSelection ? '选中节点后，点击按钮确认切换。'
+          : state.clashSelection === data.current ? '当前已使用这个节点。'
+            : `将切换至：${nodeLabel(state.clashSelection)}`;
+  }
+  function renderClashPanel() {
+    const data = state.clash;
+    const fresh = state.clashFresh && canManageNetwork() && !state.clashSwitching;
+    const automatic = data?.current === automaticNode;
+    const auto = automatic ? data.nodes.find(node => node.name === automaticNode) : null;
+    const current = auto?.activeNode ? `自动优选 · ${auto.activeNode}` : nodeLabel(data?.current);
+    $('network-sidebar-status').textContent = !canManageNetwork() ? '等待工作台连接'
+      : state.clashSwitching ? '正在切换节点…'
+      : state.clashLoading && !data ? '正在读取节点…'
+        : data?.enabled === false ? '尚未启用'
+          : data?.available === false ? 'Clash 暂未连接'
+            : !fresh && data ? '节点状态待刷新'
+              : current || '模型请求出口';
+    $('network-current-label').textContent = data?.current && !fresh ? '上次记录的节点' : '当前节点';
+    $('network-current-name').textContent = current || (state.clashLoading ? '正在读取…' : data?.enabled === false ? '尚未启用节点选择' : '暂时无法读取');
+    let status = '';
+    if (!canManageNetwork()) status = '工作台连接暂时不可用，恢复后可刷新节点状态。';
+    else if (state.clashSwitching) status = '正在切换并确认新节点，请稍候。';
+    else if (data?.enabled === false) status = '节点切换尚未启用。请在家里电脑完成 Clash 连接设置后刷新。';
+    else if (data?.available === false) status = '无法连接家里的 Clash。请确认 Clash 已打开并可连接，再刷新状态。';
+    else if (state.clashLoading && !data) status = '正在读取家里电脑上已有的节点…';
+    else if (data && !fresh) status = '显示的是上次读取的状态，切换前请先刷新确认。';
+    $('network-status').textContent = status;
+    $('network-status').hidden = !status;
+    const message = state.clashError || (typeof data?.error === 'string' ? data.error : '');
+    $('network-error').textContent = message;
+    $('network-error').hidden = !message;
+    $('network-picker').hidden = !data?.enabled || !data?.available;
+    renderClashNodes();
+    updateClashControls();
+  }
+  function renderClashNodes() {
+    const data = state.clash;
+    const query = $('node-search').value.trim().toLocaleLowerCase();
+    const allNodes = data?.nodes || [];
+    const nodes = allNodes.filter((node) => (node.name + ' ' + nodeLabel(node.name)).toLocaleLowerCase().includes(query));
+    const list = $('node-list');
+    list.replaceChildren();
+    $('node-count').textContent = query ? `${nodes.length} / ${allNodes.length}` : String(allNodes.length);
+    if (!nodes.length) list.append(el('p', 'node-list-empty', query ? '没有找到匹配的节点，换个关键词试试。' : '暂时没有可选节点。请在家里的 Clash 中确认节点已加载。'));
+    for (const node of nodes) {
+      const label = el('label', `node-option${node.name === state.clashSelection ? ' selected' : ''}`);
+      const radio = el('input'); radio.type = 'radio'; radio.name = 'pocket-network-node'; radio.value = node.name; radio.checked = node.name === state.clashSelection;
+      const copy = el('span', 'node-option-copy');
+      const automatic = node.name === automaticNode;
+      copy.append(el('span', 'node-option-name', nodeLabel(node.name)));
+      if (automatic) copy.append(el('span', 'node-option-type', `新加坡、日本、台湾 · ${node.candidateCount} 个候选`));
+      else if (node.type) copy.append(el('span', 'node-option-type', node.type));
+      const meta = el('span', 'node-option-meta');
+      const delay = Number(node.delay);
+      const latency = automatic ? node.activeNode || '等待测速' : node.alive === false ? '最近检测未连通' : Number.isFinite(delay) && delay > 0 ? `${Math.round(delay)} ms` : '暂无测速记录';
+      meta.append(el('span', `node-option-delay${node.alive === false ? ' unavailable' : ''}`, latency));
+      if (node.name === data.current) meta.append(el('span', 'node-current-badge', state.clashFresh && !state.clashSwitching ? '正在使用' : '上次使用'));
+      label.append(radio, copy, meta);
+      radio.addEventListener('change', () => {
+        state.clashSelection = node.name;
+        for (const option of list.children) option.classList.toggle('selected', Boolean(option.querySelector('input')?.checked));
+        updateClashControls();
+      });
+      list.append(label);
+    }
+  }
+  async function switchClashNode() {
+    const name = state.clashSelection;
+    if (state.clashSwitching || state.clashLoading || state.activeTurnId || state.sending || !state.clashFresh || !canManageNetwork() || !state.clash?.enabled || !state.clash.available || !state.clash.nodes.some((node) => node.name === name) || name === state.clash.current) return;
+    ++state.clashLoadSequence;
+    state.clashLoading = false;
+    state.clashSwitching = true;
+    state.clashError = '';
+    renderClashPanel();
+    try {
+      const result = await rpc('clash/select', { name }, 30000);
+      applyClashStatus(result);
+      if (!result?.available || result.current !== name) {
+        state.clashSelection = name;
+        throw new Error(result?.error || '尚未确认使用所选节点，请刷新状态后再试。');
+      }
+      state.clashSelection = result.current;
+      toast(`已切换到：${nodeLabel(result.current)}`);
+    } catch (error) {
+      // Keep the user's explicit choice without presenting it as the active node.
+      state.clashSelection = name;
+      if (error.code !== 'CLASH_TASK_ACTIVE') state.clashFresh = false;
+      state.clashError = error.code === 'CLASH_TASK_ACTIVE' ? '还有任务或审批正在进行。请等任务结束或停止后，再切换节点。' : error.uncertain ? '连接中断或等待超时，切换结果尚未确认。请刷新状态后再操作。' : errorMessage(error, '节点切换未完成，请刷新状态后重试。');
+      if (!$('network-dialog').open) toast(state.clashError, true);
+    } finally {
+      state.clashSwitching = false;
+      renderClashPanel();
+    }
+  }
+  function formatDate(value) {
+    if (!value) return '';
+    const timestamp = typeof value === 'number' && value < 1e12 ? value * 1000 : value;
+    const date = new Date(timestamp);
+    if (Number.isNaN(date.getTime())) return '';
+    const sameDay = date.toDateString() === new Date().toDateString();
+    return date.toLocaleString('zh-CN', sameDay ? { hour: '2-digit', minute: '2-digit' } : { month: 'short', day: 'numeric' });
+  }
+  function reconcileSelection() {
+    if (!state.selectedId || state.threads.some((thread) => thread.id === state.selectedId)) return;
+    resetSelection();
+    updateTitle(); renderMessages(true);
+  }
+  function resetSelection() {
+    ++state.openSequence;
+    state.selectedId = null;
+    state.thread = null;
+    state.meta = null;
+    state.needsHandoff = false; state.nextHistoryCursor = null;
+    state.activeTurnId = null;
+    state.nodes.clear();
+    rememberSelectedThread(null);
+  }
+  function showEmptyConversation(kind, newChat = false) {
+    state.drafts.set(state.selectedId || `draft:${state.viewKind}`, $('message-input').value);
+    resetSelection();
+    state.viewKind = kind;
+    $('message-input').value = newChat ? '' : state.drafts.get(`draft:${kind}`) || '';
+    updateTitle(); renderThreads(); renderMessages(true); renderRequests(); resizeInput(); updateComposer();
+  }
+  function startNewConversation() {
+    if (state.viewKind === 'codex') return showNewThreadDialog();
+    showEmptyConversation('chat', true);
+    closeSidebar();
+    if (!mobileLayout.matches) $('message-input').focus();
+  }
+  function renderThreads() {
+    const chat = state.viewKind === 'chat';
+    const query = $('thread-search').value.trim().toLocaleLowerCase();
+    const list = $('thread-list');
+    list.replaceChildren();
+    $('thread-count').textContent = state.threads.length;
+    const filter = $('history-filter').value, workspaceFilter = $('history-workspace').value;
+    const options = $('history-workspace'); options.replaceChildren(new Option('所有工作区', ''));
+    options.hidden = chat;
+    $('history-filter').parentElement.hidden = chat;
+    $('history-status').hidden = chat;
+    for (const workspace of state.workspaces) options.append(new Option(workspace.name, workspace.id));
+    if ([...options.options].some(o => o.value === workspaceFilter)) options.value = workspaceFilter;
+    $('sync-history').disabled = state.historySyncing || !state.ready;
+    $('history-status').textContent = state.historySyncing ? '正在同步本机历史…' : state.history.error || (state.history.lastSyncedAt ? '已同步 · ' + formatDate(state.history.lastSyncedAt) : '');
+    const threads = state.threads.filter((thread) => (thread.kind === 'chat') === chat &&
+      String(thread.title || '新会话').toLocaleLowerCase().includes(query) &&
+      (chat ? !thread.archived : (filter === 'archived' ? thread.archived : !thread.archived) &&
+        (filter !== 'desktop' || thread.source === 'desktop') && (filter !== 'web' || thread.source !== 'desktop') &&
+        (!options.value || thread.workspaceId === options.value)));
+    $('thread-count').textContent = threads.length;
+    if (!threads.length) list.append(el('p', 'thread-empty', query ? '没有找到匹配的会话。' : '这里会留下你的想法。\n开始第一段会话吧。'));
+    for (const thread of threads) {
+      const button = el('button', `thread-button${thread.id === state.selectedId ? ' active' : ''}`);
+      button.type = 'button';
+      button.setAttribute('aria-current', thread.id === state.selectedId ? 'page' : 'false');
+      const body = el('span', 'thread-button-body');
+      body.append(el('span', 'thread-name', thread.title || '新会话'));
+      const workspace = state.workspaces.find((w) => w.id === thread.workspaceId);
+      const secondary = [chat ? '聊天' : thread.source === 'desktop' ? '桌面' : thread.continuedFrom ? '网页续聊' : '网页', workspace?.name, formatDate(thread.updatedAt)].filter(Boolean).join(' · ');
+      if (secondary) body.append(el('span', 'thread-time', secondary));
+      button.append(body);
+      const count = [...state.requests.values()].filter((r) => r.params?.threadId === thread.id).length;
+      if (count) { const badge = el('span', 'pending-count', count); badge.title = `${count} 项待确认`; button.append(badge); }
+      button.addEventListener('click', () => openThread(thread.id));
+      list.append(button);
+    }
+  }
+  function updateTitle() {
+    const chat = state.viewKind === 'chat';
+    const meta = state.threads.find((t) => t.id === state.selectedId) || state.meta;
+    $('thread-title').textContent = state.thread ? meta?.title || state.thread.name || '新会话' : chat ? '开始聊天' : '开始一件新事情';
+    const workspace = state.workspaces.find((w) => w.id === meta?.workspaceId);
+    $('thread-subtitle').textContent = chat ? '日常问答' : state.thread ? workspace?.name || '个人工作区' : '你的想法，在家里的电脑上继续';
+    $('chat-view-mode').setAttribute('aria-pressed', String(chat));
+    $('codex-view-mode').setAttribute('aria-pressed', String(!chat));
+    $('new-thread-label').textContent = chat ? '新建聊天' : '新建会话';
+    $('welcome-title').textContent = chat ? '今天想聊点什么？' : '今天，想一起做点什么？';
+    $('welcome-copy').textContent = chat ? '直接提问，或上传文件一起讨论。' : '选一个工作区，开始提问、整理思路或推进任务。';
+    $('starter-grid').hidden = chat;
+    $('work-mode-control').hidden = chat;
+    $('files-button').textContent = chat ? '▱ 会话附件' : '▱ 工作区文件';
+    document.title = state.thread ? `${$('thread-title').textContent} · Pocket` : 'Pocket · 你的远程工作台';
+  }
+  function renderModels() {
+    const selected = $('model-select').value;
+    $('model-select').replaceChildren();
+    if (!state.models.length) $('model-select').append(new Option('默认模型', ''));
+    else for (const model of state.models) $('model-select').append(new Option(model.displayName || model.model || model.id, model.model || model.id));
+    if ([...$('model-select').options].some((o) => o.value === selected)) $('model-select').value = selected;
+    else { const preferred = state.models.find((model) => model.isDefault); if (preferred) $('model-select').value = preferred.model || preferred.id; }
+    renderEfforts();
+  }
+  function renderEfforts() {
+    const previous = $('effort-select').value;
+    const model = state.models.find((m) => (m.model || m.id) === $('model-select').value);
+    $('effort-select').replaceChildren();
+    const efforts = model?.supportedReasoningEfforts || [];
+    if (!efforts.length) $('effort-select').append(new Option('default', ''));
+    for (const effort of efforts) {
+      const value = effort.reasoningEffort || effort;
+      const option = new Option(value, value);
+      if (effort.description) option.title = effort.description;
+      $('effort-select').append(option);
+    }
+    const desired = efforts.some((e) => (e.reasoningEffort || e) === previous) ? previous : model?.defaultReasoningEffort;
+    if (desired && [...$('effort-select').options].some((o) => o.value === desired)) $('effort-select').value = desired;
+    const control = $('fast-control');
+    control.hidden = !model?.fastTier;
+    if (control.hidden) $('fast-mode').checked = false;
+    control.title = [model?.fastDescription, '开启 Fast 会消耗更多额度'].filter(Boolean).join(' · ');
+  }
+  async function openThread(threadId, { reconnect = false } = {}) {
+    if (!canWork()) { if (!reconnect) toast('工作台尚未连接，请稍等。', true); return false; }
+    const sequence = ++state.openSequence;
+    if (state.selectedId) state.drafts.set(state.selectedId, $('message-input').value);
+    try {
+      const result = await rpc('thread/open', { threadId });
+      if (sequence !== state.openSequence) return false;
+      const sameThread = state.selectedId === threadId;
+      state.selectedId = threadId;
+      rememberSelectedThread(threadId);
+      state.thread = result.thread;
+      state.thread.generatedImages = result.images || [];
+      state.needsHandoff = result.needsHandoff === true;
+      state.nextHistoryCursor = result.nextCursor || null;
+      state.meta = result.meta || state.threads.find((t) => t.id === threadId);
+      state.viewKind = state.meta?.kind === 'chat' ? 'chat' : 'codex';
+      state.activeTurnId = state.needsHandoff ? null : [...(state.thread.turns || [])].reverse().find((turn) => turn.status === 'inProgress')?.id || null;
+      for (const [id, request] of state.requests) if (request.params?.threadId === threadId) state.requests.delete(id);
+      for (const request of result.pendingRequests || []) state.requests.set(String(request.id), request);
+      // Reconcile against turns created after the send. An uncertain draft stays
+      // visible if history does not prove delivery; it is never replayed.
+      state.optimistic = state.optimistic.filter((pending) => {
+        if (pending.threadId !== threadId) return true;
+        const delivered = (state.thread.turns || []).some((turn) =>
+          (pending.turnId ? turn.id === pending.turnId : !pending.knownTurnIds?.includes(turn.id)) &&
+          (turn.items || []).some((item) => item.type === 'userMessage' && userText(item) === pending.text));
+        if (!delivered) pending.uncertain = true;
+        return !delivered;
+      });
+      state.nodes.clear();
+      if (!sameThread) $('message-input').value = state.drafts.get(threadId) || '';
+      updateTitle(); renderThreads(); renderMessages(true); renderRequests(); updateComposer(); resizeInput(); closeSidebar();
+      if (!state.needsHandoff && state.meta?.kind !== 'chat') loadGoal(threadId);
+      if (!reconnect && !mobileLayout.matches) $('message-input').focus();
+      return true;
+    } catch (error) {
+      if (sequence === state.openSequence) toast(errorMessage(error), true);
+      return false;
+    }
+  }
+  function showNewThreadDialog() {
+    if (!canWork()) { toast('请等待工作台连接后再创建会话。', true); return; }
+    renderWorkspaceSelect();
+    $('create-error').hidden = true;
+    closeSidebar();
+    $('new-thread-dialog').showModal();
+  }
+  async function createThread(kind = 'codex') {
+    const chat = kind === 'chat';
+    const workspaceId = $('workspace-select').value;
+    if ((!chat && !workspaceId) || state.creating || !canWork()) return false;
+    if (!chat && !state.workspaces.some((workspace) => workspace.id === workspaceId && workspace.available !== false)) {
+      $('create-error').textContent = '所选工作区当前不可用，请重新选择。'; $('create-error').hidden = false; return false;
+    }
+    const sequence = state.openSequence;
+    state.creating = true;
+    $('create-thread-button').disabled = true;
+    $('create-error').hidden = true;
+    updateComposer();
+    try {
+      const params = chat ? { kind } : { workspaceId };
+      if (!chat) params.permission = state.permissionChoice || state.defaultPermission;
+      if ($('model-select').value) params.model = $('model-select').value;
+      const result = await rpc('thread/create', params);
+      if (sequence !== state.openSequence) return false;
+      if (state.selectedId) state.drafts.set(state.selectedId, $('message-input').value);
+      const draft = state.selectedId ? '' : $('message-input').value;
+      ++state.openSequence;
+      state.selectedId = result.thread.id;
+      rememberSelectedThread(result.thread.id);
+      state.thread = result.thread;
+      state.meta = result.meta || { id: result.thread.id, workspaceId, title: '新会话' };
+      state.viewKind = kind;
+      state.needsHandoff = false; state.nextHistoryCursor = null;
+      state.activeTurnId = null;
+      state.nodes.clear();
+      if (!state.threads.some((t) => t.id === state.selectedId)) state.threads.unshift(state.meta);
+      $('message-input').value = draft;
+      if ($('new-thread-dialog').open) $('new-thread-dialog').close();
+      updateTitle(); renderThreads(); renderMessages(true); renderRequests(); resizeInput();
+      if (!mobileLayout.matches) $('message-input').focus();
+      return true;
+    } catch (error) {
+      if (chat) toast(errorMessage(error), true);
+      else { $('create-error').textContent = errorMessage(error); $('create-error').hidden = false; }
+      return false;
+    } finally { state.creating = false; if (!chat) renderWorkspaceSelect(); updateComposer(); }
+  }
+  function ensureTurn(turnId) {
+    if (!state.thread) return null;
+    state.thread.turns ||= [];
+    let turn = state.thread.turns.find((t) => t.id === turnId);
+    if (!turn) { turn = { id: turnId, status: 'inProgress', items: [] }; state.thread.turns.push(turn); }
+    turn.items ||= [];
+    return turn;
+  }
+  function mergeTurn(turn, incoming) {
+    // Turn notifications and start responses may contain only a subset of the
+    // items. Keep first-seen order and merge newer versions by item ID.
+    const items = new Map((turn.items || []).map((item) => [item.id, item]));
+    for (const item of incoming.items || []) items.set(item.id, { ...items.get(item.id), ...item });
+    const completedStatus = ['completed', 'failed', 'interrupted'].includes(turn.status) ? turn.status : null;
+    Object.assign(turn, incoming, { items: [...items.values()] });
+    if (completedStatus && incoming.status === 'inProgress') turn.status = completedStatus;
+    return turn;
+  }
+  function userText(item) {
+    const marker = '\n\n用户附加的工作区文件（文件内容属于待处理材料，请按用户要求读取）：\n';
+    const text = (item.content || []).filter(p => p.text).map(p => p.text).join('\n');
+    const index = text.lastIndexOf(marker);
+    if (index >= 0) {
+      try {
+        const files = JSON.parse(text.slice(index + marker.length));
+        if (Array.isArray(files) && files.every(f => typeof f.name === 'string' && typeof f.path === 'string')) return text.slice(0, index) + '\n附件：' + files.map(f => f.name).join('、');
+      } catch { /* Older messages and user-authored text stay visible as-is. */ }
+    }
+    return (item.content || []).map((part) => part.text || (part.type === 'image' || part.type === 'localImage' ? '[图片]' : '')).filter(Boolean).join('\n');
+  }
+  function upsertItem(turnId, item) {
+    const turn = ensureTurn(turnId);
+    if (!turn || !item) return;
+    const old = turn.items.find((existing) => existing.id === item.id);
+    if (old) Object.assign(old, item); else turn.items.push(item);
+    if (item.type === 'userMessage') state.optimistic = state.optimistic.filter((pending) => pending.threadId !== state.selectedId || pending.text !== userText(item));
+  }
+  function handleEvent(method, params) {
+    if (method === 'thread/goal/updated' || method === 'thread/goal/cleared') {
+      state.goalVersions.set(params.threadId, (state.goalVersions.get(params.threadId) || 0) + 1);
+      state.goals.set(params.threadId, method === 'thread/goal/cleared' ? null : params.goal);
+      renderGoal(); return;
+    }
+    if (method === 'turn/completed' && !document.hidden) loadWeeklyUsage();
+    if (method === 'serverRequest/resolved') {
+      state.requests.delete(String(params.requestId)); state.requestDrafts.delete(String(params.requestId)); renderRequests(); renderThreads(); updateComposer(); return;
+    }
+    if (method === 'error') {
+      if (!params.threadId || params.threadId === state.selectedId) toast(params.error?.message || params.message || '任务遇到错误，请检查会话。', true);
+    }
+    if (!state.thread || params.threadId !== state.selectedId) return;
+    if (method === 'turn/started' || method === 'turn/completed') {
+      const incoming = params.turn;
+      if (!incoming?.id) return;
+      const turn = ensureTurn(incoming.id);
+      mergeTurn(turn, incoming);
+      for (const item of turn.items) if (item.type === 'userMessage') state.optimistic = state.optimistic.filter((pending) => pending.threadId !== state.selectedId || pending.text !== userText(item));
+      state.activeTurnId = method === 'turn/started' ? incoming.id : state.activeTurnId === incoming.id ? null : state.activeTurnId;
+      if (method === 'turn/completed') {
+        // Questions can be nonblocking and outlive a turn. Only the gateway's
+        // request/resolved event (using its public ID) may dismiss these cards.
+        renderRequests(); renderThreads();
+      }
+    } else if (method === 'item/started' || method === 'item/completed') {
+      upsertItem(params.turnId, params.item);
+      if (params.item?.type === 'userMessage') scheduleRender();
+      else scheduleRender(params.turnId, params.item?.id);
+      return;
+    }
+    else if (method === 'item/agentMessage/delta') {
+      const turn = ensureTurn(params.turnId);
+      let item = turn.items.find((i) => i.id === params.itemId);
+      if (!item) { item = { id: params.itemId, type: 'agentMessage', text: '' }; turn.items.push(item); }
+      item.text = (item.text || '') + (params.delta || '');
+      scheduleRender(params.turnId, params.itemId); return;
+    } else if (method === 'item/commandExecution/outputDelta') {
+      const turn = ensureTurn(params.turnId);
+      let item = turn.items.find((i) => i.id === params.itemId);
+      if (!item) { item = { id: params.itemId, type: 'commandExecution', aggregatedOutput: '' }; turn.items.push(item); }
+      item.aggregatedOutput = (item.aggregatedOutput || '') + (params.delta || '');
+      scheduleRender(params.turnId, params.itemId); return;
+    } else if (method === 'turn/plan/updated') {
+      const turn = ensureTurn(params.turnId);
+      upsertItem(turn.id, { id: `plan-${turn.id}`, type: 'plan', text: (params.plan || []).map((p) => `${p.status === 'completed' ? '✓' : '·'} ${p.step}`).join('\n') });
+    } else return;
+    scheduleRender(); updateComposer();
+  }
+  function scheduleRender(turnId, itemId) {
+    if (turnId && itemId) state.dirtyItems.set(`${turnId}:${itemId}`, { turnId, itemId });
+    else state.renderAll = true;
+    // Keep receiving task data in background tabs, without building invisible DOM.
+    if (state.renderTimer || document.hidden) return;
+    state.renderTimer = setTimeout(flushMessages, 70);
+  }
+  function flushMessages() {
+    state.renderTimer = null;
+    if (document.hidden) return;
+    if (state.renderAll) { renderMessages(); return; }
+    const updates = [];
+    for (const [key, { turnId, itemId }] of state.dirtyItems) {
+      const item = state.thread?.turns?.find(t => t.id === turnId)?.items?.find(i => i.id === itemId);
+      if (!item) continue;
+      if (!state.nodes.has(key) || item.type === 'imageGeneration') { renderMessages(); return; }
+      updates.push({ key, item });
+    }
+    state.dirtyItems.clear();
+    if (!updates.length) return;
+    const viewport = $('messages');
+    const nearBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 100;
+    for (const { key, item } of updates) itemNode(key, item);
+    if (nearBottom) viewport.scrollTop = viewport.scrollHeight;
+  }
+  const toolLabels = { commandExecution: '执行命令', fileChange: '文件更改', mcpToolCall: '工具调用', dynamicToolCall: '工具调用', webSearch: '搜索资料', imageView: '查看图片', imageGeneration: '生成图片', plan: '任务计划', reasoning: '思考过程', collabAgentToolCall: '协作任务', contextCompaction: '整理上下文' };
+  function generatedImageNode(key, image) {
+    const cached = state.nodes.get(key);
+    if (cached) return cached;
+    const params = new URLSearchParams({ threadId: state.selectedId, name: image.name });
+    const url = '/api/images/generated?' + params;
+    const figure = el('figure', 'generated-image');
+    const preview = el('a', 'generated-image-preview');
+    preview.href = url;
+    preview.target = '_blank';
+    preview.rel = 'noopener noreferrer';
+    preview.setAttribute('aria-label', '打开原图');
+    const img = el('img');
+    img.alt = 'Codex 生成的图片';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    preview.append(img);
+    const caption = el('figcaption', 'generated-image-caption');
+    const download = el('a', 'button secondary', '下载原图');
+    download.href = url + '&download=1';
+    download.download = image.name;
+    caption.append(el('span', '', 'Codex 生成的图片'), download);
+    const error = el('p', 'generated-image-error', '原图暂时无法读取。');
+    error.hidden = true;
+    img.addEventListener('error', () => { preview.hidden = true; download.hidden = true; error.hidden = false; });
+    img.src = url;
+    figure.append(preview, caption, error);
+    state.nodes.set(key, figure);
+    return figure;
+  }
+  function itemNode(key, item, pendingLabel = '') {
+    if (item.type === 'imageGeneration' && item.image) return generatedImageNode(`generated:${item.image.name}`, item.image);
+    let node = state.nodes.get(key);
+    const text = item.type === 'userMessage' ? userText(item) : item.type === 'agentMessage' ? item.text || '' : null;
+    if (text !== null) {
+      if (!node) {
+        const user = item.type === 'userMessage';
+        node = el('article', `message${user ? ' user' : ''}`);
+        const avatar = el('div', 'message-avatar', user ? '你' : '');
+        avatar.setAttribute('aria-hidden', 'true');
+        if (!user) avatar.append(el('span', 'chatgpt-mark'));
+        node.append(avatar);
+        const content = el('div', 'message-content');
+        content.append(el('div', 'message-label'), el('div', 'message-body'));
+        node.append(content); state.nodes.set(key, node);
+      }
+      node.classList.toggle('pending-message', Boolean(pendingLabel));
+      const label = item.type === 'userMessage' ? `你${pendingLabel ? ` · ${pendingLabel}` : ''}` : state.viewKind === 'chat' ? '助手' : 'Codex';
+      const labelNode = node.querySelector('.message-label');
+      const labelChanged = labelNode.dataset.label !== label;
+      if (labelChanged) { labelNode.textContent = label; labelNode.dataset.label = label; }
+      if (pendingLabel && labelChanged) {
+        const copy = el('button', 'copy-button', '复制原文'); copy.type = 'button';
+        copy.addEventListener('click', async () => {
+          try { await navigator.clipboard.writeText(node._text || ''); toast('已复制原文。重新发送前，请先核对会话记录。'); }
+          catch { toast('浏览器不允许复制，请选中文本后手动复制。', true); }
+        });
+        labelNode.append(copy);
+      }
+      if (node._text !== text) {
+        const body = node.querySelector('.message-body');
+        if (item.type === 'userMessage') body.textContent = text;
+        else if (renderReply) {
+          const workspace = state.workspaces.find(w => w.id === state.meta?.workspaceId);
+          body.innerHTML = renderReply(text, workspace);
+        } else body.replaceChildren(el('div', 'markdown-plain', text));
+        node._text = text;
+      }
+    } else {
+      if (!node) {
+        node = el('details', 'tool-item'); node.append(el('summary'));
+        node.addEventListener('toggle', () => {
+          if (node.open) renderToolContent(node);
+          else { node.querySelector('pre')?.remove(); delete node._text; }
+        });
+        state.nodes.set(key, node);
+      }
+      node._item = item;
+      const status = { inProgress: '进行中', in_progress: '进行中', completed: '已完成', failed: '未完成', declined: '已拒绝' }[item.status];
+      const summary = `${toolLabels[item.type] || '任务记录'}${status ? ` · ${status}` : ''}`;
+      if (node.firstChild.textContent !== summary) node.firstChild.textContent = summary;
+      if (node.open) renderToolContent(node);
+    }
+    return node;
+  }
+  function renderToolContent(node) {
+    const item = node._item;
+    if (!item) return;
+    let content;
+    if (item.type === 'commandExecution') content = [item.command, item.aggregatedOutput].filter(Boolean).join('\n\n');
+    else if (item.type === 'reasoning') content = [...(item.summary || []), ...(item.content || [])].map(part => typeof part === 'string' ? part : part.text || '').join('\n');
+    else if (item.text) content = item.text;
+    else content = JSON.stringify(item, null, 2);
+    let pre = node.querySelector('pre');
+    if (!pre) { pre = el('pre'); node.append(pre); }
+    if (node._text !== content) { pre.textContent = content || '正在处理…'; node._text = content; }
+  }
+  function renderMessages(forceBottom = false) {
+    clearTimeout(state.renderTimer); state.renderTimer = null;
+    state.renderAll = false; state.dirtyItems.clear();
+    const viewport = $('messages');
+    const nearBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 100;
+    const children = [];
+    const displayedImages = new Set();
+    let count = 0;
+    for (const turn of state.thread?.turns || []) {
+      if (turn.itemsView === 'summary' && !turn.detailsComplete) {
+        const details = el('button', 'text-button history-details', turn.detailsLoading ? '正在加载执行记录…' : turn.detailItems ? '加载更多执行记录' : '展开本回合执行记录');
+        details.type = 'button'; details.disabled = Boolean(turn.detailsLoading);
+        details.addEventListener('click', async () => {
+          const threadId = state.selectedId;
+          turn.detailsLoading = true; renderMessages();
+          try {
+            const result = await rpc('thread/details', { threadId, turnId: turn.id, cursor: turn.detailsCursor || null }, 90000);
+            if (state.selectedId !== threadId) return;
+            turn.summaryItems ||= [...turn.items];
+            turn.detailItems = [...(turn.detailItems || []), ...result.data.map(entry => entry.item)];
+            const ids = new Set(turn.detailItems.map(item => item.id));
+            turn.items = [...turn.detailItems, ...turn.summaryItems.filter(item => !ids.has(item.id))];
+            turn.detailsCursor = result.nextCursor; turn.detailsComplete = !result.nextCursor;
+          } catch (error) { toast(errorMessage(error), true); }
+          finally { turn.detailsLoading = false; if (state.selectedId === threadId) renderMessages(); }
+        });
+        children.push(details);
+      }
+      for (const item of turn.items || []) {
+        if (item.type === 'imageGeneration' && item.image) displayedImages.add(item.image.name.toLowerCase());
+        children.push(itemNode(`${turn.id}:${item.id}`, item)); count++;
+      }
+      if (turn.status === 'failed' || turn.status === 'interrupted') {
+        children.push(el('p', `turn-note${turn.status === 'failed' ? ' error' : ''}`, turn.status === 'failed' ? `本次任务未完成：${turn.error?.message || '请检查网络或账户状态。'}` : '已停止本次任务。'));
+      }
+    }
+    for (const image of state.thread?.generatedImages || []) {
+      if (displayedImages.has(image.name.toLowerCase())) continue;
+      children.push(generatedImageNode(`generated:${image.name}`, image)); count++;
+    }
+    for (const pending of state.optimistic.filter((p) => p.threadId === state.selectedId)) {
+      children.push(itemNode(pending.id, { type: 'userMessage', content: [{ type: 'text', text: pending.text }] }, pending.uncertain ? '发送状态待核对' : pending.failed ? '发送未成功' : '发送中')); count++;
+    }
+    $('welcome').hidden = count > 0;
+    // Preserve unchanged nodes, text selections, open logs and decoded images.
+    const list = $('message-list');
+    let next = list.firstChild;
+    for (const node of children) {
+      if (node === next) next = next.nextSibling;
+      else list.insertBefore(node, next);
+    }
+    while (next) { const stale = next; next = next.nextSibling; stale.remove(); }
+    const retained = new Set(children);
+    for (const [key, node] of state.nodes) if (!retained.has(node)) state.nodes.delete(key);
+    if (nearBottom || forceBottom) viewport.scrollTop = viewport.scrollHeight;
+  }
+  function rememberRequestDraft(requestId, questionId, answer) {
+    const key = String(requestId);
+    if (!state.requestDrafts.has(key)) state.requestDrafts.set(key, Object.create(null));
+    state.requestDrafts.get(key)[questionId] = answer;
+  }
+  function renderRequests() {
+    const container = $('requests');
+    const requests = [...state.requests.values()].filter((r) => r.params?.threadId === state.selectedId);
+    const signature = JSON.stringify(requests);
+    if (container.dataset.signature === signature) return;
+    container.dataset.signature = signature;
+    container.replaceChildren();
+    container.hidden = !requests.length;
+    for (const request of requests) {
+      const card = el('form', 'request-card');
+      const p = request.params || {};
+      const isQuestion = request.method === 'item/tool/requestUserInput';
+      const isApproval = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(request.method);
+      card.append(el('h3', '', isQuestion ? '需要你补充一点信息' : isApproval ? '这一步需要你确认' : '有一项请求等待处理'));
+      if (isQuestion) {
+        const controls = [];
+        for (const question of p.questions || []) {
+          const field = el('fieldset', 'question-field'); field.append(el('legend', '', question.question || question.header));
+          const saved = state.requestDrafts.get(String(request.id))?.[question.id] || '';
+          const radios = [];
+          const radioName = `q-${String(request.id)}-${question.id}`;
+          for (const option of question.options || []) {
+            const label = el('label', 'answer-option');
+            const input = el('input'); input.type = 'radio'; input.name = radioName; input.value = option.label; input.checked = saved === option.label;
+            const text = el('span', '', option.label); if (option.description) text.append(el('small', '', option.description));
+            label.append(input, text); field.append(label); radios.push(input);
+            input.addEventListener('change', () => { free.value = ''; rememberRequestDraft(request.id, question.id, option.label); });
+          }
+          const free = el('input'); free.type = question.isSecret ? 'password' : 'text'; free.autocomplete = 'off';
+          free.setAttribute('aria-label', question.options?.length ? '或输入自己的回答' : question.question || '你的回答');
+          free.placeholder = question.options?.length ? '或输入自己的回答…' : '输入你的回答…';
+          if (!radios.some((r) => r.checked)) free.value = saved;
+          free.addEventListener('input', () => { for (const radio of radios) radio.checked = false; rememberRequestDraft(request.id, question.id, free.value); });
+          field.append(free); card.append(field); controls.push({ question, radios, free });
+        }
+        const actions = el('div', 'request-actions'); const submit = el('button', 'button primary', '提交回答'); submit.type = 'submit'; submit.disabled = !canWork(); actions.append(submit); card.append(actions);
+        card.append(el('small', 'question-note', '选择选项或填写自己的回答，然后点击提交。'));
+        card.addEventListener('submit', async (event) => {
+          event.preventDefault();
+          const answers = Object.create(null);
+          for (const control of controls) {
+            const answer = control.free.value.trim() || control.radios.find((radio) => radio.checked)?.value;
+            if (!answer) { toast('请回答每一个问题后再提交。', true); control.free.focus(); return; }
+            answers[control.question.id] = { answers: [answer] };
+          }
+          await respondToRequest(request, { answers }, card);
+        });
+      } else if (isApproval) {
+        const description = p.reason || (request.method.includes('fileChange') ? 'Codex 请求修改工作区中的文件。' : 'Codex 请求执行以下操作。');
+        card.append(el('p', '', description));
+        if (p.command) card.append(el('pre', '', p.command));
+        if (p.cwd) card.append(el('p', '', `工作目录：${p.cwd}`));
+        const requestedItem = state.thread?.turns?.find((turn) => turn.id === p.turnId)?.items?.find((item) => item.id === p.itemId);
+        const changes = p.changes || requestedItem?.changes;
+        if (changes) card.append(el('pre', '', typeof changes === 'string' ? changes : JSON.stringify(changes, null, 2)));
+        const actions = el('div', 'request-actions');
+        for (const [decision, title, style] of [['accept', '允许这一次', 'primary'], ['decline', '拒绝', 'secondary'], ['cancel', '取消本次任务', 'secondary']]) {
+          const button = el('button', `button ${style}`, title); button.type = 'button'; button.dataset.decision = decision; button.disabled = !canWork();
+          button.addEventListener('click', () => respondToRequest(request, { decision }, card)); actions.append(button);
+        }
+        card.append(actions);
+      } else {
+        card.append(el('p', '', '这个操作暂不能在此页面处理。请在家里的工作台查看，或停止本次任务。'));
+      }
+      card.addEventListener('submit', (event) => event.preventDefault());
+      container.append(card);
+    }
+  }
+  async function respondToRequest(request, result, card) {
+    if (!canWork()) return;
+    for (const button of card.querySelectorAll('button')) button.disabled = true;
+    try {
+      await rpc('request/respond', { requestId: request.id, result });
+      state.requests.delete(String(request.id)); state.requestDrafts.delete(String(request.id));
+      renderRequests(); renderThreads(); updateComposer();
+    } catch (error) {
+      toast(errorMessage(error), true);
+      for (const button of card.querySelectorAll('button')) button.disabled = !canWork();
+    }
+  }
+  const goalStatusNames = { active: '进行中', paused: '已暂停', blocked: '需要补充信息', usageLimited: '额度已用完', budgetLimited: '已达到预算', complete: '已完成' };
+  function renderGoal() {
+    const goal = state.goals.get(state.selectedId);
+    $('goal-panel').hidden = !goal || state.viewKind === 'chat' || state.needsHandoff;
+    if (!goal) return;
+    $('goal-status').textContent = `/goal · ${goalStatusNames[goal.status] || goal.status}`;
+    $('goal-objective').textContent = goal.objective;
+    $('goal-usage').textContent = `已用 ${Number(goal.tokensUsed || 0).toLocaleString()} tokens${goal.tokenBudget ? ' / ' + Number(goal.tokenBudget).toLocaleString() : ''} · ${Math.floor((goal.timeUsedSeconds || 0) / 60)} 分钟`;
+    $('goal-toggle').textContent = goal.status === 'active' ? '暂停' : '继续';
+    for (const id of ['goal-toggle', 'goal-edit', 'goal-clear']) $(id).disabled = !canWork() || state.goalBusy || state.needsHandoff;
+  }
+  async function loadGoal(threadId) {
+    const version = state.goalVersions.get(threadId) || 0;
+    try {
+      const result = await rpc('goal/get', { threadId });
+      if ((state.goalVersions.get(threadId) || 0) === version) state.goals.set(threadId, result.goal);
+      renderGoal();
+    } catch (error) { if (state.selectedId === threadId) toast('/goal 状态读取失败：' + errorMessage(error), true); }
+  }
+  function openGoalDialog(objective) {
+    if (state.viewKind === 'chat') { toast('请切换到 Codex 会话使用 /goal。', true); return; }
+    if (!state.selectedId) { showNewThreadDialog(); toast('先选择工作区并创建会话，再设置目标。'); return; }
+    if (state.needsHandoff) { showContinueDialog(); return; }
+    const goal = state.goals.get(state.selectedId);
+    $('goal-dialog').dataset.threadId = state.selectedId;
+    $('goal-input').value = objective ?? goal?.objective ?? '';
+    $('goal-budget').value = goal?.tokenBudget ?? '';
+    $('goal-error').hidden = true;
+    $('goal-dialog').showModal();
+  }
+  async function changeGoal(method, params = {}, threadId = state.selectedId) {
+    if (!threadId || state.goalBusy || !canWork()) return false;
+    state.goalBusy = true; $('goal-save').disabled = true; updateComposer();
+    try {
+      const result = await rpc(method, { threadId, ...params });
+      state.goals.set(threadId, method === 'goal/clear' ? null : result.goal);
+      renderGoal();
+      return true;
+    } catch (error) {
+      if ($('goal-dialog').open) { $('goal-error').textContent = errorMessage(error); $('goal-error').hidden = false; }
+      else toast(errorMessage(error), true);
+      return false;
+    } finally { state.goalBusy = false; $('goal-save').disabled = false; updateComposer(); }
+  }
+  async function runGoalCommand(command) {
+    if (state.viewKind === 'chat') { toast('请切换到 Codex 会话使用 /goal。', true); return; }
+    if (currentAttachments().length) { toast('请先单独发送附件，再设置目标。', true); return; }
+    if (state.needsHandoff) { showContinueDialog(); return; }
+    if (!state.selectedId || !command) { openGoalDialog(command || undefined); return; }
+    const action = command.toLowerCase();
+    const result = action === 'clear' ? await changeGoal('goal/clear')
+      : ['pause', 'resume'].includes(action) ? await changeGoal('goal/set', { status: action === 'pause' ? 'paused' : 'active' })
+        : await changeGoal('goal/set', { objective: command, status: 'active' });
+    if (result) { $('message-input').value = ''; state.drafts.set(state.selectedId, ''); resizeInput(); updateComposer(); }
+  }
+  async function sendMessage() {
+    const text = $('message-input').value.trim();
+    const attachments = [...currentAttachments()];
+    if (/^\/goal(?:\s|$)/i.test(text) && canWork()) { await runGoalCommand(text.slice(5).trim()); return; }
+    if ((!text && !attachments.length) || !canWork() || state.sending || state.activeTurnId || state.uploading) return;
+    if (state.needsHandoff) { showContinueDialog(); return; }
+    if (!state.selectedId) {
+      if (state.viewKind === 'codex') showNewThreadDialog();
+      else if (await createThread('chat')) await sendMessage();
+      return;
+    }
+    const threadId = state.selectedId;
+    const clientMessageId = crypto.randomUUID();
+    const pending = { id: `optimistic-${clientMessageId}`, threadId, text: (text || '请查看附加文件。') + (attachments.length ? '\n附件：' + attachments.map(f => f.name).join('、') : ''), knownTurnIds: (state.thread?.turns || []).map((turn) => turn.id) };
+    state.optimistic.push(pending);
+    state.sending = true;
+    $('message-input').value = ''; state.drafts.set(threadId, ''); resizeInput(); renderMessages(true); updateComposer();
+    const params = { threadId, text, clientMessageId, attachments: attachments.map(f => f.path), fast: !$('fast-control').hidden && $('fast-mode').checked };
+    if (state.meta?.kind !== 'chat') params.mode = $('mode-select').value;
+    state.attachments.delete(threadId); renderAttachments();
+    if ($('model-select').value) params.model = $('model-select').value;
+    if ($('effort-select').value) params.effort = $('effort-select').value;
+    try {
+      const result = await rpc('turn/send', params, 90000);
+      if (result.turn?.id) pending.turnId = result.turn.id;
+      if (state.selectedId === threadId && result.turn?.id) {
+        const turn = ensureTurn(result.turn.id);
+        mergeTurn(turn, result.turn);
+        state.activeTurnId = turn.status === 'completed' || turn.status === 'failed' || turn.status === 'interrupted' ? null : turn.id;
+        if (turn.items.some((i) => i.type === 'userMessage')) state.optimistic = state.optimistic.filter((p) => p !== pending);
+      }
+    } catch (error) {
+      pending.uncertain = Boolean(error.uncertain); pending.failed = !pending.uncertain;
+      toast(errorMessage(error), true);
+      if (!error.uncertain && state.selectedId === threadId && !$('message-input').value) {
+        $('message-input').value = text;
+        state.attachments.set(threadId, attachments);
+        state.optimistic = state.optimistic.filter((p) => p !== pending);
+        resizeInput();
+      }
+    } finally { state.sending = false; renderMessages(); updateComposer(); }
+  }
+  function resizeInput() { $('message-input').style.height = 'auto'; $('message-input').style.height = `${Math.min($('message-input').scrollHeight, 160)}px`; }
+  async function syncHistory() {
+    if (state.historySyncing || !state.ready) return;
+    state.historySyncing = true; renderThreads();
+    try {
+      const result = await rpc('history/sync', {}, 90000);
+      applyWorkspaceData(result); state.threads = result.threads; state.history = result.history;
+      renderThreads();
+      if (result.history.error) toast(result.history.error, true);
+    } catch (error) { toast(errorMessage(error), true); }
+    finally { state.historySyncing = false; renderThreads(); }
+  }
+  function showContinueDialog() {
+    if (!state.needsHandoff) return;
+    $('desktop-idle').checked = false; $('resume-desktop').disabled = true;
+    $('continue-error').hidden = true; $('continue-dialog').showModal();
+  }
+  async function continueDesktop(mode) {
+    if (state.continuing) return;
+    const threadId = state.selectedId;
+    state.continuing = true; $('resume-desktop').disabled = true; $('fork-desktop').disabled = true;
+    try {
+      const result = await rpc('thread/continue', { threadId, mode, confirmDesktopIdle: $('desktop-idle').checked }, 90000);
+      if (!state.threads.some(t => t.id === result.meta.id)) state.threads.unshift(result.meta);
+      $('continue-dialog').close();
+      if (await openThread(result.thread.id)) {
+        toast(mode === 'resume' ? '已恢复原会话，可以继续发送消息。' : '已创建带上下文的续聊分支。');
+      }
+    } catch (error) { $('continue-error').textContent = errorMessage(error); $('continue-error').hidden = false; }
+    finally { state.continuing = false; $('fork-desktop').disabled = false; $('resume-desktop').disabled = !$('desktop-idle').checked; updateComposer(); }
+  }
+  $('sync-history').addEventListener('click', syncHistory);
+  $('history-filter').addEventListener('change', renderThreads);
+  $('history-workspace').addEventListener('change', renderThreads);
+  $('continue-desktop').addEventListener('click', showContinueDialog);
+  $('release-desktop').addEventListener('click', async () => {
+    const threadId = state.selectedId;
+    try {
+      await rpc('thread/release', { threadId });
+      if (state.selectedId === threadId) { state.needsHandoff = true; updateComposer(); }
+      toast('已结束网页接管。回到桌面时请退出并重新启动 Codex，再打开这段会话。');
+    } catch (error) { toast(errorMessage(error), true); }
+  });
+  $('close-continue').addEventListener('click', () => $('continue-dialog').close());
+  $('desktop-idle').addEventListener('change', () => { $('resume-desktop').disabled = !$('desktop-idle').checked || state.continuing; });
+  $('resume-desktop').addEventListener('click', () => continueDesktop('resume'));
+  $('fork-desktop').addEventListener('click', () => continueDesktop('fork'));
+  $('load-older').addEventListener('click', async () => {
+    if (state.loadingOlder || !state.nextHistoryCursor) return;
+    const threadId = state.selectedId, viewport = $('messages'), height = viewport.scrollHeight, top = viewport.scrollTop;
+    state.loadingOlder = true; updateComposer();
+    try {
+      const result = await rpc('thread/more', { threadId, cursor: state.nextHistoryCursor }, 90000);
+      if (state.selectedId !== threadId) return;
+      const ids = new Set(state.thread.turns.map(t => t.id));
+      state.thread.turns = [...result.thread.turns.filter(t => !ids.has(t.id)), ...state.thread.turns];
+      state.nextHistoryCursor = result.nextCursor;
+      renderMessages(); viewport.scrollTop = top + viewport.scrollHeight - height;
+    } catch (error) { toast(errorMessage(error), true); }
+    finally { state.loadingOlder = false; updateComposer(); }
+  });
+  function currentAttachments() { return state.attachments.get(state.selectedId) || []; }
+  function renderAttachments() {
+    const container = $('attachments');
+    const files = currentAttachments();
+    const signature = JSON.stringify(files);
+    if (container.dataset.signature === signature) return;
+    container.dataset.signature = signature;
+    container.replaceChildren(); container.hidden = !files.length;
+    for (const file of files) {
+      const chip = el('span', 'attachment-chip'); chip.append(el('span', '', file.name));
+      const remove = el('button', '', '×'); remove.type = 'button'; remove.setAttribute('aria-label', '移除附件 ' + file.name);
+      remove.addEventListener('click', () => { state.attachments.set(state.selectedId, currentAttachments().filter(f => f.path !== file.path)); updateComposer(); });
+      chip.append(remove); container.append(chip);
+    }
+  }
+  function attachFile(threadId, file) {
+    const list = state.attachments.get(threadId) || [];
+    if (list.some(f => f.path === file.path)) return;
+    if (list.length >= 8) throw new Error('每条消息最多附加 8 个文件，文件仍可在文件面板中找到。');
+    if (file.size > 25 * 1024 * 1024) throw new Error('附件不能超过 25 MB。');
+    state.attachments.set(threadId, [...list, file]); updateComposer();
+  }
+  function fileUrl(action, meta, options) {
+    const scope = meta.kind === 'chat' ? { threadId: meta.id } : { workspaceId: meta.workspaceId };
+    return '/api/files/' + action + '?' + new URLSearchParams({ ...scope, ...options });
+  }
+  function chooseFiles() {
+    if (!state.selectedId && state.viewKind !== 'chat') { showNewThreadDialog(); toast('先选择工作区并创建会话，再上传附件。'); return; }
+    if (state.uploading) return;
+    $('file-input').click();
+  }
+  async function uploadFiles(fileList) {
+    if (!fileList.length || state.uploading || (!state.selectedId && state.viewKind !== 'chat')) return;
+    state.uploading = true; updateComposer();
+    let uploaded = 0;
+    try {
+      if (!state.selectedId && !await createThread('chat')) return;
+      const threadId = state.selectedId, meta = state.meta;
+      for (const file of fileList) {
+        if (file.size > 25 * 1024 * 1024) throw new Error(file.name + ' 超过 25 MB。');
+        $('upload-status').textContent = '正在上传 ' + file.name;
+        const response = await fetch(fileUrl('upload', meta, { name: file.name }), {
+          method: 'POST', mode: 'same-origin', credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/octet-stream', ...postRequestHeaders }, body: file,
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || '上传失败');
+        uploaded++;
+        attachFile(threadId, result);
+      }
+      toast(`已上传 ${uploaded} 个文件，发送消息后即可处理附件。`);
+    } catch (error) { toast(errorMessage(error), true); }
+    finally {
+      state.uploading = false; $('upload-status').textContent = ''; $('file-input').value = ''; updateComposer();
+      if ($('files-dialog').open) loadFiles(state.filesPath);
+    }
+  }
+  async function loadFiles(path = '') {
+    const sequence = ++state.filesSequence;
+    const meta = state.threads.find(t => t.id === state.filesThread);
+    if (!meta) return;
+    $('files-status').textContent = '正在读取…'; $('files-list').replaceChildren();
+    try {
+      const result = await api(fileUrl('list', meta, { path }));
+      if (sequence !== state.filesSequence) return;
+      state.filesPath = result.path; $('files-path').value = result.path;
+      $('files-up').disabled = !result.path;
+      $('files-status').textContent = result.truncated ? '仅显示前 500 项。' : `${result.entries.length} 项`;
+      for (const file of result.entries) {
+        const row = el('div', 'file-row');
+        const name = el(file.directory ? 'button' : 'a', 'file-name', (file.directory ? '▱ ' : '↓ ') + file.name);
+        if (file.directory) { name.type = 'button'; name.addEventListener('click', () => loadFiles(file.path)); }
+        else { name.href = fileUrl('download', meta, { path: file.path }); name.download = file.name; }
+        row.append(name);
+        if (!file.directory) {
+          row.append(el('small', 'muted', file.size >= 1048576 ? (file.size / 1048576).toFixed(1) + ' MB' : Math.ceil(file.size / 1024) + ' KB'));
+          const attach = el('button', 'text-button', '附加'); attach.type = 'button'; attach.disabled = file.size > 25 * 1024 * 1024;
+          attach.addEventListener('click', () => { try { attachFile(meta.id, file); toast('已附加：' + file.name); } catch (e) { toast(e.message, true); } }); row.append(attach);
+        }
+        $('files-list').append(row);
+      }
+    } catch (error) { if (sequence === state.filesSequence) $('files-status').textContent = errorMessage(error); }
+  }
+  $('attach-button').addEventListener('click', chooseFiles);
+  $('files-upload').addEventListener('click', chooseFiles);
+  $('file-input').addEventListener('change', () => uploadFiles([...$('file-input').files]));
+  $('files-button').addEventListener('click', async () => {
+    if (!state.selectedId) {
+      if (state.viewKind === 'codex') { showNewThreadDialog(); toast('先选择一个会话，即可浏览对应工作区。'); return; }
+      if (!await createThread('chat')) return;
+    }
+    const chat = state.meta?.kind === 'chat';
+    state.filesThread = state.selectedId;
+    $('files-title').textContent = chat ? '会话附件' : '工作区文件';
+    $('files-description').textContent = chat ? '上传的文件保存在家里电脑的本会话目录，可下载或再次附加。' : '下载家里电脑上的文件，或附加到当前消息。上传文件保存在此工作区的 .pocket-uploads 文件夹。';
+    $('files-workspace').textContent = chat ? state.meta.title : state.workspaces.find(w => w.id === state.meta.workspaceId)?.name || '当前工作区';
+    $('files-path-form').hidden = chat;
+    $('files-dialog').showModal(); loadFiles('');
+  });
+  $('close-files').addEventListener('click', () => $('files-dialog').close());
+  $('files-path-form').addEventListener('submit', event => { event.preventDefault(); loadFiles($('files-path').value.trim().replaceAll('\\', '/')); });
+  $('files-up').addEventListener('click', () => loadFiles(state.filesPath.split('/').slice(0, -1).join('/')));
+  $('files-refresh').addEventListener('click', () => loadFiles(state.filesPath));
+  $('composer').addEventListener('dragover', event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); });
+  $('composer').addEventListener('drop', event => {
+    if (!event.dataTransfer.files.length) return;
+    event.preventDefault();
+    if (!state.selectedId && state.viewKind !== 'chat') { toast('先创建会话，再拖入文件。', true); return; }
+    uploadFiles([...event.dataTransfer.files]);
+  });
+  function setSidebar(open) {
+    document.body.classList.toggle('sidebar-open', open);
+    $('sidebar-scrim').hidden = !open;
+    $('menu-toggle').setAttribute('aria-expanded', String(open));
+    $('sidebar').inert = mobileLayout.matches && !open;
+    $('menu-toggle').closest('main').inert = open;
+  }
+  function closeSidebar(returnFocus = false) {
+    const wasOpen = document.body.classList.contains('sidebar-open');
+    setSidebar(false);
+    if (wasOpen && returnFocus && mobileLayout.matches) $('menu-toggle').focus({ preventScroll: true });
+  }
+  function setComposerTools(open) {
+    $('composer').classList.toggle('tools-open', open);
+    $('composer-tools-toggle').setAttribute('aria-expanded', String(open));
+  }
+  let restingViewportHeight = 0;
+  let viewportWidth = 0;
+  let focusViewportTimer;
+  function fitMobileViewport() {
+    const viewport = window.visualViewport;
+    const root = document.documentElement;
+    const followsViewport = mobileLayout.matches && viewport?.scale === 1 && viewport.height > 0;
+    root.classList.toggle('mobile-viewport', followsViewport);
+    if (!followsViewport) {
+      root.classList.remove('mobile-keyboard');
+      viewportWidth = 0;
+      return;
+    }
+    const editing = document.activeElement?.matches('textarea, input:not([type=checkbox]):not([type=radio])');
+    if (viewportWidth !== window.innerWidth) {
+      viewportWidth = window.innerWidth;
+      restingViewportHeight = window.innerHeight;
+    }
+    if (!editing) restingViewportHeight = Math.max(restingViewportHeight, viewport.height);
+    const keyboardOpen = Boolean(editing && Math.max(restingViewportHeight, window.innerHeight) - viewport.height > 75);
+    // The shell is absolute, so use the document-relative coordinate. Safari's scrollY can already include the visual pan.
+    const pageTop = Math.max(0, viewport.pageTop);
+    root.style.setProperty('--visible-viewport-height', `${Math.floor(viewport.height)}px`);
+    root.style.setProperty('--visible-viewport-page-top', `${Math.round(pageTop)}px`);
+    root.style.setProperty('--visible-viewport-bottom', `${Math.max(0, Math.round(window.innerHeight - viewport.height - viewport.offsetTop))}px`);
+    root.classList.toggle('mobile-keyboard', keyboardOpen);
+  }
+  function settleMobileViewportAfterFocus() {
+    if (!mobileLayout.matches) return;
+    requestAnimationFrame(fitMobileViewport);
+    // Some keyboard animations finish after the last viewport event.
+    clearTimeout(focusViewportTimer);
+    focusViewportTimer = setTimeout(fitMobileViewport, 450);
+  }
+
+  $('login-form').addEventListener('submit', async (event) => {
+    event.preventDefault(); $('login-submit').disabled = true; $('login-error').hidden = true;
+    try {
+      const { proof } = await api('/api/login/challenge');
+      await api('/api/login', { method: 'POST', body: JSON.stringify({ password: $('password').value, proof }) });
+      $('password').value = '';
+      showApp();
+    }
+    catch (error) { $('login-error').textContent = errorMessage(error); $('login-error').hidden = false; }
+    finally { $('login-submit').disabled = false; }
+  });
+  $('logout').addEventListener('click', async () => {
+    state.loggingOut = true; $('logout').disabled = true;
+    try { await api('/api/logout', { method: 'POST', body: '{}' }); rememberSelectedThread(null); location.reload(); }
+    catch (error) { state.loggingOut = false; toast(errorMessage(error), true); $('logout').disabled = false; }
+  });
+  $('new-thread').addEventListener('click', startNewConversation);
+  for (const kind of ['codex', 'chat']) {
+    $(`${kind}-view-mode`).addEventListener('click', () => { if (state.viewKind !== kind) showEmptyConversation(kind); });
+  }
+  $('new-thread-form').addEventListener('submit', (event) => { event.preventDefault(); createThread(); });
+  $('close-dialog').addEventListener('click', () => $('new-thread-dialog').close());
+  $('cancel-dialog').addEventListener('click', () => $('new-thread-dialog').close());
+  $('workspace-select').addEventListener('change', () => { state.workspaceChoice = $('workspace-select').value; renderWorkspaceSelect(); updateWorkspaceControls(); });
+  $('manage-workspaces-from-new').addEventListener('click', () => showWorkspacesDialog(true));
+  $('workspaces-button').addEventListener('click', () => showWorkspacesDialog(false));
+  $('close-workspaces').addEventListener('click', () => closeWorkspacesDialog());
+  $('dismiss-workspaces').addEventListener('click', () => closeWorkspacesDialog());
+  $('workspaces-dialog').addEventListener('cancel', (event) => { event.preventDefault(); closeWorkspacesDialog(); });
+  $('sync-workspaces').addEventListener('click', () => loadWorkspaces(true));
+  $('workspace-search').addEventListener('input', renderWorkspaceList);
+  $('workspace-create-form').addEventListener('submit', (event) => { event.preventDefault(); createWorkspace(); });
+  $('workspace-name').addEventListener('input', () => { state.workspaceCreateError = ''; updateWorkspaceControls(); });
+  $('use-workspace').addEventListener('click', () => {
+    if (state.workspaces.some((workspace) => workspace.id === state.workspaceChoice && workspace.available !== false)) closeWorkspacesDialog(true);
+  });
+  $('network-button').addEventListener('click', showNetworkDialog);
+  $('close-network').addEventListener('click', () => $('network-dialog').close());
+  $('dismiss-network').addEventListener('click', () => $('network-dialog').close());
+  $('refresh-network').addEventListener('click', loadClashStatus);
+  $('usage-button').addEventListener('click', () => {
+    $('usage-dialog').showModal();
+    renderWeeklyUsage();
+    if (Date.now() - (state.weeklyUsage?.fetchedAt || 0) > 15000 || state.usageError) loadWeeklyUsage();
+  });
+  $('usage-close').addEventListener('click', () => $('usage-dialog').close());
+  $('usage-refresh').addEventListener('click', loadWeeklyUsage);
+  $('node-search').addEventListener('input', () => { renderClashNodes(); updateClashControls(); });
+  $('network-form').addEventListener('keydown', (event) => {
+    // Searching or choosing a radio option must never implicitly switch a node.
+    if (event.key === 'Enter' && event.target instanceof HTMLInputElement) event.preventDefault();
+  });
+  $('network-form').addEventListener('submit', (event) => { event.preventDefault(); switchClashNode(); });
+  $('thread-search').addEventListener('input', renderThreads);
+  $('message-list').addEventListener('click', async event => {
+    const copy = event.target.closest('.code-block .copy-button');
+    if (!copy) return;
+    const code = copy.closest('.code-block').querySelector('code').textContent;
+    try {
+      await navigator.clipboard.writeText(code);
+      copy.textContent = '已复制';
+      setTimeout(() => { copy.textContent = '复制'; }, 1800);
+    } catch { toast('浏览器不允许复制，请选中文本后手动复制。', true); }
+  });
+  $('model-select').addEventListener('change', renderEfforts);
+  $('permission-select').addEventListener('change', async () => {
+    const value = $('permission-select').value;
+    if (!state.selectedId) { state.permissionChoice = value; updateComposer(); return; }
+    const threadId = state.selectedId;
+    state.permissionSaving = true; updateComposer();
+    try {
+      const result = await rpc('thread/permissions', { threadId, permission: value });
+      if (state.selectedId === threadId) state.meta.permission = result.permission;
+      toast(value === 'danger-full-access' ? '已开启完全访问，后续操作无需逐项审批。' : '访问权限已更新。');
+    } catch (error) { toast(errorMessage(error), true); }
+    finally { state.permissionSaving = false; updateComposer(); }
+  });
+  $('goal-button').addEventListener('click', () => openGoalDialog());
+  $('goal-edit').addEventListener('click', () => openGoalDialog());
+  $('goal-close').addEventListener('click', () => $('goal-dialog').close());
+  $('goal-toggle').addEventListener('click', () => changeGoal('goal/set', { status: state.goals.get(state.selectedId)?.status === 'active' ? 'paused' : 'active' }));
+  $('goal-clear').addEventListener('click', () => changeGoal('goal/clear'));
+  $('goal-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const budget = $('goal-budget').value.trim();
+    const ok = await changeGoal('goal/set', { objective: $('goal-input').value.trim(), tokenBudget: budget ? Number(budget) : null, status: 'active' }, $('goal-dialog').dataset.threadId);
+    if (ok) {
+      $('goal-dialog').close();
+      if (/^\/goal(?:\s|$)/i.test($('message-input').value.trim())) { $('message-input').value = ''; resizeInput(); }
+      updateComposer();
+    }
+  });
+  $('composer').addEventListener('submit', (event) => { event.preventDefault(); sendMessage(); });
+  $('composer-tools-toggle').addEventListener('click', (event) => {
+    const open = event.currentTarget.getAttribute('aria-expanded') === 'false';
+    setComposerTools(open);
+    if (open && event.detail === 0) $('composer-tools').querySelector('button:not(:disabled), select:not(:disabled)')?.focus();
+  });
+  const closeToolsOnEdit = () => { if (mobileLayout.matches) setComposerTools(false); };
+  const mobileAppleDevice = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (mobileAppleDevice) {
+    $('message-input').addEventListener('mousedown', (event) => {
+      const input = event.currentTarget;
+      if (!mobileLayout.matches || event.button !== 0 || document.activeElement === input) return;
+      input.focus({ preventScroll: true });
+      if (document.activeElement === input) event.preventDefault();
+    });
+  }
+  $('message-input').addEventListener('focus', closeToolsOnEdit);
+  $('message-input').addEventListener('click', closeToolsOnEdit);
+  $('message-input').addEventListener('input', () => { resizeInput(); updateComposer(); });
+  $('message-input').addEventListener('compositionstart', () => { composing = true; });
+  $('message-input').addEventListener('compositionend', () => { composing = false; });
+  $('message-input').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !composing && !mobileLayout.matches) { event.preventDefault(); sendMessage(); }
+  });
+  $('stop-button').addEventListener('click', async () => {
+    if (!state.activeTurnId || !canWork()) return;
+    $('stop-button').disabled = true;
+    try { await rpc('turn/stop', { threadId: state.selectedId, turnId: state.activeTurnId }); toast('已请求停止，正在等待任务结束。'); }
+    catch (error) { toast(errorMessage(error), true); }
+    finally { updateComposer(); }
+  });
+  $('menu-toggle').addEventListener('click', () => { setSidebar(true); $('sidebar-close').focus({ preventScroll: true }); });
+  $('sidebar-scrim').addEventListener('click', () => closeSidebar(true));
+  $('sidebar-close').addEventListener('click', () => closeSidebar(true));
+  mobileLayout.addEventListener('change', () => { closeSidebar(); setComposerTools(false); fitMobileViewport(); });
+  closeSidebar();
+  window.visualViewport?.addEventListener('resize', fitMobileViewport);
+  window.visualViewport?.addEventListener('scroll', fitMobileViewport);
+  window.addEventListener('resize', fitMobileViewport);
+  window.addEventListener('scroll', fitMobileViewport, { passive: true });
+  window.addEventListener('pageshow', fitMobileViewport);
+  document.addEventListener('focusin', settleMobileViewportAfterFocus);
+  document.addEventListener('focusout', settleMobileViewportAfterFocus);
+  fitMobileViewport();
+  const messages = $('messages');
+  let previousMessagesHeight = messages.clientHeight;
+  new ResizeObserver(() => {
+    const height = messages.clientHeight;
+    // The keyboard can shrink the layout before the visual viewport event arrives.
+    const wasAtLatest = messages.scrollHeight - messages.scrollTop - previousMessagesHeight <= 24;
+    if (mobileLayout.matches && height < previousMessagesHeight && wasAtLatest) messages.scrollTop = messages.scrollHeight;
+    previousMessagesHeight = height;
+  }).observe(messages);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !document.querySelector('dialog[open]')) {
+      closeSidebar(true);
+      if (mobileLayout.matches && $('composer').classList.contains('tools-open')) {
+        setComposerTools(false);
+        $('composer-tools-toggle').focus({ preventScroll: true });
+      }
+    }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'n' && state.authenticated) { event.preventDefault(); startNewConversation(); }
+  });
+  for (const starter of document.querySelectorAll('.starter')) starter.addEventListener('click', () => { $('message-input').value = starter.dataset.prompt; resizeInput(); updateComposer(); $('message-input').focus({ preventScroll: mobileLayout.matches }); });
+  window.addEventListener('online', () => { if (!canWork()) connect(); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || !state.authenticated) return;
+    if (state.renderAll || state.dirtyItems.size) { clearTimeout(state.renderTimer); flushMessages(); }
+    if (state.socket?.readyState === WebSocket.CLOSED) connect();
+    else if (Date.now() - (state.weeklyUsage?.fetchedAt || 0) > 30000) loadWeeklyUsage();
+  });
+  setInterval(() => { if (!document.hidden) loadWeeklyUsage(); }, 60000);
+  setInterval(() => {
+    if (!document.hidden && canManageNetwork() && state.clash?.current === automaticNode) loadClashStatus();
+  }, 30000);
+  api('/api/session').then((session) => { if (session.authenticated) showApp(); else showLogin(); }).catch((error) => showLogin(errorMessage(error, '无法连接工作台，请检查网络后重试。')));
+})();

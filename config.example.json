@@ -1,0 +1,23 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "publicOrigin": "",
+  "codexBin": "",
+  "proxyUrl": "",
+  "syncCodexWorkspaces": true,
+  "allowWorkspaceCreation": true,
+  "workspaceCreationRoot": "./workspaces",
+  "clash": {
+    "enabled": false,
+    "pipe": "\\\\.\\pipe\\verge-mihomo",
+    "group": "CODEX-Pocket"
+  },
+  "workspaces": [
+    {
+      "id": "default",
+      "name": "默认工作区",
+      "path": "./workspaces/default"
+    }
+  ],
+  "sandbox": "read-only"
+}

@@ -1,0 +1,36 @@
+# REFERENCE ONLY: do not replace your subscription with this file.
+# Clash Verge Rev: select Rule mode, then right-click the active profile ->
+# Edit Rules -> prepend, and add the needed rule strings from this list.
+# Replace YOUR_EXISTING_PROXY_GROUP with the exact name of an existing group.
+# TUN can remain enabled. Clearing HTTP_PROXY/HTTPS_PROXY does not bypass TUN.
+# DIRECT is a candidate route to test, not a guarantee these endpoints are reachable.
+# Do not add broad cloudflare.com / Cloudflare ASN DIRECT rules or route all node.exe.
+# Source: https://developers.cloudflare.com/tunnel/configuration/
+# Source: https://www.clashverge.dev/guide/extend.html
+rules:
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR6,::1/128,DIRECT,no-resolve
+  - DOMAIN,localhost,DIRECT
+  # Quick Tunnel registration. This is different from the generated public hostname.
+  - DOMAIN,api.trycloudflare.com,DIRECT
+  # Cloudflared data endpoints. HTTP/2: TCP 7844; QUIC: UDP 7844.
+  - DOMAIN,region1.v2.argotunnel.com,DIRECT
+  - DOMAIN,region2.v2.argotunnel.com,DIRECT
+  - DOMAIN,cftunnel.com,DIRECT
+  - DOMAIN,h2.cftunnel.com,DIRECT
+  - DOMAIN,quic.cftunnel.com,DIRECT
+  - DOMAIN,_v2-origintunneld._tcp.argotunnel.com,DIRECT
+  - DOMAIN,cfd-features.argotunnel.com,DIRECT
+  # Authentication, model requests and resources. Check live connection logs for additions.
+  - DOMAIN-SUFFIX,openai.com,YOUR_EXISTING_PROXY_GROUP
+  - DOMAIN-SUFFIX,chatgpt.com,YOUR_EXISTING_PROXY_GROUP
+  - DOMAIN-SUFFIX,oaistatic.com,YOUR_EXISTING_PROXY_GROUP
+  - DOMAIN-SUFFIX,oaiusercontent.com,YOUR_EXISTING_PROXY_GROUP
+
+# Preserve your profile's remaining rules and final MATCH.
+# DNS is intentionally not overwritten. If cloudflared receives fake IPs, inspect
+# the DNS and route logs first. A precise fake-ip-filter addition may be needed;
+# copy and preserve existing DNS settings when making a persistent override.
+# An IP-only connection may not match these DOMAIN rules. Inspect its actual
+# destination, then add only a verified endpoint IP or an exact cloudflared
+# executable path rule when needed. Do not blindly copy static IPs from examples.

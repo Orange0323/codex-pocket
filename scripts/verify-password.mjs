@@ -1,0 +1,15 @@
+import { readFile } from 'node:fs/promises';
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const previous = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+const current = (await readFile(new URL('../.data/access.txt', import.meta.url), 'utf8')).trim();
+const config = JSON.parse(await readFile(new URL('../config.json', import.meta.url), 'utf8'));
+const origin = config.publicOrigin || `http://127.0.0.1:${config.port || 8787}`;
+const login = password => fetch(origin + '/api/login', { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
+const oldResponse = await login(previous);
+if (oldResponse.status !== 401) throw new Error('Previous password was not rejected');
+const newResponse = await login(current);
+if (!newResponse.ok) throw new Error(`New password login failed: ${newResponse.status}`);
+const cookie = newResponse.headers.get('set-cookie').split(';')[0];
+await fetch(origin + '/api/logout', { method: 'POST', headers: { Origin: origin, Cookie: cookie } });
+console.log(JSON.stringify({ previousPasswordRejected: true, newPasswordAccepted: true, testedPublicOrigin: Boolean(config.publicOrigin) }));

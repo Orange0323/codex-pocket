@@ -1,0 +1,29 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { renderReply } from '../public/markdown.bundle.js';
+
+test('Chinese emphasis, inline code, lists and tables render in the browser bundle', () => {
+  const html = renderReply('已配置**「自动优选」**功能。\n\n- **低延迟**\n- 使用 `xhigh`\n\n| 甲 | 乙 |\n| --- | ---: |\n| 1 | 2 |');
+  assert.match(html, /已配置<strong>「自动优选」<\/strong>功能/);
+  assert.match(html, /<ul>\s*<li><strong>低延迟<\/strong><\/li>\s*<li>使用 <code>xhigh<\/code><\/li>/);
+  assert.match(html, /<table>[\s\S]*<th class="markdown-align-right">乙<\/th>/);
+  assert.doesNotMatch(html, /style=/);
+});
+
+test('reply formatting keeps code, downloads and links safe under the workbench CSP', () => {
+  const workspace = { id: 'test', path: 'D:\\Example project' };
+  const html = renderReply([
+    '[下载](<D:/Example project/示例.png>)',
+    '[外链](https://example.com/)',
+    '[其他目录](C:/Users/example.txt)',
+    '![外部图片](https://example.com/pixel.png)',
+    '[危险链接](javascript:alert%281%29)',
+    '<img src=x onerror=alert(1)>',
+    '```html\n<script>alert(1)</script>\n```',
+  ].join('\n\n'), workspace);
+  assert.match(html, /<a href="\/api\/files\/download\?workspaceId=test&amp;path=%E7%A4%BA%E4%BE%8B\.png" download="">下载<\/a>/);
+  assert.match(html, /href="https:\/\/example\.com\/" target="_blank" rel="noopener noreferrer"/);
+  assert.doesNotMatch(html, /<img\b|<script\b|href="(?:javascript:|C:\/)/i);
+  assert.match(html, /class="copy-button">复制<\/button>/);
+  assert.match(html, /<pre><code>&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+});

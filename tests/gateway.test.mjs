@@ -1,0 +1,1097 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter, once } from 'node:events';
+import { request } from 'node:http';
+import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { WebSocket } from 'ws';
+import { createGateway } from '../lib/gateway.mjs';
+import { CodexHistory } from '../lib/history.mjs';
+
+class FakeBackend extends EventEmitter {
+  connected = true;
+  lastError = '';
+  calls = [];
+  answers = [];
+  errors = [];
+  threads = new Map();
+  sequence = 0;
+  turnHook = null;
+  resumeHook = null;
+  threadStartHook = null;
+  startHook = null;
+  closeHook = null;
+  rateLimits = {};
+  goals = new Map();
+  lifecycle = [];
+  async request(method, params) {
+    this.calls.push({ method, params });
+    if (method === 'thread/goal/get') return { goal: this.goals.get(params.threadId) || null };
+    if (method === 'thread/goal/set') {
+      const goal = { status: 'active', tokensUsed: 0, timeUsedSeconds: 0, ...this.goals.get(params.threadId), ...params };
+      this.goals.set(params.threadId, goal); return { goal };
+    }
+    if (method === 'thread/goal/clear') return { cleared: this.goals.delete(params.threadId) };
+    if (method === 'thread/list') return { data: [...this.threads.values()].filter(t => Boolean(t.archived) === params.archived).map(t => ({ ...t, turns: [] })), nextCursor: null };
+    if (method === 'thread/turns/list') {
+      const all = [...this.threads.get(params.threadId).turns].reverse(), start = Number(params.cursor || 0), end = start + params.limit;
+      return { data: all.slice(start, end), nextCursor: end < all.length ? String(end) : null };
+    }
+    if (method === 'thread/items/list') {
+      const turn = this.threads.get(params.threadId).turns.find(t => t.id === params.turnId);
+      return { data: turn.items.map(item => ({ item })), nextCursor: null };
+    }
+    if (method === 'thread/fork') {
+      const thread = structuredClone(this.threads.get(params.threadId));
+      thread.id = 'fork-' + ++this.sequence; thread.archived = false; this.threads.set(thread.id, thread);
+      return { thread };
+    }
+    if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    if (method === 'model/list') return { data: [
+      { id: 'test-model', model: 'test-model', displayName: 'Test model', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }] },
+      { id: 'new-model', model: 'new-model', displayName: 'New model', serviceTiers: [{ id: 'priority', description: 'Fast' }], supportedReasoningEfforts: ['medium', 'xhigh', 'max', 'ultra'].map(reasoningEffort => ({ reasoningEffort, description: '' })) },
+    ] };
+    if (method === 'account/read') return { account: { type: 'chatgpt', planType: 'plus', email: 'PRIVATE_ACCOUNT_CANARY', accessToken: 'PRIVATE_TOKEN_CANARY' } };
+    if (method === 'account/rateLimits/read') return this.rateLimits;
+    if (method === 'thread/start') {
+      if (this.threadStartHook) return await this.threadStartHook(params);
+      const thread = { id: `thread-${++this.sequence}`, turns: [], cwd: params.cwd };
+      this.threads.set(thread.id, thread);
+      return { thread };
+    }
+    if (method === 'thread/resume' && this.resumeHook) return await this.resumeHook(params);
+    if (method === 'thread/read' || method === 'thread/resume') return { thread: this.threads.get(params.threadId) };
+    if (method === 'turn/start') return this.turnHook ? await this.turnHook(params) : { turn: { id: `turn-${++this.sequence}`, status: 'inProgress', items: [] } };
+    if (method === 'turn/interrupt') return {};
+    throw new Error(`Unexpected fake method: ${method}`);
+  }
+  respond(id, result) { this.answers.push({ id, result }); }
+  respondError(id, message, code = -32601) { this.errors.push({ id, message, code }); }
+  async close() {
+    this.lifecycle.push('close');
+    if (this.closeHook) await this.closeHook();
+    this.connected = false;
+    this.emit('status', { connected: false, error: '' });
+  }
+  async start() {
+    this.lifecycle.push('start');
+    if (this.startHook) await this.startHook();
+    this.connected = true;
+    this.emit('status', { connected: true, error: '' });
+  }
+}
+
+class FakeClash {
+  current = 'node-a';
+  selections = [];
+  selectHook = null;
+  async status() { return { enabled: true, available: true, mode: 'rule', group: 'CODEX-Pocket', current: this.current, nodes: [{ name: 'node-a', type: 'Trojan' }, { name: 'node-b', type: 'Shadowsocks' }] }; }
+  async select(...args) {
+    this.selections.push(args);
+    if (this.selectHook) await this.selectHook(args[0]);
+    if (!['node-a', 'node-b'].includes(args[0])) throw Object.assign(new Error('Unknown dedicated node'), { code: 'CLASH_NODE_INVALID' });
+    this.current = args[0];
+    return await this.status();
+  }
+}
+
+class FakeWorkspaceStore {
+  root = path.join(tmpdir(), 'codex-pocket-fake-workspaces');
+  workspaces = [{ id: 'desktop-project', name: 'Desktop workspace', path: path.join(this.root, 'desktop-project'), available: true, source: 'desktop' }];
+  snapshots = [];
+  resolutions = [];
+  creations = [];
+  resolveHook = null;
+  lastSyncedAt = null;
+  async snapshot(options = {}) {
+    this.snapshots.push(options);
+    if (options.sync) this.lastSyncedAt = '2026-11-09T00:00:00.000Z';
+    return structuredClone({ workspaces: this.workspaces, workspaceManagement: { canCreate: true, creationRoot: this.root, lastSyncedAt: this.lastSyncedAt } });
+  }
+  async resolve(id) {
+    this.resolutions.push(id);
+    if (this.resolveHook) return await this.resolveHook(id);
+    const workspace = this.workspaces.find(item => item.id === id);
+    if (!workspace?.available) throw Object.assign(new Error('工作区目录不可用'), { code: 'WORKSPACE_UNAVAILABLE' });
+    return structuredClone(workspace);
+  }
+  async create(params) {
+    this.creations.push(params);
+    const workspace = { id: `created-${this.creations.length}`, name: params.name, path: path.join(this.root, `created-${this.creations.length}`), available: true, source: 'pocket' };
+    this.workspaces.push(workspace);
+    return { workspace: structuredClone(workspace), ...await this.snapshot() };
+  }
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+class Client {
+  constructor(socket) {
+    this.socket = socket;
+    this.nextId = 1;
+    this.waiters = new Map();
+    this.notifications = new EventEmitter();
+    socket.on('message', raw => {
+      const message = JSON.parse(raw.toString());
+      if (Object.hasOwn(message, 'id')) {
+        const pending = this.waiters.get(message.id);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        this.waiters.delete(message.id);
+        if (message.error) pending.reject(Object.assign(new Error(message.error.message), { code: message.error.code }));
+        else pending.resolve(message.result);
+      } else this.notifications.emit(message.method, message.params);
+    });
+    socket.on('error', () => {});
+    socket.on('close', () => {
+      for (const { reject, timer } of this.waiters.values()) {
+        clearTimeout(timer);
+        reject(new Error('Socket closed'));
+      }
+      this.waiters.clear();
+    });
+  }
+  rpc(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.waiters.delete(id); reject(new Error(`Test RPC timeout: ${method}`)); }, 2500);
+      this.waiters.set(id, { resolve, reject, timer });
+      this.socket.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  event(method) { return once(this.notifications, method).then(([data]) => data); }
+}
+
+async function fixture(t, { clash = null, workspaceStore = null, historyEnabled = false } = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), 'codex-pocket-gateway-'));
+  await mkdir(path.join(root, 'public'));
+  await mkdir(path.join(root, '.data'));
+  await mkdir(path.join(root, 'workspace'));
+  for (const file of ['index.html', 'app.js', 'styles.css']) await writeFile(path.join(root, 'public', file), file === 'index.html' ? '<html>Codex Pocket</html>' : '');
+  await writeFile(path.join(root, '.data', 'private.json'), 'PRIVATE_FILE_CANARY');
+  await writeFile(path.join(root, 'config.json'), 'PRIVATE_CONFIG_CANARY');
+  const backend = new FakeBackend();
+  const config = { host: '127.0.0.1', port: 0, publicOrigin: '', sandbox: 'read-only', workspaces: [{ id: 'default', name: 'Test workspace', path: path.join(root, 'workspace') }] };
+  let history = null;
+  if (historyEnabled) {
+    backend.threads.set('desktop-1', { id: 'desktop-1', name: 'Desktop task', source: 'vscode', cwd: config.workspaces[0].path, updatedAt: 1000, historyMode: 'paginated', status: { type: 'notLoaded' }, turns: Array.from({ length: 7 }, (_, i) => ({ id: 'old-' + i, status: 'completed', items: [{ id: 'message-' + i, type: 'agentMessage', text: 'historical ' + i }] })) });
+    history = new CodexHistory({ backend, dataDir: path.join(root, '.data') });
+  }
+  const gateway = createGateway({ root, config, backend, clash, workspaceStore, history, generatedImagesRoot: path.join(root, 'generated_images'), password: 'correct-test-password' });
+  const port = await gateway.listen();
+  const origin = `http://127.0.0.1:${port}`;
+  const clients = [];
+  t.after(async () => {
+    for (const client of clients) client.socket.terminate();
+    await gateway.close();
+    const target = path.resolve(root);
+    assert.equal(path.dirname(target), path.resolve(tmpdir()));
+    assert.ok(path.basename(target).startsWith('codex-pocket-gateway-'));
+    await rm(target, { recursive: true, force: true });
+  });
+  async function login(password = 'correct-test-password', selectedOrigin = origin) {
+    return await fetch(`${origin}/api/login`, { method: 'POST', headers: { Origin: selectedOrigin, 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
+  }
+  async function connect(cookie, selectedOrigin = origin) {
+    if (!cookie) {
+      const response = await login();
+      cookie = response.headers.get('set-cookie').split(';')[0];
+    }
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Origin: selectedOrigin, Cookie: cookie } });
+    await once(socket, 'open');
+    const client = new Client(socket);
+    clients.push(client);
+    return client;
+  }
+  async function rejectedSocket(headers) {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers });
+    socket.on('error', () => {});
+    return await new Promise((resolve, reject) => {
+      socket.once('open', () => { socket.terminate(); reject(new Error('Unauthorized WebSocket opened')); });
+      socket.once('unexpected-response', (_request, response) => {
+        response.resume();
+        const status = response.statusCode;
+        socket.terminate();
+        resolve(status);
+      });
+    });
+  }
+  return { root, backend, config, gateway, origin, login, connect, rejectedSocket, history };
+}
+
+test('password login creates HttpOnly session; wrong password and foreign origins fail', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.login('incorrect')).status, 401);
+  assert.equal((await f.login('correct-test-password', 'https://evil.example')).status, 403);
+  const response = await f.login();
+  assert.equal(response.status, 200);
+  const setCookie = response.headers.get('set-cookie');
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Strict/);
+  const cookie = setCookie.split(';')[0];
+  assert.deepEqual(await (await fetch(`${f.origin}/api/session`, { headers: { Cookie: cookie } })).json(), { authenticated: true });
+  assert.deepEqual(await (await fetch(`${f.origin}/api/session`)).json(), { authenticated: false });
+  assert.ok(!JSON.stringify(await response.json()).includes('correct-test-password'));
+});
+
+test('WebSocket rejects missing authentication and a malicious or missing Origin', async t => {
+  const f = await fixture(t);
+  const cookie = (await f.login()).headers.get('set-cookie').split(';')[0];
+  assert.equal(await f.rejectedSocket({ Origin: f.origin }), 403);
+  assert.equal(await f.rejectedSocket({ Origin: 'https://evil.example', Cookie: cookie }), 403);
+  assert.equal(await f.rejectedSocket({ Cookie: cookie, 'Sec-Fetch-Site': 'same-origin' }), 403);
+});
+
+test('same-origin login works when privacy controls omit browser provenance', async t => {
+  const f = await fixture(t);
+  f.config.publicOrigin = 'https://pocket.example.test';
+  const login = headers => new Promise((resolve, reject) => {
+    const req = request(`${f.origin}/api/login`, {
+      method: 'POST', headers: { Host: 'pocket.example.test', 'X-Forwarded-Proto': 'https', 'Content-Type': 'application/json', ...headers },
+    }, response => {
+      response.resume();
+      resolve(response);
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify({ password: 'correct-test-password' }));
+  });
+  const marker = { 'X-Pocket-Request': '1' };
+  for (const headers of [{ 'Sec-Fetch-Site': 'same-origin' }, marker]) {
+    for (const origin of [{}, { Origin: 'null' }]) {
+      const response = await login({ ...origin, ...headers });
+      assert.equal(response.statusCode, 200);
+      assert.ok(response.headers['set-cookie'][0].includes('; Secure'));
+    }
+  }
+  assert.equal((await login({})).statusCode, 403);
+  assert.equal((await login({ Origin: 'null' })).statusCode, 403);
+  assert.equal((await login({ ...marker, Origin: 'null', 'Sec-Fetch-Site': 'same-site' })).statusCode, 403);
+  assert.equal((await login({ ...marker, 'Sec-Fetch-Site': 'cross-site' })).statusCode, 403);
+  assert.equal((await login({ Origin: f.origin, 'Sec-Fetch-Site': 'same-origin' })).statusCode, 403);
+  assert.equal((await login({ ...marker, Origin: 'https://evil.example' })).statusCode, 403);
+
+  const preflight = await fetch(`${f.origin}/api/login`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://evil.example', 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type, x-pocket-request' },
+  });
+  assert.equal(preflight.status, 404);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), null);
+});
+
+test('public HTTP requests redirect to HTTPS before serving login or setting cookies', async t => {
+  const f = await fixture(t);
+  f.config.publicOrigin = 'https://pocket.example.test';
+  const publicRequest = (method, path, protocol) => new Promise((resolve, reject) => {
+    const req = request(f.origin, {
+      method, path, headers: { Host: 'pocket.example.test', 'X-Forwarded-Proto': protocol },
+    }, response => {
+      response.resume();
+      resolve(response);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+  const redirect = await publicRequest('GET', '/?retry=1', 'http');
+  assert.equal(redirect.statusCode, 308);
+  assert.equal(redirect.headers.location, 'https://pocket.example.test/?retry=1');
+  assert.equal((await publicRequest('GET', '/api/login/challenge', 'http')).headers['set-cookie'], undefined);
+  assert.equal((await publicRequest('POST', '/api/login', 'http')).statusCode, 403);
+  assert.equal((await publicRequest('GET', '/health', 'https')).statusCode, 200);
+  assert.equal((await fetch(`${f.origin}/health`)).status, 200);
+});
+
+test('login proof is bound to the requesting browser and works with conflicting source headers', async t => {
+  const f = await fixture(t);
+  const challenge = async () => {
+    const response = await fetch(`${f.origin}/api/login/challenge`);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('access-control-allow-origin'), null);
+    const cookie = response.headers.get('set-cookie');
+    assert.match(cookie, /HttpOnly; SameSite=Strict/);
+    return { cookie: cookie.split(';')[0], proof: (await response.json()).proof };
+  };
+  const first = await challenge();
+  const second = await challenge();
+  const login = (proof, cookie, password = 'correct-test-password') => fetch(`${f.origin}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://embedded.example', 'Sec-Fetch-Site': 'cross-site', Cookie: cookie },
+    body: JSON.stringify({ password, proof }),
+  });
+  assert.equal((await login(first.proof, '')).status, 403);
+  assert.equal((await login(first.proof, second.cookie)).status, 403);
+  assert.equal((await login(first.proof, first.cookie, 'incorrect')).status, 401);
+  assert.equal((await login(first.proof, first.cookie)).status, 200);
+});
+
+test('static asset allowlist never exposes private data or configuration', async t => {
+  const f = await fixture(t);
+  const index = await fetch(f.origin);
+  assert.equal(index.status, 200);
+  assert.match(index.headers.get('content-security-policy'), /default-src 'self'/);
+  assert.equal(index.headers.get('cache-control'), 'no-store');
+  await mkdir(path.join(f.root, 'public', 'fonts'));
+  await writeFile(path.join(f.root, 'public', 'fonts', 'pocket-sans-sc-v1.woff2'), 'FONT_ASSET');
+  const font = await fetch(f.origin + '/fonts/pocket-sans-sc-v1.woff2');
+  assert.equal(font.status, 200);
+  assert.equal(font.headers.get('content-type'), 'font/woff2');
+  assert.equal(font.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+  assert.equal(await font.text(), 'FONT_ASSET');
+  for (const route of ['/.data/private.json', '/config.json', '/public/../config.json', '/%2e%2e/config.json', '/%2e%2e%2f.data/private.json', '/lib/gateway.mjs']) {
+    const response = await fetch(f.origin + route);
+    assert.equal(response.status, 404, route);
+    assert.doesNotMatch(await response.text(), /PRIVATE_.*CANARY/);
+  }
+});
+
+test('bootstrap strips account secrets and arbitrary RPCs or unowned threads are rejected', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  const bootstrap = await client.rpc('bootstrap');
+  assert.deepEqual(bootstrap.account, { loggedIn: true, type: 'chatgpt', plan: 'plus' });
+  assert.doesNotMatch(JSON.stringify(bootstrap), /PRIVATE_.*CANARY/);
+  for (const method of ['account/read', 'config/write', 'command/exec', 'thread/start']) await assert.rejects(client.rpc(method), { code: 'METHOD_NOT_FOUND' });
+  await assert.rejects(client.rpc('thread/open', { threadId: 'someone-elses-thread' }), { code: 'NOT_FOUND' });
+  await assert.rejects(client.rpc('turn/send', { threadId: 'someone-elses-thread', text: 'hello', clientMessageId: 'msg1' }), { code: 'NOT_FOUND' });
+  await assert.rejects(client.rpc('turn/stop', { threadId: 'someone-elses-thread', turnId: 'turn1' }), { code: 'NOT_FOUND' });
+  assert.ok(!f.backend.calls.some(call => ['config/write', 'command/exec', 'thread/start', 'turn/start'].includes(call.method)));
+});
+
+test('weekly quota distinguishes seven-day windows and returns only display fields', async t => {
+  const f = await fixture(t);
+  const week = { windowDurationMins: 10080, usedPercent: 51, resetsAt: 1794798059 };
+  f.backend.rateLimits = {
+    rateLimits: { limitId: 'codex', secondary: { ...week, usedPercent: 10 } },
+    rateLimitsByLimitId: {
+      short: { primary: { windowDurationMins: 300, usedPercent: 80 } },
+      codex: { primary: { windowDurationMins: 300, usedPercent: 90 }, secondary: week },
+      separate: { limitName: 'Separate quota', primary: { ...week, usedPercent: 100, resetsAt: null } },
+    },
+    credits: { id: 'PRIVATE_QUOTA_CANARY' },
+  };
+  const client = await f.connect();
+  const { windows, fetchedAt } = await client.rpc('usage/weekly');
+  assert.deepEqual(windows, [
+    { label: 'Codex', remainingPercent: 49, resetsAt: week.resetsAt },
+    { label: 'Separate quota', remainingPercent: 0, resetsAt: null },
+  ]);
+  assert.ok(Number.isFinite(fetchedAt));
+  await assert.rejects(client.rpc('account/rateLimits/read'), { code: 'METHOD_NOT_FOUND' });
+});
+
+test('thread/create uses server workspace and policy despite browser overrides', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  const created = await client.rpc('thread/create', { workspaceId: 'default', model: 'test-model', cwd: 'C:\\', sandbox: 'danger-full-access', approvalsReviewer: 'auto_review', approvalPolicy: 'never', config: { anything: 'unsafe' } });
+  const call = f.backend.calls.find(c => c.method === 'thread/start');
+  assert.deepEqual(call.params, { cwd: f.config.workspaces[0].path, sandbox: 'read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user', model: 'test-model', serviceName: 'codex-pocket-local' });
+  assert.equal((await client.rpc('thread/open', { threadId: created.thread.id })).thread.id, created.thread.id);
+  await assert.rejects(client.rpc('thread/create', { workspaceId: 'unknown' }), /工作区不存在/);
+});
+
+test('workspace listing, syncing and creation work offline and broadcast to authenticated clients', async t => {
+  const workspaceStore = new FakeWorkspaceStore();
+  const f = await fixture(t, { workspaceStore });
+  f.backend.connected = false;
+  const client = await f.connect();
+  const observer = await f.connect();
+  const listed = await client.rpc('workspace/list');
+  assert.deepEqual(listed.workspaces, workspaceStore.workspaces);
+  assert.equal(listed.workspaceManagement.canCreate, true);
+  assert.deepEqual(workspaceStore.snapshots, [{ sync: false }]);
+
+  const syncEvents = [client.event('workspaces/changed'), observer.event('workspaces/changed')];
+  const synced = await client.rpc('workspace/sync');
+  assert.deepEqual(await Promise.all(syncEvents), [synced, synced]);
+  assert.equal(synced.workspaceManagement.lastSyncedAt, workspaceStore.lastSyncedAt);
+  assert.deepEqual(workspaceStore.snapshots.at(-1), { sync: true });
+
+  const createEvents = [client.event('workspaces/changed'), observer.event('workspaces/changed')];
+  const created = await client.rpc('workspace/create', { name: 'Remote project', requestId: 'create-offline-1' });
+  assert.deepEqual(workspaceStore.creations, [{ name: 'Remote project', requestId: 'create-offline-1' }]);
+  assert.equal(created.workspace.name, 'Remote project');
+  assert.equal(created.workspaces.length, 2);
+  const changed = { workspaces: created.workspaces, workspaceManagement: created.workspaceManagement };
+  assert.deepEqual(await Promise.all(createEvents), [changed, changed]);
+  const bootstrap = await client.rpc('bootstrap');
+  assert.deepEqual(bootstrap.workspaces, created.workspaces);
+  assert.deepEqual(bootstrap.workspaceManagement, created.workspaceManagement);
+  assert.equal(bootstrap.backend.connected, false);
+  assert.deepEqual(f.backend.calls, []);
+});
+
+test('workspace creation rejects browser-selected paths and other unexpected fields before touching the store', async t => {
+  const workspaceStore = new FakeWorkspaceStore();
+  const f = await fixture(t, { workspaceStore });
+  const client = await f.connect();
+  for (const extra of [{ path: 'C:\\' }, { cwd: 'C:\\' }, { roots: [{ path: 'C:\\' }] }, { sandbox: 'danger-full-access' }]) {
+    await assert.rejects(client.rpc('workspace/create', { name: 'Remote project', requestId: 'rejected-create', ...extra }), { code: 'INVALID_REQUEST' });
+  }
+  assert.deepEqual(workspaceStore.creations, []);
+  assert.deepEqual(f.backend.calls, []);
+  const disabled = await fixture(t);
+  await assert.rejects((await disabled.connect()).rpc('workspace/create', { name: 'No store' }), { code: 'WORKSPACE_CREATE_DISABLED' });
+});
+
+test('new conversations resolve synchronized workspace paths and preserve read-only and human approval policies', async t => {
+  const workspaceStore = new FakeWorkspaceStore();
+  const f = await fixture(t, { workspaceStore });
+  const client = await f.connect();
+  const selected = workspaceStore.workspaces[0];
+  assert.notEqual(selected.path, f.config.workspaces[0].path);
+  const { thread, meta } = await client.rpc('thread/create', {
+    workspaceId: selected.id, model: 'test-model', cwd: 'C:\\', path: 'C:\\',
+    sandbox: 'danger-full-access', approvalPolicy: 'never', approvalsReviewer: 'auto_review',
+  });
+  const call = f.backend.calls.find(item => item.method === 'thread/start');
+  assert.deepEqual(call.params, { cwd: selected.path, sandbox: 'read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user', model: 'test-model', serviceName: 'codex-pocket-local' });
+  assert.ok(workspaceStore.resolutions.length > 0);
+  assert.ok(workspaceStore.resolutions.every(id => id === selected.id));
+  assert.equal(meta.workspaceId, selected.id);
+  assert.equal(thread.cwd, selected.path);
+});
+
+test('unavailable synchronized workspaces prevent starting a conversation', async t => {
+  const workspaceStore = new FakeWorkspaceStore();
+  workspaceStore.workspaces[0].available = false;
+  const f = await fixture(t, { workspaceStore });
+  const client = await f.connect();
+  assert.equal((await client.rpc('workspace/list')).workspaces[0].available, false);
+  await assert.rejects(client.rpc('thread/create', { workspaceId: workspaceStore.workspaces[0].id }), { code: 'WORKSPACE_UNAVAILABLE' });
+  assert.ok(!f.backend.calls.some(call => call.method === 'thread/start'));
+  assert.deepEqual((await client.rpc('bootstrap')).threads, []);
+});
+
+test('node switching stays locked while a synchronized workspace is resolving for a new conversation', async t => {
+  const workspaceStore = new FakeWorkspaceStore();
+  const clash = new FakeClash();
+  const f = await fixture(t, { clash, workspaceStore });
+  const client = await f.connect();
+  const entered = deferred();
+  const release = deferred();
+  workspaceStore.resolveHook = async () => { entered.resolve(); await release.promise; return workspaceStore.workspaces[0]; };
+  const creating = client.rpc('thread/create', { workspaceId: workspaceStore.workspaces[0].id });
+  await entered.promise;
+  try {
+    await assert.rejects(client.rpc('clash/select', { name: 'node-b' }), { code: 'CLASH_TASK_ACTIVE' });
+  } finally {
+    release.resolve();
+    await creating;
+  }
+  assert.deepEqual(clash.selections, []);
+  assert.deepEqual(f.backend.lifecycle, []);
+  assert.equal((await client.rpc('clash/select', { name: 'node-b' })).current, 'node-b');
+});
+
+test('concurrent duplicate message IDs result in one turn and reject another active turn', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  f.backend.turnHook = async () => { await new Promise(resolve => setTimeout(resolve, 40)); return { turn: { id: 'turn-1', status: 'inProgress' } }; };
+  const params = { threadId: thread.id, text: 'hello', clientMessageId: 'same-message', cwd: 'C:\\', sandboxPolicy: { type: 'dangerFullAccess' } };
+  const [a, b] = await Promise.all([client.rpc('turn/send', params), client.rpc('turn/send', params)]);
+  assert.deepEqual(a, b);
+  const starts = f.backend.calls.filter(c => c.method === 'turn/start');
+  assert.equal(starts.length, 1);
+  assert.deepEqual(starts[0].params, { threadId: thread.id, input: [{ type: 'text', text: 'hello', text_elements: [] }], approvalPolicy: 'on-request', approvalsReviewer: 'user', sandboxPolicy: { type: 'readOnly', networkAccess: false } });
+  await assert.rejects(client.rpc('turn/send', { ...params, clientMessageId: 'different-message' }), { code: 'TURN_ACTIVE' });
+});
+
+test('approval replies only allow one-time decisions and become unusable after answering', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  for (const decision of ['accept', 'decline', 'cancel']) {
+    const incoming = client.event('codex/request');
+    f.backend.emit('request', { id: `raw-${decision}`, method: decision === 'cancel' ? 'item/fileChange/requestApproval' : 'item/commandExecution/requestApproval', params: { threadId: thread.id, turnId: 'turn1', command: 'test command' } });
+    const request = await incoming;
+    assert.equal(request.rawId, undefined);
+    await assert.rejects(client.rpc('request/respond', { requestId: request.id, result: { decision: 'acceptForSession' } }), /本次允许/);
+    await assert.rejects(client.rpc('request/respond', { requestId: request.id, result: { decision: { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['*'] } } } }), /本次允许/);
+    await client.rpc('request/respond', { requestId: request.id, result: { decision, unexpected: 'ignored' } });
+    assert.deepEqual(f.backend.answers.at(-1), { id: `raw-${decision}`, result: { decision } });
+    await assert.rejects(client.rpc('request/respond', { requestId: request.id, result: { decision } }), { code: 'REQUEST_EXPIRED' });
+  }
+});
+
+test('unsupported backend requests are denied automatically and unowned events are hidden', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const params = { threadId: thread.id };
+  const events = [];
+  client.notifications.on('codex/event', event => events.push(event));
+  f.backend.emit('request', { id: 'p', method: 'item/permissions/requestApproval', params });
+  assert.deepEqual(f.backend.answers.at(-1), { id: 'p', result: { permissions: {}, scope: 'turn' } });
+  f.backend.emit('request', { id: 'm', method: 'mcpServer/elicitation/request', params });
+  assert.deepEqual(f.backend.answers.at(-1), { id: 'm', result: { action: 'decline' } });
+  f.backend.emit('request', { id: 'u', method: 'future/unsafeRequest', params });
+  assert.equal(f.backend.errors.at(-1).id, 'u');
+  f.backend.emit('request', { id: 'foreign', method: 'item/commandExecution/requestApproval', params: { threadId: 'other-thread' } });
+  assert.equal(f.backend.errors.at(-1).id, 'foreign');
+  f.backend.emit('notification', { method: 'item/agentMessage/delta', params: { threadId: 'other-thread', delta: 'PRIVATE_THREAD_CANARY' } });
+  f.backend.emit('notification', { method: 'account/updated', params: { threadId: thread.id, token: 'PRIVATE_AUTH_CANARY' } });
+  assert.equal((await client.rpc('bootstrap')).pendingRequests.length, 0);
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_.*CANARY/);
+});
+
+test('logout invalidates existing sockets and cookie reuse', async t => {
+  const f = await fixture(t);
+  const cookie = (await f.login()).headers.get('set-cookie').split(';')[0];
+  const client = await f.connect(cookie);
+  const closed = once(client.socket, 'close');
+  const response = await fetch(`${f.origin}/api/logout`, { method: 'POST', headers: { Origin: f.origin, Cookie: cookie } });
+  assert.equal(response.status, 200);
+  assert.equal((await closed)[0], 4001);
+  assert.deepEqual(await (await fetch(`${f.origin}/api/session`, { headers: { Cookie: cookie } })).json(), { authenticated: false });
+  assert.equal(await f.rejectedSocket({ Origin: f.origin, Cookie: cookie }), 403);
+});
+
+test('fast completion before the turn/start promise resolves does not leave a stale active turn', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  let count = 0;
+  f.backend.turnHook = async params => {
+    const turn = { id: `fast-${++count}`, status: 'inProgress' };
+    f.backend.emit('notification', { method: 'turn/completed', params: { threadId: params.threadId, turn: { ...turn, status: 'completed' } } });
+    return { turn };
+  };
+  await client.rpc('turn/send', { threadId: thread.id, text: 'first', clientMessageId: 'fast-first' });
+  await client.rpc('turn/send', { threadId: thread.id, text: 'second', clientMessageId: 'fast-second' });
+  assert.equal(count, 2);
+});
+
+test('refreshing the browser discovers newly advertised models on a running gateway', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  const initial = await client.rpc('bootstrap');
+  const newModel = 'freshly-released';
+  assert.ok(!initial.models.some(m => m.model === newModel));
+  const request = f.backend.request.bind(f.backend);
+  f.backend.request = async (method, params) => {
+    const result = await request(method, params);
+    if (method === 'model/list') result.data.push({ model: newModel, id: newModel, displayName: 'New release' });
+    return result;
+  };
+  const refreshed = await client.rpc('bootstrap');
+  assert.ok(refreshed.models.some(m => m.model === newModel));
+  await client.rpc('thread/create', { workspaceId: 'default', model: newModel });
+  assert.equal(f.backend.calls.findLast(c => c.method === 'thread/start').params.model, newModel);
+});
+
+test('reasoning effort accepts max and ultra advertised by the chosen model and rejects unsupported values', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  const bootstrap = await client.rpc('bootstrap');
+  assert.ok(bootstrap.models.find(model => model.model === 'new-model').supportedReasoningEfforts.some(e => e.reasoningEffort === 'ultra'));
+  for (const effort of ['max', 'ultra']) {
+    const { thread } = await client.rpc('thread/create', { workspaceId: 'default', model: 'new-model' });
+    await client.rpc('turn/send', { threadId: thread.id, model: 'new-model', effort, text: 'hello', clientMessageId: effort });
+    assert.equal(f.backend.calls.filter(call => call.method === 'turn/start').at(-1).params.effort, effort);
+  }
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default', model: 'test-model' });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, model: 'test-model', effort: 'ultra', text: 'hello', clientMessageId: 'unsupported-for-model' }), /不支持/);
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, model: 'new-model', effort: 'invented-effort', text: 'hello', clientMessageId: 'not-in-catalog' }), /强度无效/);
+});
+
+test('Fast uses the model catalog tier for one turn, and switching it off requests standard speed', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  const boot = await client.rpc('bootstrap');
+  assert.equal(boot.models.find(model => model.model === 'new-model').fastTier, 'priority');
+  assert.equal(boot.models.find(model => model.model === 'test-model').fastTier, null);
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default', model: 'new-model' });
+  f.backend.turnHook = async () => ({ turn: { id: 'turn-' + ++f.backend.sequence, status: 'completed' } });
+  const turn = { threadId: thread.id, model: 'new-model', text: 'hello', mode: 'default', effort: 'xhigh' };
+  await client.rpc('turn/send', { ...turn, clientMessageId: 'fast-on', fast: true });
+  await client.rpc('turn/send', { ...turn, clientMessageId: 'fast-off', fast: false, effort: 'max' });
+  const sent = f.backend.calls.filter(call => call.method === 'turn/start').map(call => call.params);
+  assert.deepEqual(sent.map(p => [p.serviceTierForTurn, p.effort, p.collaborationMode.settings.reasoning_effort]), [['priority', 'xhigh', 'xhigh'], ['default', 'max', 'max']]);
+  assert.ok(sent.every(p => !Object.hasOwn(p, 'serviceTier')));
+  await assert.rejects(client.rpc('turn/send', { ...turn, model: 'test-model', effort: 'medium', clientMessageId: 'fast-unsupported', fast: true }), { code: 'FAST_UNAVAILABLE' });
+  await assert.rejects(client.rpc('turn/send', { ...turn, clientMessageId: 'fast-invalid', fast: 'ultrafast' }), /开关参数无效/);
+  assert.equal(f.backend.calls.filter(call => call.method === 'turn/start').length, 2);
+});
+
+test('failed resume remains retryable and opening a restored active thread blocks another turn', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  f.backend.emit('status', { connected: false, error: 'temporary disconnect' });
+  f.backend.emit('status', { connected: true, error: '' });
+  let attempts = 0;
+  f.backend.resumeHook = async () => {
+    if (++attempts === 1) throw new Error('Transient resume failure');
+    return { thread: f.backend.threads.get(thread.id) };
+  };
+  f.backend.threads.set(thread.id, { ...thread, status: { type: 'active' }, turns: [{ id: 'already-running', status: 'inProgress', items: [] }] });
+  await assert.rejects(client.rpc('thread/open', { threadId: thread.id }), /Transient resume failure/);
+  const reopened = await client.rpc('thread/open', { threadId: thread.id });
+  assert.equal(reopened.thread.status.type, 'active');
+  assert.equal(attempts, 2);
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'do not duplicate', clientMessageId: 'after-reopen' }), { code: 'TURN_ACTIVE' });
+  assert.equal(f.backend.calls.filter(call => call.method === 'turn/start').length, 0);
+});
+
+test('sending immediately after reconnect rechecks active status after resume', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  f.backend.emit('status', { connected: false, error: 'temporary disconnect' });
+  f.backend.emit('status', { connected: true, error: '' });
+  // Some app-server versions report live status without including paginated turns.
+  f.backend.threads.set(thread.id, { ...thread, status: { type: 'active' }, turns: [] });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'do not duplicate', clientMessageId: 'direct-after-reconnect' }), { code: 'TURN_ACTIVE' });
+  assert.equal(f.backend.calls.filter(call => call.method === 'turn/start').length, 0);
+});
+
+test('Clash is disabled without the local client and raw controller methods stay inaccessible', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  assert.deepEqual(await client.rpc('clash/status'), { enabled: false, available: false, mode: null, group: 'CODEX-Pocket', current: null, nodes: [] });
+  await assert.rejects(client.rpc('clash/select', { name: 'node-a' }), /不可用/);
+  for (const method of ['clash/request', 'clash/configs', 'clash/mode', 'clash/proxies', '/proxies/GLOBAL']) {
+    await assert.rejects(client.rpc(method, { method: 'PUT', path: '/configs', mode: 'global' }), { code: 'METHOD_NOT_FOUND' });
+  }
+});
+
+test('Clash selection accepts only a node name, broadcasts state and restarts only the owned app-server', async t => {
+  const clash = new FakeClash();
+  const f = await fixture(t, { clash });
+  const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  assert.equal((await client.rpc('clash/status')).current, 'node-a');
+  const changed = client.event('clash/changed');
+  const result = await client.rpc('clash/select', { name: 'node-b', group: 'GLOBAL', endpoint: '/configs', mode: 'global', password: 'IGNORED' });
+  assert.equal(result.current, 'node-b');
+  assert.deepEqual(await changed, result);
+  assert.deepEqual(clash.selections, [['node-b']]);
+  assert.deepEqual(f.backend.lifecycle, ['close', 'start']);
+  assert.equal((await client.rpc('bootstrap')).backend.connected, true);
+  assert.equal((await client.rpc('thread/open', { threadId: thread.id })).thread.id, thread.id);
+  assert.equal(f.backend.calls.filter(call => call.method === 'thread/resume').length, 1);
+});
+
+test('Clash selection is blocked during an in-flight send and an active turn', async t => {
+  const clash = new FakeClash();
+  const f = await fixture(t, { clash });
+  const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const entered = deferred();
+  const release = deferred();
+  f.backend.turnHook = async () => { entered.resolve(); await release.promise; return { turn: { id: 'busy-turn', status: 'inProgress' } }; };
+  const sending = client.rpc('turn/send', { threadId: thread.id, text: 'working', clientMessageId: 'busy-send' });
+  await entered.promise;
+  await assert.rejects(client.rpc('clash/select', { name: 'node-b' }), { code: 'CLASH_TASK_ACTIVE' });
+  release.resolve();
+  await sending;
+  await assert.rejects(client.rpc('clash/select', { name: 'node-b' }), { code: 'CLASH_TASK_ACTIVE' });
+  assert.equal(clash.selections.length, 0);
+  assert.deepEqual(f.backend.lifecycle, []);
+  f.backend.emit('notification', { method: 'turn/completed', params: { threadId: thread.id, turn: { id: 'busy-turn', status: 'completed' } } });
+  assert.equal((await client.rpc('clash/select', { name: 'node-b' })).current, 'node-b');
+});
+
+test('Clash selection waits for outstanding approvals and a resume operation', async t => {
+  const clash = new FakeClash();
+  const f = await fixture(t, { clash });
+  const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const question = client.event('codex/request');
+  f.backend.emit('request', { id: 'pending-approval', method: 'item/commandExecution/requestApproval', params: { threadId: thread.id, turnId: 'test-turn' } });
+  const approval = await question;
+  await assert.rejects(client.rpc('clash/select', { name: 'node-b' }), { code: 'CLASH_TASK_ACTIVE' });
+  await client.rpc('request/respond', { requestId: approval.id, result: { decision: 'decline' } });
+  f.backend.emit('status', { connected: false, error: '' });
+  f.backend.emit('status', { connected: true, error: '' });
+  const entered = deferred();
+  const release = deferred();
+  f.backend.resumeHook = async () => { entered.resolve(); await release.promise; return { thread }; };
+  const opening = client.rpc('thread/open', { threadId: thread.id });
+  await entered.promise;
+  await assert.rejects(client.rpc('clash/select', { name: 'node-b' }), { code: 'CLASH_TASK_ACTIVE' });
+  release.resolve();
+  await opening;
+  assert.equal(clash.selections.length, 0);
+  assert.equal((await client.rpc('clash/select', { name: 'node-b' })).current, 'node-b');
+});
+
+test('network-changing lock covers concurrent switches, sends and the app-server restart', async t => {
+  const clash = new FakeClash();
+  const f = await fixture(t, { clash });
+  const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const entered = deferred();
+  const releaseSelection = deferred();
+  const restarting = deferred();
+  const releaseRestart = deferred();
+  clash.selectHook = async () => { entered.resolve(); await releaseSelection.promise; };
+  f.backend.startHook = async () => { restarting.resolve(); await releaseRestart.promise; };
+  const switching = client.rpc('clash/select', { name: 'node-b' });
+  await entered.promise;
+  await assert.rejects(client.rpc('clash/select', { name: 'node-a' }), { code: 'CLASH_BUSY' });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'blocked', clientMessageId: 'while-switching' }), { code: 'CLASH_BUSY' });
+  await assert.rejects(client.rpc('thread/create', { workspaceId: 'default' }), { code: 'CLASH_BUSY' });
+  assert.equal((await client.rpc('clash/status')).available, true);
+  releaseSelection.resolve();
+  await restarting.promise;
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'still blocked', clientMessageId: 'while-restarting' }), { code: 'CLASH_BUSY' });
+  releaseRestart.resolve();
+  await switching;
+  assert.equal((await client.rpc('bootstrap')).backend.connected, true);
+  assert.equal(f.backend.calls.filter(call => call.method === 'turn/start').length, 0);
+});
+
+test('failed selection does not restart the backend and restart failure releases the switching lock', async t => {
+  const clash = new FakeClash();
+  const f = await fixture(t, { clash });
+  const client = await f.connect();
+  await assert.rejects(client.rpc('clash/select', { name: 'invalid-node' }), { code: 'CLASH_NODE_INVALID' });
+  assert.deepEqual(f.backend.lifecycle, []);
+  f.backend.startHook = async () => { throw new Error('Test restart failure'); };
+  await assert.rejects(client.rpc('clash/select', { name: 'node-b' }), /restart failure/);
+  assert.equal((await client.rpc('clash/status')).current, 'node-b');
+  assert.equal((await client.rpc('bootstrap')).backend.connected, false);
+  f.backend.startHook = null;
+  assert.equal((await client.rpc('clash/select', { name: 'node-a' })).current, 'node-a');
+  assert.equal((await client.rpc('bootstrap')).backend.connected, true);
+});
+
+test('a thread creation already in progress cannot be interrupted by a node switch', async t => {
+  const clash = new FakeClash();
+  const f = await fixture(t, { clash });
+  const client = await f.connect();
+  const entered = deferred();
+  const release = deferred();
+  f.backend.threadStartHook = async () => { entered.resolve(); await release.promise; return { thread: { id: 'slow-new-thread', turns: [] } }; };
+  const creating = client.rpc('thread/create', { workspaceId: 'default' });
+  await entered.promise;
+  try {
+    await assert.rejects(client.rpc('clash/select', { name: 'node-b' }), { code: 'CLASH_TASK_ACTIVE' });
+  } finally {
+    release.resolve();
+    await creating;
+  }
+  assert.equal(clash.selections.length, 0);
+  assert.deepEqual(f.backend.lifecycle, []);
+});
+
+test('file transfers require login and same-origin uploads, preserve bytes, and feed validated attachments to turns', async t => {
+  const f = await fixture(t);
+  const login = await f.login(); const cookie = login.headers.get('set-cookie').split(';')[0];
+  const url = f.origin + '/api/files/upload?workspaceId=default&name=' + encodeURIComponent('材料.txt');
+  assert.equal((await fetch(url, { method: 'POST', body: 'x' })).status, 401);
+  assert.equal((await fetch(url, { method: 'POST', headers: { Cookie: cookie, Origin: 'https://evil.example' }, body: 'x' })).status, 403);
+  const uploaded = await fetch(url, { method: 'POST', headers: { Cookie: cookie, Origin: f.origin }, body: 'ATTACHMENT_CANARY' });
+  assert.equal(uploaded.status, 201); const file = await uploaded.json();
+  const downloadUrl = f.origin + '/api/files/download?' + new URLSearchParams({ workspaceId: 'default', path: file.path });
+  assert.equal((await fetch(downloadUrl)).status, 401);
+  const downloaded = await fetch(downloadUrl, { headers: { Cookie: cookie } });
+  assert.match(downloaded.headers.get('content-disposition'), /^attachment;/);
+  assert.equal(await downloaded.text(), 'ATTACHMENT_CANARY');
+  const client = await f.connect(cookie);
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'test', attachments: ['../config.json'], clientMessageId: 'escape' }));
+  assert.equal(f.backend.calls.filter(c => c.method === 'turn/start').length, 0);
+  await client.rpc('turn/send', { threadId: thread.id, text: '', attachments: [file.path], mode: 'plan', clientMessageId: 'with-file' });
+  const call = f.backend.calls.find(c => c.method === 'turn/start');
+  assert.match(call.params.input[0].text, /材料.txt/);
+  assert.equal(call.params.collaborationMode.mode, 'plan');
+  assert.equal(call.params.collaborationMode.settings.model, 'test-model');
+  assert.equal(call.params.collaborationMode.settings.developer_instructions, null);
+  const rejected = await fetch(f.origin + '/api/files/download?' + new URLSearchParams({ workspaceId: 'default', path: '../config.json' }), { headers: { Cookie: cookie } });
+  assert.equal(rejected.status, 400);
+});
+
+test('native image attachments use workspace paths and invalid modes never start a turn', async t => {
+  const f = await fixture(t);
+  await writeFile(path.join(f.root, 'workspace', 'image.png'), Buffer.from('fixture'));
+  const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'hello', mode: 'unknown', clientMessageId: 'bad-mode' }), /模式/);
+  await client.rpc('turn/send', { threadId: thread.id, text: '描述图片', attachments: ['image.png'], mode: 'default', clientMessageId: 'image' });
+  const call = f.backend.calls.find(c => c.method === 'turn/start');
+  assert.deepEqual(call.params.input[1], { type: 'localImage', path: path.join(f.root, 'workspace', 'image.png') });
+});
+
+test('workspace-free chats keep attachments and history scoped to the chat', async t => {
+  const f = await fixture(t, { historyEnabled: true });
+  const cookie = (await f.login()).headers.get('set-cookie').split(';')[0];
+  const client = await f.connect(cookie);
+  const { thread, meta } = await client.rpc('thread/create', { kind: 'chat' });
+  const other = (await client.rpc('thread/create', { kind: 'chat' })).thread;
+  assert.equal(meta.kind, 'chat');
+  assert.equal(meta.workspaceId, undefined);
+  assert.equal(f.backend.calls.filter(call => call.method === 'thread/start').length, 0);
+
+  const url = (action, threadId, params = {}) => `${f.origin}/api/files/${action}?${new URLSearchParams({ threadId, ...params })}`;
+  const headers = { Cookie: cookie, Origin: f.origin };
+  assert.equal((await fetch(url('list', thread.id))).status, 401);
+  const uploaded = await fetch(url('upload', thread.id, { name: '笔记.txt' }), { method: 'POST', headers, body: 'chat contents' });
+  assert.equal(uploaded.status, 201);
+  const file = await uploaded.json();
+  f.backend.emit('status', { connected: false });
+  f.backend.emit('status', { connected: true });
+  assert.deepEqual((await client.rpc('thread/open', { threadId: thread.id })).thread.turns, []);
+  assert.deepEqual((await fetch(url('list', thread.id), { headers }).then(r => r.json())).entries.map(entry => entry.name), ['笔记.txt']);
+  assert.deepEqual((await fetch(url('list', other.id), { headers }).then(r => r.json())).entries, []);
+  assert.equal(await fetch(url('download', thread.id, { path: file.path }), { headers }).then(r => r.text()), 'chat contents');
+  assert.ok((await fetch(url('download', other.id, { path: file.path }), { headers })).status >= 400);
+  assert.ok((await fetch(url('download', thread.id, { path: '../threads.json' }), { headers })).status >= 400);
+  await assert.rejects(client.rpc('turn/send', { threadId: other.id, text: 'read', attachments: [file.path], clientMessageId: 'foreign' }));
+  await client.rpc('turn/send', { threadId: thread.id, text: 'read', attachments: [file.path], clientMessageId: 'own' });
+  const sent = f.backend.calls.filter(call => call.method === 'turn/start');
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].params.input[0].text, /笔记\.txt/);
+  assert.match(sent[0].params.input[0].text, /chat contents/);
+  const policy = f.backend.calls.find(call => call.method === 'thread/start').params;
+  assert.equal(path.dirname(policy.cwd), path.join(f.root, '.data', 'chat-files'));
+  assert.equal(policy.sandbox, 'read-only');
+  assert.equal(policy.approvalPolicy, 'never');
+  assert.notEqual(sent[0].params.threadId, thread.id);
+  const completed = client.event('codex/event');
+  f.backend.emit('notification', { method: 'turn/completed', params: { threadId: sent[0].params.threadId, turn: { id: 'chat-turn', status: 'completed' } } });
+  assert.equal((await completed).params.threadId, thread.id);
+
+  const synced = await client.rpc('history/sync');
+  assert.ok(synced.workspaces.every(workspace => !workspace.path.includes('chat-files')));
+  assert.equal(synced.threads.find(entry => entry.id === thread.id).kind, 'chat');
+  f.backend.emit('status', { connected: false });
+  f.backend.emit('status', { connected: true });
+  const opened = await client.rpc('thread/open', { threadId: thread.id });
+  assert.equal(opened.needsHandoff, false);
+  assert.equal(f.backend.calls.find(call => call.method === 'thread/resume').params.cwd, policy.cwd);
+});
+
+test('multiple user questions survive reconnect and answers are validated and delivered once', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const incoming = client.event('codex/request');
+  f.backend.emit('request', { id: 'raw-question', method: 'item/tool/requestUserInput', params: { threadId: thread.id, turnId: 'turn-q', questions: [
+    { id: 'choice', question: 'Which?', options: [{ label: 'A', description: 'first' }, { label: 'B', description: 'second' }] },
+    { id: 'notes', question: 'Notes?', options: null },
+  ] } });
+  const request = await incoming;
+  const reconnected = await f.connect();
+  assert.equal((await reconnected.rpc('bootstrap')).pendingRequests[0].id, request.id);
+  assert.equal((await reconnected.rpc('thread/open', { threadId: thread.id })).pendingRequests[0].id, request.id);
+  await assert.rejects(reconnected.rpc('request/respond', { requestId: request.id, result: { answers: { choice: { answers: ['A'] } } } }), /所有问题/);
+  const answers = { choice: { answers: ['A'] }, notes: { answers: ['custom answer'] } };
+  await reconnected.rpc('request/respond', { requestId: request.id, result: { answers } });
+  assert.deepEqual(f.backend.answers.at(-1), { id: 'raw-question', result: { answers } });
+  await assert.rejects(client.rpc('request/respond', { requestId: request.id, result: { answers } }), { code: 'REQUEST_EXPIRED' });
+});
+
+test('desktop history opens read-only and paginates without resuming or accepting arbitrary IDs', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect();
+  const boot = await client.rpc('bootstrap');
+  assert.equal(boot.threads[0].title, 'Desktop task'); assert.equal(boot.threads[0].source, 'desktop');
+  const opened = await client.rpc('thread/open', { threadId: 'desktop-1' });
+  assert.equal(opened.needsHandoff, true); assert.equal(opened.thread.turns.length, 5);
+  assert.equal(opened.thread.turns[0].id, 'old-2');
+  const older = await client.rpc('thread/more', { threadId: 'desktop-1', cursor: opened.nextCursor });
+  assert.deepEqual(older.thread.turns.map(t => t.id), ['old-0', 'old-1']);
+  assert.equal(f.backend.calls.filter(c => c.method === 'thread/resume').length, 0);
+  await assert.rejects(client.rpc('turn/send', { threadId: 'desktop-1', text: 'continue', clientMessageId: 'bypass' }), { code: 'DESKTOP_HANDOFF_REQUIRED' });
+  await assert.rejects(client.rpc('thread/open', { threadId: 'not-discovered' }), { code: 'NOT_FOUND' });
+  await assert.rejects(client.rpc('thread/more', { threadId: 'not-discovered', cursor: '2' }), { code: 'NOT_FOUND' });
+});
+
+test('generated images restore from summary history, stream exact PNG bytes and stay within the authorized thread', async t => {
+  const f = await fixture(t, { historyEnabled: true });
+  const threadId = '00000000-0000-4000-8000-000000000001';
+  const name = 'exec-00000000-0000-4000-8000-000000000002.png';
+  const directory = path.join(f.root, 'generated_images', threadId);
+  const savedPath = path.join(directory, name);
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/iQAAAAASUVORK5CYII=', 'base64');
+  await mkdir(directory, { recursive: true });
+  await writeFile(savedPath, png);
+  const thread = { ...f.backend.threads.get('desktop-1'), id: threadId };
+  f.backend.threadStartHook = async () => { f.backend.threads.set(threadId, thread); return { thread }; };
+  const cookie = (await f.login()).headers.get('set-cookie').split(';')[0];
+  const client = await f.connect(cookie);
+  await client.rpc('thread/create', { workspaceId: 'default' });
+  const notified = client.event('codex/event');
+  f.backend.emit('notification', { method: 'item/completed', params: { threadId, turnId: 'old-6', item: { id: 'image-1', type: 'imageGeneration', status: 'completed', savedPath, result: png.toString('base64') } } });
+  assert.deepEqual((await notified).params.item, { id: 'image-1', type: 'imageGeneration', status: 'completed', image: { name } });
+  await client.rpc('bootstrap');
+  const opened = await client.rpc('thread/open', { threadId });
+  assert.deepEqual(opened.images, [{ name }]);
+  assert.ok(opened.thread.turns.every(turn => turn.items.every(item => item.type !== 'imageGeneration')));
+  const url = `${f.origin}/api/images/generated?` + new URLSearchParams({ threadId, name });
+  assert.equal((await fetch(url)).status, 401);
+  assert.equal((await fetch(url, { headers: { Cookie: cookie, 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  const preview = await fetch(url, { headers: { Cookie: cookie } });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.headers.get('content-type'), 'image/png');
+  assert.equal(preview.headers.get('content-disposition'), null);
+  assert.deepEqual(Buffer.from(await preview.arrayBuffer()), png);
+  const download = await fetch(url + '&download=1', { headers: { Cookie: cookie } });
+  assert.match(download.headers.get('content-disposition'), /^attachment;/);
+  assert.ok(download.headers.get('content-disposition').includes(name));
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), png);
+  const otherId = '00000000-0000-4000-8000-000000000003';
+  await symlink(directory, path.join(f.root, 'generated_images', otherId), 'junction');
+  assert.equal((await fetch(url.replace(threadId, otherId), { headers: { Cookie: cookie } })).status, 404);
+  f.backend.threads.set(otherId, { ...thread, id: otherId });
+  await client.rpc('history/sync');
+  assert.equal((await fetch(url.replace(threadId, otherId), { headers: { Cookie: cookie } })).status, 404);
+  const traversal = `${f.origin}/api/images/generated?` + new URLSearchParams({ threadId, name: '../' + name });
+  assert.equal((await fetch(traversal, { headers: { Cookie: cookie } })).status, 404);
+});
+
+test('desktop handoff resumes the same ID with gateway policy and is required again after backend restart', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  await assert.rejects(client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume' }), /确认/);
+  const result = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true, cwd: 'C:/other', sandbox: 'danger-full-access' });
+  assert.equal(result.thread.id, 'desktop-1');
+  const call = f.backend.calls.find(c => c.method === 'thread/resume');
+  assert.equal(call.params.cwd, f.config.workspaces[0].path); assert.equal(call.params.sandbox, 'read-only'); assert.equal(call.params.excludeTurns, true);
+  assert.equal((await client.rpc('thread/open', { threadId: 'desktop-1' })).needsHandoff, false);
+  await client.rpc('turn/send', { threadId: 'desktop-1', text: 'continue', clientMessageId: 'resume-1' });
+  assert.equal(f.backend.calls.find(c => c.method === 'turn/start').params.threadId, 'desktop-1');
+  f.backend.emit('status', { connected: false }); f.backend.emit('status', { connected: true });
+  assert.equal((await client.rpc('thread/open', { threadId: 'desktop-1' })).needsHandoff, true);
+  await assert.rejects(client.rpc('turn/send', { threadId: 'desktop-1', text: 'continue', clientMessageId: 'resume-2' }), { code: 'DESKTOP_HANDOFF_REQUIRED' });
+});
+
+test('forked continuation preserves source history and defers automatic goal execution', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  const source = structuredClone(f.backend.threads.get('desktop-1'));
+  const result = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'fork' });
+  assert.notEqual(result.thread.id, source.id); assert.equal(result.meta.continuedFrom, source.id);
+  assert.deepEqual(f.backend.threads.get('desktop-1'), source);
+  const call = f.backend.calls.find(c => c.method === 'thread/fork');
+  assert.equal(call.params.deferGoalContinuation, true); assert.equal(call.params.sandbox, 'read-only');
+  assert.equal(f.backend.calls.filter(c => c.method === 'turn/start').length, 0);
+});
+
+test('an unsynced web fork opens with summary history and can page and expand its inherited turns', async t => {
+  const f = await fixture(t, { historyEnabled: true });
+  const client = await f.connect();
+  await client.rpc('bootstrap');
+  const { thread: fork } = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'fork' });
+  const opened = await client.rpc('thread/open', { threadId: fork.id });
+  assert.equal(opened.needsHandoff, false);
+  assert.deepEqual(opened.thread.turns.map(t => t.id), ['old-2', 'old-3', 'old-4', 'old-5', 'old-6']);
+  const older = await client.rpc('thread/more', { threadId: fork.id, cursor: opened.nextCursor });
+  assert.deepEqual(older.thread.turns.map(t => t.id), ['old-0', 'old-1']);
+  const details = await client.rpc('thread/details', { threadId: fork.id, turnId: 'old-0' });
+  assert.equal(details.data[0].item.id, 'message-0');
+  const forkReads = f.backend.calls.filter(c => c.params.threadId === fork.id);
+  assert.equal(forkReads.some(c => c.method === 'thread/read' && c.params.includeTurns), false);
+  assert.equal(forkReads.filter(c => c.method === 'thread/turns/list' && c.params.itemsView === 'summary').length, 2);
+  await assert.rejects(client.rpc('thread/details', { threadId: 'not-discovered', turnId: 'old-0' }), { code: 'NOT_FOUND' });
+});
+
+test('archived history is visible but cannot be resumed in place', async t => {
+  const f = await fixture(t, { historyEnabled: true }); f.backend.threads.get('desktop-1').archived = true;
+  const client = await f.connect(); const boot = await client.rpc('bootstrap');
+  assert.equal(boot.threads[0].archived, true);
+  assert.equal((await client.rpc('thread/open', { threadId: 'desktop-1' })).thread.turns.length, 5);
+  await assert.rejects(client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true }), /归档/);
+  assert.ok((await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'fork' })).thread.id);
+});
+
+test('web-owned threads remain web-owned after joining the shared desktop catalog', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  Object.assign(f.backend.threads.get(thread.id), { source: 'vscode', updatedAt: 1001, historyMode: 'paginated' });
+  const synced = await client.rpc('history/sync');
+  assert.equal(synced.threads.find(t => t.id === thread.id).source, 'web');
+  f.backend.emit('status', { connected: false }); f.backend.emit('status', { connected: true });
+  assert.equal((await client.rpc('thread/open', { threadId: thread.id })).needsHandoff, false);
+});
+
+test('releasing a desktop continuation requires idle state and blocks stale cached resumption', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
+  await client.rpc('turn/send', { threadId: 'desktop-1', text: 'continue', clientMessageId: 'first' });
+  await assert.rejects(client.rpc('thread/release', { threadId: 'desktop-1' }), { code: 'TURN_ACTIVE' });
+  f.backend.emit('notification', { method: 'turn/completed', params: { threadId: 'desktop-1', turn: { id: 'turn-1', status: 'completed' } } });
+  f.backend.threads.get('desktop-1').status = { type: 'idle' };
+  await client.rpc('thread/release', { threadId: 'desktop-1' });
+  assert.ok(f.backend.calls.some(c => c.method === 'thread/unsubscribe'));
+  assert.equal((await client.rpc('thread/open', { threadId: 'desktop-1' })).needsHandoff, true);
+  await assert.rejects(client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true }), /缓存/);
+  f.backend.threads.get('desktop-1').status = { type: 'notLoaded' };
+  await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
+  assert.equal((await client.rpc('thread/open', { threadId: 'desktop-1' })).needsHandoff, false);
+});
+
+test('HTTP login cookie remains valid after gateway recreation and uses a six-hour lifetime', async t => {
+  const f = await fixture(t);
+  const login = await f.login(); const setCookie = login.headers.get('set-cookie');
+  assert.match(setCookie, /Max-Age=21600(?:;|$)/); const cookie = setCookie.split(';')[0];
+  await f.gateway.close(); f.gateway.close = async () => {};
+  const next = createGateway({ root: f.root, config: f.config, backend: f.backend, password: 'correct-test-password' });
+  const port = await next.listen(); t.after(() => next.close());
+  const response = await fetch(`http://127.0.0.1:${port}/api/session`, { headers: { Cookie: cookie } });
+  assert.deepEqual(await response.json(), { authenticated: true });
+});
+
+test('permissions apply to creation, resumed threads and each turn without accepting client policy overrides', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default', permission: 'danger-full-access' });
+  const creation = f.backend.calls.find(c => c.method === 'thread/start').params;
+  assert.equal(creation.sandbox, 'danger-full-access'); assert.equal(creation.approvalPolicy, 'never');
+  await assert.rejects(client.rpc('thread/permissions', { threadId: thread.id, permission: 'anything' }), /权限/);
+  await client.rpc('thread/permissions', { threadId: thread.id, permission: 'workspace-write' });
+  assert.equal(f.backend.calls.find(c => c.method === 'thread/resume').params.sandbox, 'workspace-write');
+  assert.equal((await client.rpc('thread/open', { threadId: thread.id })).meta.permission, 'workspace-write');
+  const started = await client.rpc('turn/send', { threadId: thread.id, clientMessageId: 'permission-turn', text: 'test', approvalPolicy: 'never', sandboxPolicy: { type: 'dangerFullAccess' } });
+  const turn = f.backend.calls.find(c => c.method === 'turn/start').params;
+  assert.equal(turn.approvalPolicy, 'on-request'); assert.equal(turn.sandboxPolicy.type, 'workspaceWrite');
+  assert.deepEqual(turn.sandboxPolicy.writableRoots, [f.config.workspaces[0].path]);
+  await assert.rejects(client.rpc('thread/permissions', { threadId: thread.id, permission: 'danger-full-access' }), { code: 'TURN_ACTIVE' });
+  f.backend.emit('notification', { method: 'turn/completed', params: { threadId: thread.id, turn: { ...started.turn, status: 'completed' } } });
+  await client.rpc('thread/permissions', { threadId: thread.id, permission: 'danger-full-access' });
+  await client.rpc('turn/send', { threadId: thread.id, clientMessageId: 'permission-full', text: 'test' });
+  const full = f.backend.calls.filter(c => c.method === 'turn/start').at(-1).params;
+  assert.equal(full.approvalPolicy, 'never'); assert.deepEqual(full.sandboxPolicy, { type: 'dangerFullAccess' });
+});
+
+test('native goal lifecycle preserves user provenance, optional budgets and never duplicates its automatic turn', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  assert.deepEqual(await client.rpc('goal/get', { threadId: thread.id }), { goal: null });
+  await assert.rejects(client.rpc('goal/set', { threadId: thread.id, objective: ' ' }), /目标/);
+  await assert.rejects(client.rpc('goal/set', { threadId: thread.id, objective: 'x', tokenBudget: 0 }), /预算/);
+  await assert.rejects(client.rpc('goal/set', { threadId: thread.id, objective: 'x', status: 'complete' }), /状态/);
+  await client.rpc('goal/set', { threadId: thread.id, objective: 'Build the report', status: 'active', origin: 'automatic' });
+  const set = f.backend.calls.find(c => c.method === 'thread/goal/set').params;
+  assert.equal(set.origin, 'user'); assert.equal(Object.hasOwn(set, 'tokenBudget'), false);
+  assert.equal(f.backend.calls.filter(c => c.method === 'turn/start').length, 0);
+  await client.rpc('goal/set', { threadId: thread.id, status: 'paused' });
+  assert.equal((await client.rpc('goal/get', { threadId: thread.id })).goal.status, 'paused');
+  await client.rpc('goal/set', { threadId: thread.id, status: 'active', tokenBudget: 40000 });
+  assert.equal((await (await f.connect()).rpc('goal/get', { threadId: thread.id })).goal.tokenBudget, 40000);
+  await client.rpc('goal/clear', { threadId: thread.id });
+  assert.equal((await client.rpc('goal/get', { threadId: thread.id })).goal, null);
+  await assert.rejects(client.rpc('goal/set', { threadId: 'unowned', objective: 'x' }));
+  const chat = await client.rpc('thread/create', { kind: 'chat' });
+  await assert.rejects(client.rpc('goal/set', { threadId: chat.thread.id, objective: 'x' }), /Codex/);
+});
+
+test('nonblocking questions survive completed turns and reconnect, native resolution removes their public request IDs', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const incoming = client.event('codex/request');
+  f.backend.emit('request', { id: 999, method: 'item/tool/requestUserInput', params: { threadId: thread.id, turnId: 'async-turn', isBlocking: false, questions: [{ id: 'choice', question: 'Choose', options: [{ label: 'A' }, { label: 'B' }] }] } });
+  const question = await incoming;
+  f.backend.emit('notification', { method: 'turn/completed', params: { threadId: thread.id, turn: { id: 'async-turn', status: 'completed', items: [] } } });
+  const reconnected = await f.connect();
+  assert.equal((await reconnected.rpc('bootstrap')).pendingRequests[0].id, question.id);
+  assert.equal((await reconnected.rpc('thread/open', { threadId: thread.id })).pendingRequests[0].id, question.id);
+  const resolved = reconnected.event('request/resolved');
+  f.backend.emit('notification', { method: 'serverRequest/resolved', params: { requestId: 999 } });
+  assert.deepEqual(await resolved, { id: question.id });
+  assert.equal((await reconnected.rpc('bootstrap')).pendingRequests.length, 0);
+  await assert.rejects(reconnected.rpc('request/respond', { requestId: question.id, result: { answers: { choice: { answers: ['B'] } } } }), { code: 'REQUEST_EXPIRED' });
+});
