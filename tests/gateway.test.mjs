@@ -1025,10 +1025,10 @@ test('releasing a desktop continuation requires idle state and blocks stale cach
   assert.equal((await client.rpc('thread/open', { threadId: 'desktop-1' })).needsHandoff, false);
 });
 
-test('HTTP login cookie remains valid after gateway recreation and uses a six-hour lifetime', async t => {
+test('HTTP login cookie remains valid after gateway recreation and uses a 30-day lifetime', async t => {
   const f = await fixture(t);
   const login = await f.login(); const setCookie = login.headers.get('set-cookie');
-  assert.match(setCookie, /Max-Age=21600(?:;|$)/); const cookie = setCookie.split(';')[0];
+  assert.match(setCookie, /Max-Age=2592000(?:;|$)/); const cookie = setCookie.split(';')[0];
   await f.gateway.close(); f.gateway.close = async () => {};
   const next = createGateway({ root: f.root, config: f.config, backend: f.backend, password: 'correct-test-password' });
   const port = await next.listen(); t.after(() => next.close());

@@ -49,7 +49,7 @@ if (process.argv.includes('--seed')) {
         }
       }
       const after = await rpc('bootstrap');
-      console.log(JSON.stringify({ historyCount: after.threads.length, backendOnlineAfterLongHistory: after.backend.connected, cookieSixHours: /Max-Age=21600/.test(login.headers.get('set-cookie')) }));
+      console.log(JSON.stringify({ historyCount: after.threads.length, backendOnlineAfterLongHistory: after.backend.connected, cookie30Days: /Max-Age=2592000/.test(login.headers.get('set-cookie')) }));
     } else if (process.argv.includes('--release')) {
       const seed = JSON.parse(await readFile(stateFile, 'utf8')); await rpc('bootstrap');
       await rpc('thread/continue', { threadId: seed.threadId, mode: 'resume', confirmDesktopIdle: true });
