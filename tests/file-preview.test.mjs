@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { previewKind, isPreviewableText, PREVIEW_TEXT_LIMIT } from '../lib/file-preview.mjs';
+import { previewLinkHref } from '../public/file-preview.js';
 
 test('preview kinds are based on known extensions and matching bytes', () => {
   assert.equal(previewKind('notes.md', Buffer.from('# 标题')), 'text');
@@ -25,4 +26,15 @@ test('text preview rejects binary-like content but accepts source control charac
 
 test('text preview limit stays small enough for mobile browsers', () => {
   assert.equal(PREVIEW_TEXT_LIMIT, 512 * 1024);
+});
+
+test('markdown preview links resolve inside the workspace and escape attempts are rejected', () => {
+  const root = 'D:/Brain';
+  assert.equal(previewLinkHref('requirements.md', '00_tools/006_codex-pocket/docs/preview-link-sample.md', root), '00_tools/006_codex-pocket/docs/requirements.md');
+  assert.equal(previewLinkHref('../README.md', '00_tools/006_codex-pocket/docs/preview-link-sample.md', root), '00_tools/006_codex-pocket/README.md');
+  assert.equal(previewLinkHref('../../../../outside.md', '00_tools/006_codex-pocket/docs/preview-link-sample.md', root), null);
+  assert.equal(previewLinkHref('/etc/passwd', 'docs/a.md', root), null);
+  assert.equal(previewLinkHref('https://example.com', 'docs/a.md', root), null);
+  assert.equal(previewLinkHref('C:/Windows/win.ini', 'docs/a.md', root), null);
+  assert.equal(previewLinkHref('requirements.md#section', 'docs/a.md', root), 'docs/requirements.md');
 });

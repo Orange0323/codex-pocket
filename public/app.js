@@ -1535,13 +1535,22 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   function showPreviewContent(content, note = '') {
     const pane = $('files-preview-content');
     pane.replaceChildren(content);
+    for (const link of pane.querySelectorAll('[data-preview-path]')) {
+      link.addEventListener('click', event => {
+        event.preventDefault();
+        const target = link.dataset.previewPath;
+        const meta = state.threads.find(t => t.id === state.filesThread);
+        if (meta) openPreview(meta, { path: target, name: target.split('/').pop(), size: 0 });
+      });
+    }
     if (note) pane.append(el('p', 'files-preview-truncated', note));
     pane.scrollTop = 0;
   }
   function previewText(text, name) {
     if (renderReply && /\.(md|markdown)$/i.test(name)) {
       const container = el('div', 'files-preview-markdown');
-      container.innerHTML = renderReply(text, state.workspaces.find(w => w.id === state.meta?.workspaceId));
+      const workspace = state.workspaces.find(w => w.id === state.meta?.workspaceId);
+      container.innerHTML = renderReply(text, { ...workspace, previewPath: state.previewFile?.path || '' });
       return container;
     }
     return el('pre', 'files-preview-text', text);
@@ -1573,6 +1582,11 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     try {
       const result = await api(fileUrl('preview', meta, { path: file.path, describe: '1' }));
       if (sequence !== state.previewSequence) return;
+      if (Number.isFinite(result.size)) {
+        state.previewFile = { ...file, size: result.size };
+        $('files-preview-meta').textContent = `${file.path} · ${formatSize(result.size)}`;
+        previewActions(meta, state.previewFile);
+      }
       if (result.kind === 'text') {
         showPreviewContent(previewText(result.text || '', result.name),
           result.truncated ? `仅显示前 ${Math.round(result.textLimit / 1024)} KB，完整文件请下载。` : '');
