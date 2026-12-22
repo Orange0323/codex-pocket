@@ -824,6 +824,10 @@ test('file previews require login and same-origin access, return bounded text an
   assert.equal(text.status, 200);
   assert.equal(text.headers.get('content-type'), 'application/json; charset=utf-8');
   assert.deepEqual((await text.json()).text, '# 预览\n\n小陈总的本地文件。');
+  const describeUrl = imageUrl + '&describe=1';
+  const description = await fetch(describeUrl, { headers: { Cookie: cookie } });
+  assert.equal(description.status, 200);
+  assert.deepEqual(await description.json(), { kind: 'image/png', name: 'photo.png', size: 8 });
   const image = await fetch(imageUrl, { headers: { Cookie: cookie } });
   assert.equal(image.status, 200);
   assert.equal(image.headers.get('content-type'), 'image/png');
@@ -832,6 +836,13 @@ test('file previews require login and same-origin access, return bounded text an
   assert.equal(image.headers.get('cross-origin-resource-policy'), 'same-origin');
   assert.match(image.headers.get('content-security-policy'), /sandbox/);
   assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from('89504e470d0a1a0a', 'hex'));
+  const pdfPath = 'paper.pdf';
+  const pdfUrl = f.origin + '/api/files/preview?' + new URLSearchParams({ workspaceId: 'default', path: pdfPath });
+  await writeFile(path.join(f.config.workspaces[0].path, pdfPath), Buffer.from('%PDF-1.7\n'));
+  const pdf = await fetch(pdfUrl, { headers: { Cookie: cookie } });
+  assert.equal(pdf.status, 200);
+  assert.equal(pdf.headers.get('content-type'), 'application/pdf');
+  assert.doesNotMatch(pdf.headers.get('content-security-policy'), /sandbox/);
   const escaping = f.origin + '/api/files/preview?' + new URLSearchParams({ workspaceId: 'default', path: '../config.json' });
   assert.equal((await fetch(escaping, { headers: { Cookie: cookie } })).status, 400);
 });

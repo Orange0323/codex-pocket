@@ -1571,10 +1571,10 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     showPreviewContent(el('p', 'files-preview-empty', '正在读取…'));
     for (const row of $('files-list').children) row.classList.toggle('selected', row.dataset.path === file.path);
     try {
-      const result = await api(fileUrl('preview', meta, { path: file.path }));
+      const result = await api(fileUrl('preview', meta, { path: file.path, describe: '1' }));
       if (sequence !== state.previewSequence) return;
       if (result.kind === 'text') {
-        showPreviewContent(previewText(result.text, result.name),
+        showPreviewContent(previewText(result.text || '', result.name),
           result.truncated ? `仅显示前 ${Math.round(result.textLimit / 1024)} KB，完整文件请下载。` : '');
         return;
       }
@@ -1586,7 +1586,6 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       content.alt = result.kind === 'application/pdf' ? '' : result.name;
       if (result.kind === 'application/pdf') {
         content.title = result.name;
-        content.setAttribute('sandbox', '');
         showPreviewContent(content, '如果浏览器未显示 PDF，请用右侧下载按钮打开。');
       } else {
         content.addEventListener('error', () => showPreviewContent(el('p', 'files-preview-notice', '图片暂时无法显示，可下载后查看。')));
