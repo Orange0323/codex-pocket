@@ -10,7 +10,7 @@
     "start": "node server.mjs",
     "build:markdown": "esbuild public/markdown.js --bundle --format=esm --minify --legal-comments=inline --outfile=public/markdown.bundle.js",
     "test": "node --test tests/*.test.mjs",
-    "check": "node --check server.mjs && node --check lib/gateway.mjs && node --check public/markdown.js && node --check public/app.js"
+    "check": "node --check server.mjs && node --check lib/appserver.mjs && node --check lib/codex-binary.mjs && node --check lib/gateway.mjs && node --check public/markdown.js && node --check public/app.js"
   },
   "dependencies": {
     "markdown-it": "15.0.3",
