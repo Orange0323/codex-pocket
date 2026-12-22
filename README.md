@@ -52,7 +52,7 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 | 字段 | 用途 |
 | --- | --- |
 | `host`、`port` | 默认 `127.0.0.1` 和 `8787`，端口也可用 `PORT` 设置 |
-| `codexBin` | 留空时 Windows 查找默认 npm 全局目录，其他平台使用 PATH 中的 `codex` |
+| `codexBin` | 留空时 Windows 查找默认 npm 全局目录，其他平台使用 PATH 中的 `codex`。Windows 桌面运行时目录缺少 `codex-code-mode-host.exe` 时，会自动改用同级 `bin` 下最新且同时包含两类可执行文件的完整运行时 |
 | `publicOrigin` | 本机开发留空，远程使用时填写准确的 HTTPS 站点源，例如 `https://pocket.example.com`。可用 `POCKET_PUBLIC_ORIGIN` 覆盖 |
 | `proxyUrl` | 指定 Codex 子进程的代理，留空时保留进程原有环境。可用 `POCKET_PROXY_URL` 覆盖 |
 | `workspaces` | 固定工作区列表，包含唯一的 `id`、显示名称 `name` 和目录 `path`。相对路径从项目根目录计算 |
