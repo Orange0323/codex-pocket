@@ -75,3 +75,28 @@ test('upload rejects a replaced upload directory and removes oversized partial f
   await symlink(f.workspace, join(other, '.pocket-uploads'), process.platform === 'win32' ? 'junction' : 'dir');
   await assert.rejects(second.upload('w', 'blocked.txt', [Buffer.from('x')]));
 });
+
+test('previews text with a bounded read and streams verified binary types', async t => {
+  const f = await fixture(t);
+  const text = 'const answer = 42;\n中文内容\n'.repeat(30000);
+  await writeFile(join(f.workspace, 'source.js'), text);
+  const preview = await f.files.preview('w', 'source.js');
+  assert.equal(preview.kind, 'text');
+  assert.equal(preview.name, 'source.js');
+  assert.equal(preview.size, Buffer.byteLength(text));
+  assert.equal(preview.truncated, true);
+  assert.equal(Buffer.byteLength(preview.text), 512 * 1024);
+  assert.ok(text.startsWith(preview.text));
+
+  await writeFile(join(f.workspace, 'image.png'), Buffer.from('89504e470d0a1a0a', 'hex'));
+  const image = await f.files.preview('w', 'image.png');
+  assert.equal(image.kind, 'image/png');
+  assert.equal(image.size, 8);
+  assert.deepEqual(await image.handle.readFile(), Buffer.from('89504e470d0a1a0a', 'hex'));
+
+  await writeFile(join(f.workspace, 'fake.png'), '<script>alert(1)</script>');
+  await assert.rejects(f.files.preview('w', 'fake.png'), /暂不支持预览/);
+  await writeFile(join(f.workspace, 'binary.log'), Buffer.from([0, 1, 2, 3]));
+  await assert.rejects(f.files.preview('w', 'binary.log'), /不是可预览文本/);
+  await assert.rejects(f.files.preview('w', '../config.json'));
+});

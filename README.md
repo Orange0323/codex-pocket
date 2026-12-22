@@ -81,7 +81,7 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 | Codex 进程、协议与流式事件 | `lib/appserver.mjs`、`lib/gateway.mjs` |
 | 登录、来源检查与会话 | `lib/auth.mjs`、`lib/gateway.mjs` |
 | 项目、历史同步、接管和分支 | `lib/projects.mjs`、`lib/workspaces.mjs`、`lib/history.mjs` |
-| 文件和生成图片 | `lib/files.mjs`、`lib/generated-images.mjs` |
+| 文件、只读预览和生成图片 | `lib/files.mjs`、`lib/file-preview.mjs`、`lib/generated-images.mjs` |
 | 前端交互、布局、移动端样式 | `public/app.js`、`public/index.html`、`public/styles.css` |
 | Markdown 渲染 | `public/markdown.js`，修改后重建并提交 `public/markdown.bundle.js` |
 | 可选的节点控制 | `lib/clash.mjs` 和 `scripts/clash-pocket-extension.js` |

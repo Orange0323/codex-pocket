@@ -41,6 +41,10 @@ if (performanceCheck) {
 }
 await mkdir(path.join(scratch, 'data'));
 await writeFile(path.join(scratch, 'data', 'threads.json'), JSON.stringify([{ id: backend.thread.id, title: '交互验证', workspaceId: 'default' }]));
+await mkdir(path.join(scratch, 'preview'));
+await writeFile(path.join(scratch, 'preview', '说明.md'), '# 文件预览\n\n这一行来自本机测试文件。');
+await writeFile(path.join(scratch, 'preview', 'source.js'), 'const answer = 42;\n');
+  await writeFile(path.join(scratch, 'preview', 'pixel.png'), Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c6300010000050001', 'hex'));
 const gateway = createGateway({ root, dataDir: path.join(scratch, 'data'), password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
 let edge, socket;
 try {
@@ -190,6 +194,29 @@ try {
   await click('#send-button'); await until(() => backend.goal?.objective === '通过命令设置目标');
   assert.equal(backend.calls.filter(c => c.method === 'turn/start').length, 0);
   console.log(JSON.stringify({ phase: 'permissions-and-goals', mobile, fullAccessApplied: true, duplicateTurns: 0 }));
+  if (mobile) await click('#composer-tools-toggle');
+  await evaluate(`document.getElementById('files-button').click()`);
+  await until(() => evaluate(`document.getElementById('files-dialog').open`));
+  await until(() => evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).some(e=>e.textContent.includes('preview'))`));
+  if (mobile) assert.equal(await evaluate(`getComputedStyle(document.getElementById('files-preview-pane')).display`), 'none');
+  await evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).find(e=>e.textContent.includes('preview')).click()`);
+  await until(() => evaluate(`document.getElementById('files-path').value==='preview'`));
+  await until(() => evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).some(e=>e.textContent.includes('说明.md'))`));
+  if (mobile) assert.equal(await evaluate(`document.getElementById('files-dialog').classList.contains('preview-open')`), false);
+  await evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).find(e=>e.textContent.includes('说明.md')).click()`);
+  await until(() => evaluate(`document.getElementById('files-preview-name').textContent==='说明.md'`));
+  await until(() => evaluate(`document.querySelector('#files-preview-content .files-preview-markdown')?.textContent.includes('这一行来自本机测试文件')`));
+  assert.equal(await evaluate(`document.getElementById('files-preview-content').textContent.includes('<')`), false);
+  if (mobile) assert.equal(await evaluate(`document.getElementById('files-dialog').classList.contains('preview-open')`), true);
+  await evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).find(e=>e.textContent.includes('source.js')).click()`);
+  await until(() => evaluate(`document.querySelector('#files-preview-content pre')?.textContent.includes('const answer = 42')`));
+  assert.equal(await evaluate(`document.getElementById('files-preview-actions').querySelector('a').getAttribute('download')`), 'source.js');
+  assert.match(await evaluate(`document.getElementById('files-preview-actions').querySelector('a').getAttribute('href')`), /\/api\/files\/download/);
+  if (mobile) await click('#files-preview-back');
+  await evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).find(e=>e.textContent.includes('pixel.png')).click()`);
+  await until(() => evaluate(`document.querySelector('#files-preview-content img')?.getAttribute('src')?.includes('/api/files/preview')`));
+  await click('#close-files');
+  console.log(JSON.stringify({ phase: 'workspace-file-preview', mobile, markdownRendered: true, sourceShown: true, imagePreview: true, downloadPreserved: true }));
   console.log(JSON.stringify({ phase: 'submitted', mobile, errors: errors.map(e => e.text) }));
   assert.equal(errors.length, 0);
   }

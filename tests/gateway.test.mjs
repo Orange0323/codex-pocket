@@ -809,6 +809,33 @@ test('file transfers require login and same-origin uploads, preserve bytes, and 
   assert.equal(rejected.status, 400);
 });
 
+test('file previews require login and same-origin access, return bounded text and guard binary headers', async t => {
+  const f = await fixture(t);
+  const login = await f.login(); const cookie = login.headers.get('set-cookie').split(';')[0];
+  const textPath = 'notes.md';
+  const imagePath = 'photo.png';
+  const textUrl = f.origin + '/api/files/preview?' + new URLSearchParams({ workspaceId: 'default', path: textPath });
+  const imageUrl = f.origin + '/api/files/preview?' + new URLSearchParams({ workspaceId: 'default', path: imagePath });
+  await writeFile(path.join(f.config.workspaces[0].path, textPath), '# 预览\n\n小陈总的本地文件。');
+  await writeFile(path.join(f.config.workspaces[0].path, imagePath), Buffer.from('89504e470d0a1a0a', 'hex'));
+  assert.equal((await fetch(textUrl)).status, 401);
+  assert.equal((await fetch(textUrl, { headers: { Cookie: cookie, 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  const text = await fetch(textUrl, { headers: { Cookie: cookie } });
+  assert.equal(text.status, 200);
+  assert.equal(text.headers.get('content-type'), 'application/json; charset=utf-8');
+  assert.deepEqual((await text.json()).text, '# 预览\n\n小陈总的本地文件。');
+  const image = await fetch(imageUrl, { headers: { Cookie: cookie } });
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get('content-type'), 'image/png');
+  assert.equal(image.headers.get('content-disposition'), 'inline');
+  assert.equal(image.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.equal(image.headers.get('cross-origin-resource-policy'), 'same-origin');
+  assert.match(image.headers.get('content-security-policy'), /sandbox/);
+  assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from('89504e470d0a1a0a', 'hex'));
+  const escaping = f.origin + '/api/files/preview?' + new URLSearchParams({ workspaceId: 'default', path: '../config.json' });
+  assert.equal((await fetch(escaping, { headers: { Cookie: cookie } })).status, 400);
+});
+
 test('native image attachments use workspace paths and invalid modes never start a turn', async t => {
   const f = await fixture(t);
   await writeFile(path.join(f.root, 'workspace', 'image.png'), Buffer.from('fixture'));

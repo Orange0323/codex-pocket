@@ -47,6 +47,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     workspaceError: '', workspaceCreating: false, workspaceCreateError: '',
     workspaceCreatePending: readPendingWorkspace(), workspacesReturnToNew: false,
     attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
+    previewSequence: 0, previewFile: null,
     history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false,
   };
   const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -1496,18 +1497,108 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       $('files-status').textContent = result.truncated ? '仅显示前 500 项。' : `${result.entries.length} 项`;
       for (const file of result.entries) {
         const row = el('div', 'file-row');
-        const name = el(file.directory ? 'button' : 'a', 'file-name', (file.directory ? '▱ ' : '↓ ') + file.name);
+        row.dataset.path = file.path;
+        const name = el('button', 'file-name', (file.directory ? '▱ ' : '◇ ') + file.name);
+        name.type = 'button';
         if (file.directory) { name.type = 'button'; name.addEventListener('click', () => loadFiles(file.path)); }
-        else { name.href = fileUrl('download', meta, { path: file.path }); name.download = file.name; }
+        else name.addEventListener('click', () => openPreview(meta, file));
         row.append(name);
         if (!file.directory) {
-          row.append(el('small', 'muted', file.size >= 1048576 ? (file.size / 1048576).toFixed(1) + ' MB' : Math.ceil(file.size / 1024) + ' KB'));
+          row.append(el('small', 'muted', formatSize(file.size)));
           const attach = el('button', 'text-button', '附加'); attach.type = 'button'; attach.disabled = file.size > 25 * 1024 * 1024;
           attach.addEventListener('click', () => { try { attachFile(meta.id, file); toast('已附加：' + file.name); } catch (e) { toast(e.message, true); } }); row.append(attach);
         }
         $('files-list').append(row);
       }
     } catch (error) { if (sequence === state.filesSequence) $('files-status').textContent = errorMessage(error); }
+  }
+  function previewActions(meta, file) {
+    const actions = $('files-preview-actions');
+    actions.replaceChildren();
+    actions.hidden = false;
+    const download = el('a', 'button secondary', '下载');
+    download.href = fileUrl('download', meta, { path: file.path });
+    download.download = file.name;
+    actions.append(download);
+    if (file.size <= 25 * 1024 * 1024) {
+      const attach = el('button', 'text-button', '附加到消息'); attach.type = 'button';
+      attach.addEventListener('click', () => { try { attachFile(meta.id, file); toast('已附加：' + file.name); } catch (e) { toast(e.message, true); } });
+      actions.append(attach);
+    }
+    const copy = el('button', 'text-button', '复制路径'); copy.type = 'button';
+    copy.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(file.path); toast('已复制工作区相对路径'); }
+      catch { toast('当前浏览器不允许复制，请手动选择路径。', true); }
+    });
+    actions.append(copy);
+  }
+  function showPreviewContent(content, note = '') {
+    const pane = $('files-preview-content');
+    pane.replaceChildren(content);
+    if (note) pane.append(el('p', 'files-preview-truncated', note));
+    pane.scrollTop = 0;
+  }
+  function previewText(text, name) {
+    if (renderReply && /\.(md|markdown)$/i.test(name)) {
+      const container = el('div', 'files-preview-markdown');
+      container.innerHTML = renderReply(text, state.workspaces.find(w => w.id === state.meta?.workspaceId));
+      return container;
+    }
+    return el('pre', 'files-preview-text', text);
+  }
+  function closePreview() {
+    state.previewSequence++;
+    state.previewFile = null;
+    $('files-dialog').classList.remove('preview-open');
+    $('files-preview-back').hidden = true;
+    $('files-preview-close').hidden = false;
+    $('files-preview-name').textContent = '选择文件以预览';
+    $('files-preview-meta').textContent = '支持文本、Markdown、常见图片和 PDF，均为只读。';
+    $('files-preview-actions').replaceChildren();
+    $('files-preview-actions').hidden = true;
+    showPreviewContent(el('p', 'files-preview-empty', '从左侧选择一个文件。'));
+  }
+  async function openPreview(meta, file) {
+    const sequence = ++state.previewSequence;
+    state.previewFile = file;
+    const dialog = $('files-dialog');
+    dialog.classList.add('preview-open');
+    $('files-preview-back').hidden = !mobileLayout.matches;
+    $('files-preview-close').hidden = mobileLayout.matches;
+    $('files-preview-name').textContent = file.name;
+    $('files-preview-meta').textContent = `${file.path} · ${formatSize(file.size)}`;
+    previewActions(meta, file);
+    showPreviewContent(el('p', 'files-preview-empty', '正在读取…'));
+    for (const row of $('files-list').children) row.classList.toggle('selected', row.dataset.path === file.path);
+    try {
+      const result = await api(fileUrl('preview', meta, { path: file.path }));
+      if (sequence !== state.previewSequence) return;
+      if (result.kind === 'text') {
+        showPreviewContent(previewText(result.text, result.name),
+          result.truncated ? `仅显示前 ${Math.round(result.textLimit / 1024)} KB，完整文件请下载。` : '');
+        return;
+      }
+      const url = fileUrl('preview', meta, { path: file.path });
+      const content = result.kind === 'application/pdf'
+        ? el('iframe', 'files-preview-document')
+        : el('img', 'files-preview-image');
+      content.src = url;
+      content.alt = result.kind === 'application/pdf' ? '' : result.name;
+      if (result.kind === 'application/pdf') {
+        content.title = result.name;
+        content.setAttribute('sandbox', '');
+        showPreviewContent(content, '如果浏览器未显示 PDF，请用右侧下载按钮打开。');
+      } else {
+        content.addEventListener('error', () => showPreviewContent(el('p', 'files-preview-notice', '图片暂时无法显示，可下载后查看。')));
+        showPreviewContent(content, '图片内容按原始文件内嵌显示，未做缩放处理。');
+      }
+    } catch (error) {
+      if (sequence !== state.previewSequence) return;
+      showPreviewContent(el('p', 'files-preview-notice', errorMessage(error, '暂时无法预览此文件。')));
+    }
+  }
+  function formatSize(size) {
+    return size >= 1048576 ? (size / 1048576).toFixed(1) + ' MB' : Math.ceil(size / 1024) + ' KB';
   }
   $('attach-button').addEventListener('click', chooseFiles);
   $('files-upload').addEventListener('click', chooseFiles);
@@ -1520,12 +1611,26 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     const chat = state.meta?.kind === 'chat';
     state.filesThread = state.selectedId;
     $('files-title').textContent = chat ? '会话附件' : '工作区文件';
-    $('files-description').textContent = chat ? '上传的文件保存在家里电脑的本会话目录，可下载或再次附加。' : '下载家里电脑上的文件，或附加到当前消息。上传文件保存在此工作区的 .pocket-uploads 文件夹。';
+    $('files-description').textContent = chat ? '上传的文件保存在家里电脑的本会话目录，可预览、下载或再次附加。' : '选择文件进行只读预览，也可下载或附加到当前消息。上传文件保存在此工作区的 .pocket-uploads 文件夹。';
     $('files-workspace').textContent = chat ? state.meta.title : state.workspaces.find(w => w.id === state.meta.workspaceId)?.name || '当前工作区';
     $('files-path-form').hidden = chat;
+    state.previewSequence++;
+    $('files-dialog').classList.remove('preview-open');
+    $('files-preview-actions').replaceChildren();
+    $('files-preview-actions').hidden = true;
+    $('files-preview-name').textContent = '选择文件以预览';
+    $('files-preview-meta').textContent = '支持文本、Markdown、常见图片和 PDF，均为只读。';
+    showPreviewContent(el('p', 'files-preview-empty', '从左侧选择一个文件。'));
     $('files-dialog').showModal(); loadFiles('');
   });
   $('close-files').addEventListener('click', () => $('files-dialog').close());
+  $('files-preview-back').addEventListener('click', closePreview);
+  $('files-preview-close').addEventListener('click', closePreview);
+  $('files-dialog').addEventListener('cancel', event => { event.preventDefault(); closePreview(); });
+  mobileLayout.addEventListener('change', () => {
+    if (!$('files-dialog').open) return;
+    closePreview();
+  });
   $('files-path-form').addEventListener('submit', event => { event.preventDefault(); loadFiles($('files-path').value.trim().replaceAll('\\', '/')); });
   $('files-up').addEventListener('click', () => loadFiles(state.filesPath.split('/').slice(0, -1).join('/')));
   $('files-refresh').addEventListener('click', () => loadFiles(state.filesPath));
