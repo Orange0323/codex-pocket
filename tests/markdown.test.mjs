@@ -27,3 +27,11 @@ test('reply formatting keeps code, downloads and links safe under the workbench 
   assert.match(html, /class="copy-button">复制<\/button>/);
   assert.match(html, /<pre><code>&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
 });
+
+test('workspace paths in inline code become preview links while ordinary code stays code', () => {
+  const workspace = { id: 'test', path: 'D:\\Example project' };
+  const html = renderReply('查看 `D:\\Example project\\docs\\guide.md` 和 `xhigh`', workspace);
+  assert.match(html, /<a href="#" data-preview-path="docs\/guide\.md">D:\\Example project\\docs\\guide\.md<\/a>/);
+  assert.match(html, /<code>xhigh<\/code>/);
+  assert.equal((html.match(/data-preview-path=/g) || []).length, 1);
+});

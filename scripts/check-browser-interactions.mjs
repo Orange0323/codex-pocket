@@ -12,13 +12,17 @@ const scratch = await mkdtemp(path.join(tmpdir(), 'pocket-browser-check-'));
 const pause = ms => new Promise(r => setTimeout(r, ms));
 const until = async fn => { for (let i = 0; i < 100; i++) { const v = await fn(); if (v) return v; await pause(100); } throw new Error('Condition timed out'); };
 class Backend extends EventEmitter {
-  connected = true; calls = []; answers = []; goal = null;
+  connected = true; calls = []; answers = []; goal = null; desktopThread = null;
   thread = { id: 'browser-fixture', turns: [] };
   async request(method, params) {
     this.calls.push({ method, params });
     if (method === 'model/list') return { data: [{ id: 'test', model: 'test', displayName: 'Test model', isDefault: true, supportedReasoningEfforts: [] }] };
     if (method === 'account/read') return { account: { type: 'chatgpt', planType: 'plus' } };
     if (method === 'account/rateLimits/read') return {};
+    if (method === 'thread/list') return { data: this.desktopThread && !params.archived ? [{ ...this.desktopThread, turns: [] }] : [], nextCursor: null };
+    if (method === 'thread/read' && params.threadId === 'desktop-1') return { thread: this.desktopThread };
+    if (method === 'thread/resume' && params.threadId === 'desktop-1') return { thread: this.desktopThread };
+    if (method === 'thread/archive' || method === 'thread/unarchive') return {};
     if (['thread/start', 'thread/resume', 'thread/read'].includes(method)) return { thread: this.thread };
     if (method === 'thread/goal/get') return { goal: this.goal };
     if (method === 'thread/goal/set') { this.goal = { ...this.goal, ...params, status: params.status || 'active', tokensUsed: 0, timeUsedSeconds: 0 }; return { goal: this.goal }; }
@@ -41,10 +45,18 @@ if (performanceCheck) {
 }
 await mkdir(path.join(scratch, 'data'));
 await writeFile(path.join(scratch, 'data', 'threads.json'), JSON.stringify([{ id: backend.thread.id, title: '交互验证', workspaceId: 'default' }]));
+await writeFile(path.join(scratch, 'data', 'history.json'), JSON.stringify({
+  entries: [{ id: 'desktop-1', title: '桌面续聊验证', workspaceId: 'default', cwd: scratch, updatedAt: 1797945977000, source: 'desktop', archived: false, historyMode: 'paginated' }],
+  workspaces: [], lastSyncedAt: 1797946977694,
+}));
+backend.desktopThread = { id: 'desktop-1', name: '桌面续聊验证', source: 'vscode', cwd: scratch, updatedAt: 1000, historyMode: 'paginated', status: { type: 'notLoaded' }, turns: [] };
 await mkdir(path.join(scratch, 'preview'));
 await writeFile(path.join(scratch, 'preview', '说明.md'), '# 文件预览\n\n这一行来自本机测试文件。');
 await writeFile(path.join(scratch, 'preview', 'source.js'), 'const answer = 42;\n');
-  await writeFile(path.join(scratch, 'preview', 'pixel.png'), Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c6300010000050001', 'hex'));
+await writeFile(path.join(scratch, 'preview', 'pixel.png'), Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c6300010000050001', 'hex'));
+if (!performanceCheck) backend.thread.turns = [{ id: 'preview-link-turn', status: 'completed', items: [{
+  id: 'preview-link-reply', type: 'agentMessage', text: `查看 \`${path.join(scratch, 'preview', '说明.md')}\``,
+}] }];
 const gateway = createGateway({ root, dataDir: path.join(scratch, 'data'), password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
 let edge, socket;
 try {
@@ -75,7 +87,7 @@ try {
   await until(() => evaluate(`document.getElementById('connection-text').textContent==='已连接'`));
   if (mobile) { await click('#menu-toggle'); await pause(350); }
   const openStarted = performance.now();
-  await click('.thread-button');
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
   await until(() => evaluate(`document.getElementById('thread-title').textContent==='交互验证'`));
   if (performanceCheck) {
     await until(() => evaluate(`document.querySelectorAll('#message-list > *').length>=240`));
@@ -217,6 +229,37 @@ try {
   await until(() => evaluate(`document.querySelector('#files-preview-content img')?.getAttribute('src')?.includes('/api/files/preview')`));
   await click('#close-files');
   console.log(JSON.stringify({ phase: 'workspace-file-preview', mobile, markdownRendered: true, sourceShown: true, imagePreview: true, downloadPreserved: true }));
+  await until(() => evaluate(`!!document.querySelector('#message-list [data-preview-path]')`));
+  assert.equal(await evaluate(`document.querySelector('#message-list [data-preview-path]').textContent`), path.join(scratch, 'preview', '说明.md'));
+  await evaluate(`document.querySelector('#message-list [data-preview-path]').click()`);
+  await until(() => evaluate(`document.getElementById('files-dialog').open && document.getElementById('files-preview-name').textContent==='说明.md'`));
+  await until(() => evaluate(`document.querySelector('#files-preview-content .files-preview-markdown')?.textContent.includes('文件预览')`));
+  console.log(JSON.stringify({ phase: 'chat-code-path-preview', mobile, clickable: true }));
+  await click('#close-files');
+  const pasteResult = await evaluate(`(()=>{
+    const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/iQAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+    const file = new File([bytes], '', { type: 'image/png' });
+    const event = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: new DataTransfer() });
+    Object.defineProperty(event.clipboardData, 'items', { value: [{ kind: 'file', type: 'image/png', getAsFile: () => file }] });
+    document.getElementById('composer').dispatchEvent(event);
+    return event.defaultPrevented;
+  })()`);
+  assert.equal(pasteResult, true);
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.attachment-chip')).some(e=>e.textContent.includes('pasted-image'))`));
+  console.log(JSON.stringify({ phase: 'clipboard-image-paste', mobile, uploaded: true }));
+  if (!mobile) {
+    await until(() => evaluate(`document.getElementById('thread-lock-toggle').hidden`));
+    console.log(JSON.stringify({ phase: 'thread-lock-switch', mobile, hiddenForNonHandoffThread: true }));
+  }
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-row')).some(row=>row.textContent.includes('交互验证'))`));
+  await evaluate(`Array.from(document.querySelectorAll('.thread-row')).find(row=>row.textContent.includes('交互验证')).querySelector('.thread-archive').click()`);
+  await until(() => evaluate(`!Array.from(document.querySelectorAll('.thread-button')).some(button=>button.textContent.includes('交互验证'))`));
+  await evaluate(`(()=>{const select=document.getElementById('history-filter');select.value='archived';select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-row')).some(row=>row.textContent.includes('交互验证')&&row.querySelector('.thread-archive').textContent==='还原')`));
+  await evaluate(`Array.from(document.querySelectorAll('.thread-row')).find(row=>row.textContent.includes('交互验证')).querySelector('.thread-archive').click()`);
+  await evaluate(`(()=>{const select=document.getElementById('history-filter');select.value='all';select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(button=>button.textContent.includes('交互验证'))`));
+  console.log(JSON.stringify({ phase: 'archive-ui', mobile, archived: true, restored: true }));
   console.log(JSON.stringify({ phase: 'submitted', mobile, errors: errors.map(e => e.text) }));
   assert.equal(errors.length, 0);
   }

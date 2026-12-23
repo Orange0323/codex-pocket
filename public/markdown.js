@@ -21,6 +21,23 @@ function replyLink(href, workspace) {
   return { href: '/api/files/download?' + new URLSearchParams({ workspaceId: workspace.id, path }), download: true };
 }
 
+function workspacePath(value, workspace) {
+  const root = workspace?.path?.replaceAll('\\', '/').replace(/\/$/, '');
+  if (!root) return null;
+  let target;
+  try { target = decodeURIComponent(value).replaceAll('\\', '/'); }
+  catch { return null; }
+  if (!target.toLowerCase().startsWith(root.toLowerCase() + '/')) return null;
+  return target.slice(root.length + 1).replace(/:\d+(?::\d+)?$/, '');
+}
+
+function replyCode(token, workspace) {
+  const text = token.content;
+  const path = workspacePath(text, workspace);
+  if (!path) return `<code>${escapeHtml(text)}</code>`;
+  return `<a href="#" data-preview-path="${escapeHtml(path)}">${escapeHtml(text)}</a>`;
+}
+
 markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
   const token = tokens[index];
   const href = token.attrGet('href');
@@ -42,6 +59,8 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
   }
   return renderer.renderToken(tokens, index, options);
 };
+
+markdown.renderer.rules.code_inline = (tokens, index, options, env) => replyCode(tokens[index], env.workspace);
 
 // Generated image cards use the authenticated image API. Markdown image URLs
 // are shown as links so displaying a reply never fetches third-party images.

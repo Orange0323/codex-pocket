@@ -48,6 +48,11 @@ class FakeBackend extends EventEmitter {
       return { thread };
     }
     if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    if (method === 'thread/archive' || method === 'thread/unarchive') {
+      const thread = this.threads.get(params.threadId);
+      thread.archived = method === 'thread/archive';
+      return {};
+    }
     if (method === 'model/list') return { data: [
       { id: 'test-model', model: 'test-model', displayName: 'Test model', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }] },
       { id: 'new-model', model: 'new-model', displayName: 'New model', serviceTiers: [{ id: 'priority', description: 'Fast' }], supportedReasoningEfforts: ['medium', 'xhigh', 'max', 'ultra'].map(reasoningEffort => ({ reasoningEffort, description: '' })) },
@@ -362,7 +367,7 @@ test('bootstrap strips account secrets and arbitrary RPCs or unowned threads are
   assert.ok(!f.backend.calls.some(call => ['config/write', 'command/exec', 'thread/start', 'turn/start'].includes(call.method)));
 });
 
-test('weekly quota distinguishes seven-day windows and returns only display fields', async t => {
+test('usage quota returns five-hour and seven-day windows with only display fields', async t => {
   const f = await fixture(t);
   const week = { windowDurationMins: 10080, usedPercent: 51, resetsAt: 1794798059 };
   f.backend.rateLimits = {
@@ -377,8 +382,10 @@ test('weekly quota distinguishes seven-day windows and returns only display fiel
   const client = await f.connect();
   const { windows, fetchedAt } = await client.rpc('usage/weekly');
   assert.deepEqual(windows, [
-    { label: 'Codex', remainingPercent: 49, resetsAt: week.resetsAt },
-    { label: 'Separate quota', remainingPercent: 0, resetsAt: null },
+    { label: 'Codex', windowMinutes: 300, remainingPercent: 10, resetsAt: null },
+    { label: 'short', windowMinutes: 300, remainingPercent: 20, resetsAt: null },
+    { label: 'Codex', windowMinutes: 10080, remainingPercent: 49, resetsAt: week.resetsAt },
+    { label: 'Separate quota', windowMinutes: 10080, remainingPercent: 0, resetsAt: null },
   ]);
   assert.ok(Number.isFinite(fetchedAt));
   await assert.rejects(client.rpc('account/rateLimits/read'), { code: 'METHOD_NOT_FOUND' });
@@ -999,6 +1006,17 @@ test('desktop handoff resumes the same ID with gateway policy and is required ag
   await assert.rejects(client.rpc('turn/send', { threadId: 'desktop-1', text: 'continue', clientMessageId: 'resume-2' }), { code: 'DESKTOP_HANDOFF_REQUIRED' });
 });
 
+test('forced takeover requires an explicit phrase and interrupts the active desktop turn', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  f.backend.threads.get('desktop-1').status = { type: 'active' };
+  await assert.rejects(client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true }), { code: 'TURN_ACTIVE' });
+  await assert.rejects(client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', forceTakeover: true, forcePhrase: 'WRONG' }), /确认/);
+  const result = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', forceTakeover: true, forcePhrase: 'TAKE_OVER' });
+  assert.equal(result.thread.id, 'desktop-1');
+  assert.ok(f.backend.calls.some(call => call.method === 'turn/interrupt' && call.params.threadId === 'desktop-1'));
+  assert.ok(f.backend.calls.some(call => call.method === 'thread/resume' && call.params.threadId === 'desktop-1'));
+});
+
 test('forked continuation preserves source history and defers automatic goal execution', async t => {
   const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
   const source = structuredClone(f.backend.threads.get('desktop-1'));
@@ -1008,6 +1026,33 @@ test('forked continuation preserves source history and defers automatic goal exe
   const call = f.backend.calls.find(c => c.method === 'thread/fork');
   assert.equal(call.params.deferGoalContinuation, true); assert.equal(call.params.sandbox, 'read-only');
   assert.equal(f.backend.calls.filter(c => c.method === 'turn/start').length, 0);
+});
+
+test('releasing a web fork persists handoff and blocks reconnect auto-resume', async t => {
+  const f = await fixture(t, { historyEnabled: true });
+  const client = await f.connect(); await client.rpc('bootstrap');
+  const fork = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'fork' });
+  await client.rpc('history/sync');
+  const resumes = f.backend.calls.filter(c => c.method === 'thread/resume').length;
+  await client.rpc('thread/release', { threadId: fork.thread.id });
+  assert.ok(f.backend.calls.some(c => c.method === 'thread/unsubscribe' && c.params.threadId === fork.thread.id));
+  const opened = await client.rpc('thread/open', { threadId: fork.thread.id });
+  assert.equal(opened.needsHandoff, true);
+  assert.equal(f.backend.calls.filter(c => c.method === 'thread/resume').length, resumes);
+  await assert.rejects(client.rpc('turn/send', { threadId: fork.thread.id, text: 'blocked', clientMessageId: 'released' }), { code: 'DESKTOP_HANDOFF_REQUIRED' });
+  const auth = await f.login();
+  const cookie = auth.headers.get('set-cookie').split(';')[0];
+  await f.gateway.close(); f.gateway.close = async () => {};
+  const next = createGateway({ root: f.root, config: f.config, backend: f.backend, history: f.history, generatedImagesRoot: path.join(f.root, 'generated_images'), password: 'correct-test-password' });
+  const port = await next.listen();
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Origin: `http://127.0.0.1:${port}`, Cookie: cookie } });
+  await once(socket, 'open');
+  try {
+    assert.equal((await new Client(socket).rpc('thread/open', { threadId: fork.thread.id })).needsHandoff, true);
+  } finally {
+    socket.terminate();
+    await next.close();
+  }
 });
 
 test('an unsynced web fork opens with summary history and can page and expand its inherited turns', async t => {
@@ -1035,6 +1080,39 @@ test('archived history is visible but cannot be resumed in place', async t => {
   assert.equal((await client.rpc('thread/open', { threadId: 'desktop-1' })).thread.turns.length, 5);
   await assert.rejects(client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true }), /归档/);
   assert.ok((await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'fork' })).thread.id);
+});
+
+test('archiving desktop history refreshes Pocket metadata and can be undone', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect();
+  await client.rpc('bootstrap');
+  assert.deepEqual(await client.rpc('thread/archive', { threadId: 'desktop-1' }), { archived: true });
+  assert.ok(f.backend.calls.some(call => call.method === 'thread/archive' && call.params.threadId === 'desktop-1'));
+  assert.equal((await client.rpc('history/sync')).threads.find(thread => thread.id === 'desktop-1').archived, true);
+  assert.deepEqual(await client.rpc('thread/unarchive', { threadId: 'desktop-1' }), { archived: false });
+  assert.ok(f.backend.calls.some(call => call.method === 'thread/unarchive' && call.params.threadId === 'desktop-1'));
+  assert.equal((await client.rpc('history/sync')).threads.find(thread => thread.id === 'desktop-1').archived, false);
+});
+
+test('archiving an active conversation is rejected and archived conversations reject new turns', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const started = await client.rpc('turn/send', { threadId: thread.id, text: 'working', clientMessageId: 'working-turn' });
+  await assert.rejects(client.rpc('thread/archive', { threadId: thread.id }), { code: 'TURN_ACTIVE' });
+  f.backend.emit('notification', { method: 'turn/completed', params: { threadId: thread.id, turn: { ...started.turn, status: 'completed' } } });
+  await client.rpc('thread/archive', { threadId: thread.id });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'blocked', clientMessageId: 'archived-turn' }), { code: 'THREAD_ARCHIVED' });
+  await client.rpc('thread/unarchive', { threadId: thread.id });
+  await client.rpc('turn/send', { threadId: thread.id, text: 'allowed', clientMessageId: 'unarchived-turn' });
+});
+
+test('chat archives stay local and can be restored without calling the Codex backend', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { kind: 'chat' });
+  assert.deepEqual(await client.rpc('thread/archive', { threadId: thread.id }), { archived: true });
+  assert.equal(f.backend.calls.some(call => call.method === 'thread/archive'), false);
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'blocked', clientMessageId: 'archived-chat' }), { code: 'THREAD_ARCHIVED' });
+  assert.deepEqual(await client.rpc('thread/unarchive', { threadId: thread.id }), { archived: false });
+  await client.rpc('turn/send', { threadId: thread.id, text: 'allowed', clientMessageId: 'restored-chat' });
 });
 
 test('web-owned threads remain web-owned after joining the shared desktop catalog', async t => {

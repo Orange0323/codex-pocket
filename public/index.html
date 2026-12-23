@@ -4,15 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#0b0b0b">
+  <meta name="theme-color" content="#FAF8F5">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Codex Pocket">
   <meta name="referrer" content="same-origin">
   <title>Pocket · 你的远程工作台</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/pocket-icon-180.png">
-  <link rel="stylesheet" href="/styles.css?v=controls-20261214">
-  <script src="/app.js?v=preview-20261222" type="module"></script>
+  <link rel="stylesheet" href="/styles.css?v=claude-20261222">
+  <script src="/app.js?v=lock-20261222" type="module"></script>
 </head>
 <body>
   <section id="login-view" class="login-view" hidden>
@@ -49,9 +49,12 @@
       <header class="topbar">
         <button id="menu-toggle" class="icon-button mobile-menu" type="button" aria-label="打开会话列表" aria-expanded="false" aria-controls="sidebar"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 7h16M4 12h12M4 17h8"/></svg></button>
         <div class="title-group"><h1 id="thread-title">开始一件新事情</h1><p id="thread-subtitle">你的想法，在家里的电脑上继续</p></div>
+        <button id="thread-lock-toggle" class="thread-lock" type="button" role="switch" aria-checked="false" aria-label="网页占用当前线程" hidden><span id="thread-lock-text" class="thread-lock-text">网页占用中</span><span class="thread-lock-track" aria-hidden="true"><span class="thread-lock-thumb"></span></span></button>
+        <button id="guide-button" class="text-button" type="button" aria-haspopup="dialog" aria-controls="guide-dialog">使用引导</button>
         <button id="usage-button" class="usage-button" type="button" aria-haspopup="dialog" aria-controls="usage-dialog"><strong id="usage-summary">周额度</strong><small id="usage-reset" hidden></small></button>
         <span id="connection-status" class="status-pill connecting"><span class="status-dot" aria-hidden="true"></span><span id="connection-text">连接中</span></span>
       </header>
+      <div id="composer-guidance" class="handoff-banner" role="status" hidden></div>
       <div id="connection-banner" class="connection-banner" role="status" hidden></div>
       <div id="handoff-banner" class="handoff-banner" hidden><span>正在查看桌面历史。接着聊会保留已有上下文。</span><button id="continue-desktop" class="button secondary" type="button">接着聊 →</button></div>
       <div id="release-banner" class="handoff-banner" hidden><span>正在网页接着聊。切回桌面前先结束网页接管，再退出并重新启动 Codex。</span><button id="release-desktop" class="button secondary" type="button">结束网页接管</button></div>
@@ -124,7 +127,8 @@
     </form>
   </dialog>
   <dialog id="files-dialog" class="files-dialog" aria-labelledby="files-title"><div class="dialog-heading"><h2 id="files-title">工作区文件</h2><button id="close-files" class="icon-button" type="button" aria-label="关闭文件面板">×</button></div><p id="files-workspace" class="muted"></p><p id="files-description" class="muted">选择文件进行只读预览，也可下载或附加到当前消息。上传文件保存在此工作区的 .pocket-uploads 文件夹。</p><div class="files-layout"><section class="files-browser" aria-label="目录与文件"><form id="files-path-form" class="files-path-form"><button id="files-up" class="button secondary" type="button" aria-label="上一级目录">↑</button><input id="files-path" aria-label="工作区内相对目录" placeholder="工作区根目录（可输入相对目录）"><button class="button secondary" type="submit">打开</button></form><div class="files-list-tools"><p id="files-status" role="status"></p><button id="files-refresh" class="text-button" type="button">刷新</button></div><div id="files-list" class="files-list"></div></section><section id="files-preview-pane" class="files-preview-pane" aria-label="文件预览"><div class="files-preview-heading"><strong id="files-preview-name" class="files-preview-name">选择文件以预览</strong><button id="files-preview-back" class="text-button" type="button" hidden>← 返回文件列表</button><button id="files-preview-close" class="icon-button" type="button" aria-label="关闭预览" hidden>×</button></div><p id="files-preview-meta" class="files-preview-meta muted">支持文本、Markdown、常见图片和 PDF，均为只读。</p><div id="files-preview-actions" class="files-preview-actions" hidden></div><div id="files-preview-content" class="files-preview-content"><p class="files-preview-empty">从左侧选择一个文件。</p></div></section></div><div class="dialog-actions"><button id="files-upload" class="button primary" type="button">上传文件</button></div></dialog>
-  <dialog id="continue-dialog" class="new-thread-dialog" aria-labelledby="continue-title"><div class="dialog-heading"><h2 id="continue-title">接着桌面任务聊</h2><button id="close-continue" class="icon-button" type="button" aria-label="关闭续聊选项">×</button></div><p>继续原会话会把新消息写回同一份历史。桌面与网页不能同时在这段会话中发起任务；回到桌面前，请结束网页接管，退出并重新启动 Codex，再打开会话。</p><label class="handoff-confirm"><input id="desktop-idle" type="checkbox">我已结束桌面端这段会话的任务，并改在网页继续</label><p id="continue-error" class="inline-error" role="alert" hidden></p><div class="dialog-actions"><button id="fork-desktop" class="button secondary" type="button">保留原会话，分支续聊</button><button id="resume-desktop" class="button primary" type="button" disabled>继续原会话</button></div><p class="muted">分支会继承已有对话，并继续使用原工作目录。桌面正在执行的进程、审批及插件界面不会迁移。</p></dialog>
+  <dialog id="continue-dialog" class="new-thread-dialog" aria-labelledby="continue-title"><div class="dialog-heading"><h2 id="continue-title">接着桌面任务聊</h2><button id="close-continue" class="icon-button" type="button" aria-label="关闭续聊选项">×</button></div><p>继续原会话会把新消息写回同一份历史。桌面与网页不能同时在这段会话中发起任务；回到桌面前，请结束网页接管，退出并重新启动 Codex，再打开会话。</p><label class="handoff-confirm"><input id="desktop-idle" type="checkbox">我已结束桌面端这段会话的任务，并改在网页继续</label><p id="continue-error" class="inline-error" role="alert" hidden></p><div class="dialog-actions"><button id="fork-desktop" class="button secondary" type="button">保留原会话，分支续聊</button><button id="resume-desktop" class="button primary" type="button" disabled>继续原会话</button></div><p class="muted">分支会继承已有对话，并继续使用原工作目录。桌面正在执行的进程、审批及插件界面不会迁移。</p><hr><p class="muted">如果本机 Codex 仍在占用此线程，可强制切到网页。此操作会请求停止本机正在运行的回合并抢占线程，桌面端需退出并重新启动 Codex 后再打开会话。</p><div class="dialog-actions"><button id="force-takeover" class="button secondary" type="button">强制切到网页</button></div></dialog>
+  <dialog id="guide-dialog" class="new-thread-dialog" aria-labelledby="guide-title"><div class="dialog-heading"><h2 id="guide-title">Pocket 使用引导</h2><button id="close-guide" class="icon-button" type="button" aria-label="关闭使用引导">×</button></div><ol class="guide-steps"><li><strong>选择工作区与会话</strong><span>左侧列出 Codex 桌面历史、网页会话和聊天；顶栏可切换 Codex / 聊天模式。</span></li><li><strong>发送消息与附件</strong><span>上传、拖入或直接粘贴图片；工作区文件可只读预览、下载或附加到消息。</span></li><li><strong>处理线程占用</strong><span>顶栏开关显示网页是否占用线程。关闭即刻让给本机 Codex，重新开启需要确认本机已停止。</span></li><li><strong>查看额度与状态</strong><span>额度面板分别显示 5 小时与每周剩余；任务进行中会提示无法发送并提供停止入口。</span></li></ol><div class="dialog-actions"><button id="close-guide-action" class="button primary" type="button">知道了</button></div></dialog>
   <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>

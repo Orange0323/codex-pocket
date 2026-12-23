@@ -48,6 +48,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     workspaceCreatePending: readPendingWorkspace(), workspacesReturnToNew: false,
     attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
     previewSequence: 0, previewFile: null,
+    threadLockBusy: false,
     history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false,
   };
   const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -212,6 +213,8 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
         state.meta = state.threads.find(t => t.id === state.selectedId) || state.meta;
         renderThreads(); updateTitle(); updateComposer();
       } else if (message.method === 'thread/released') {
+        const meta = state.threads.find(t => t.id === message.params?.threadId);
+        if (meta) { meta.released = true; meta.webHoldsThread = false; }
         if (state.selectedId === message.params?.threadId) { state.needsHandoff = true; state.activeTurnId = null; updateComposer(); }
       } else if (message.method === 'clash/changed') {
         ++state.clashLoadSequence;
@@ -261,37 +264,39 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     } catch (error) { toast(errorMessage(error), true); }
   }
   function canWork() { return state.ready && state.backend.connected && state.account?.loggedIn !== false && state.socket?.readyState === WebSocket.OPEN; }
-  function renderWeeklyUsage() {
+  function renderUsage() {
     const online = canWork();
     const windows = online && !state.usageError ? state.weeklyUsage?.windows || [] : [];
-    const first = windows[0];
+    const first = windows.find(window => window.windowMinutes === 5 * 60) || windows[0];
     const expired = window => window.resetsAt !== null && window.resetsAt * 1000 <= Date.now();
     const remaining = window => expired(window) ? '等待重置数据' : `${quotaPercent.format(window.remainingPercent)}%`;
-    $('usage-summary').textContent = !first ? '周额度' : expired(first) ? '周额度待更新' : `周剩余 ${remaining(first)}`;
+    const short = first?.windowMinutes === 5 * 60;
+    $('usage-summary').textContent = !first ? '额度' : expired(first) ? '额度待更新' : `${short ? '5小时' : '周'}剩余 ${remaining(first)}`;
     const reset = $('usage-reset');
     reset.hidden = !first?.resetsAt || expired(first);
     reset.textContent = reset.hidden ? '' : `${quotaTime.format(first.resetsAt * 1000)} 重置`;
-    $('usage-button').title = reset.hidden ? '查看 Codex 周额度' : `${reset.textContent}（北京时间）`;
+    $('usage-button').title = reset.hidden ? '查看 Codex 额度' : `${reset.textContent}（北京时间）`;
     $('usage-refresh').disabled = !online || state.usageLoading;
     if (!$('usage-dialog').open) return;
     $('usage-windows').replaceChildren(...windows.map(window => {
       const row = el('div', 'usage-window');
       const header = el('div', 'usage-window-heading');
-      header.append(el('strong', '', window.label), el('span', '', expired(window) ? remaining(window) : `剩余 ${remaining(window)}`));
+      const label = window.windowMinutes === 5 * 60 ? `${window.label} · 5 小时` : window.windowMinutes === 7 * 24 * 60 ? `${window.label} · 每周` : window.label;
+      header.append(el('strong', '', label), el('span', '', expired(window) ? remaining(window) : `剩余 ${remaining(window)}`));
       const time = window.resetsAt ? `${quotaTime.format(window.resetsAt * 1000)} 重置` : '暂未返回重置时间';
       row.append(header, el('div', 'usage-window-reset', time));
       return row;
     }));
     $('usage-status').textContent = !online ? 'Codex 未连接。'
       : state.usageLoading ? '正在读取额度…'
-        : state.usageError ? '暂时无法读取额度，请稍后刷新。'
-          : windows.length ? `更新于 ${quotaTime.format(state.weeklyUsage.fetchedAt)}` : '当前账号暂未返回周额度。';
+      : state.usageError ? '暂时无法读取额度，请稍后刷新。'
+          : windows.length ? `更新于 ${quotaTime.format(state.weeklyUsage.fetchedAt)}` : '当前账号暂未返回额度。';
   }
   async function loadWeeklyUsage() {
     if (!canWork() || state.usageLoading) return;
     const socket = state.socket;
     state.usageLoading = true;
-    renderWeeklyUsage();
+    renderUsage();
     try {
       const result = await rpc('usage/weekly', {}, 15000);
       if (state.socket !== socket) return;
@@ -302,7 +307,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     } finally {
       if (state.socket === socket) {
         state.usageLoading = false;
-        renderWeeklyUsage();
+        renderUsage();
       }
     }
   }
@@ -324,21 +329,31 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     for (const button of $('requests').querySelectorAll('button[type="submit"], button[data-decision]')) button.disabled = !connected;
     renderClashPanel();
     renderWorkspacesPanel();
-    renderWeeklyUsage();
+    renderUsage();
   }
   function updateComposer() {
     const busy = Boolean(state.activeTurnId) || state.sending || state.goalBusy || state.permissionSaving;
     const chat = state.viewKind === 'chat';
+    const archived = Boolean(state.selectedId && state.meta?.archived);
+    const handoffThread = Boolean(state.meta && (state.meta.source === 'desktop' || (state.meta.source === 'web' && state.meta.continuedFrom)));
+    const webHoldsThread = handoffThread && !state.needsHandoff;
+    const toggle = $('thread-lock-toggle');
+    toggle.hidden = !state.selectedId || !handoffThread;
+    toggle.setAttribute('aria-checked', String(webHoldsThread));
+    toggle.setAttribute('aria-label', webHoldsThread ? '网页占用当前线程，点击释放' : '网页未占用当前线程，点击接管');
+    $('thread-lock-text').textContent = webHoldsThread ? '网页占用中' : '已让给本机';
+    toggle.title = webHoldsThread ? '点击释放网页占用，让本机 Codex 接管此线程' : '点击接管，需要确认本机已停止该会话';
+    toggle.disabled = !canWork() || busy || state.threadLockBusy || state.continuing || archived;
     const access = state.meta?.permission || (!state.selectedId && state.permissionChoice) || state.defaultPermission;
     $('permission-select').value = access;
-    $('permission-select').disabled = !canWork() || busy || state.permissionSaving || state.needsHandoff;
+    $('permission-select').disabled = !canWork() || busy || state.permissionSaving || state.needsHandoff || archived;
     $('permission-control').hidden = chat;
     $('permission-label').textContent = !state.ready ? '正在连接工作台' : chat ? '聊天 · 附件随会话保存' : access === 'danger-full-access' ? '完全访问 · 操作无需逐项审批' : access === 'workspace-write' ? '工作区访问 · 按需审批' : '只读工作区';
     $('permission-control').title = '完全访问允许操作家里电脑上的文件、命令和网络；任务运行期间无法切换。';
     $('goal-button').hidden = chat;
-    $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy;
+    $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy || archived;
     renderGoal();
-    $('send-button').disabled = !canWork() || state.needsHandoff || (! $('message-input').value.trim() && !currentAttachments().length) || busy || state.creating || state.uploading;
+    $('send-button').disabled = !canWork() || state.needsHandoff || archived || (! $('message-input').value.trim() && !currentAttachments().length) || busy || state.creating || state.uploading;
     $('stop-button').hidden = !state.activeTurnId;
     $('stop-button').disabled = !canWork();
     $('model-select').disabled = busy;
@@ -347,13 +362,32 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     $('mode-select').disabled = busy;
     $('attach-button').disabled = !canWork() || state.uploading || busy;
     $('handoff-banner').hidden = !state.needsHandoff;
-    $('release-banner').hidden = state.needsHandoff || state.meta?.source !== 'desktop';
+    $('release-banner').hidden = true;
     $('release-desktop').disabled = !canWork() || busy || state.continuing;
     $('continue-desktop').disabled = !canWork() || state.continuing;
     $('load-older').hidden = !state.nextHistoryCursor;
     $('load-older').disabled = state.loadingOlder;
     renderAttachments();
     $('activity').hidden = !busy;
+    const guidance = $('composer-guidance');
+    if (state.activeTurnId || state.sending) {
+      guidance.replaceChildren(el('span', '', '当前回合正在处理，暂时无法发送新消息。'), (() => {
+        const stop = el('button', 'button secondary', '停止当前任务');
+        stop.type = 'button';
+        stop.disabled = !canWork() || !state.activeTurnId;
+        stop.addEventListener('click', async () => {
+          if (!state.activeTurnId || !canWork()) return;
+          stop.disabled = true;
+          try { await rpc('turn/stop', { threadId: state.selectedId, turnId: state.activeTurnId }); toast('已请求停止，正在等待任务结束。'); }
+          catch (error) { toast(errorMessage(error), true); }
+          finally { updateComposer(); }
+        });
+        return stop;
+      })());
+      guidance.hidden = false;
+    } else {
+      guidance.replaceChildren(); guidance.hidden = true;
+    }
     const waiting = [...state.requests.values()].some((r) => r.params?.threadId === state.selectedId);
     $('activity-text').textContent = waiting ? '等待你确认…' : state.sending ? '正在发送…' : '正在处理…';
     if ($('network-dialog').open) updateClashControls();
@@ -784,7 +818,38 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       const count = [...state.requests.values()].filter((r) => r.params?.threadId === thread.id).length;
       if (count) { const badge = el('span', 'pending-count', count); badge.title = `${count} 项待确认`; button.append(badge); }
       button.addEventListener('click', () => openThread(thread.id));
-      list.append(button);
+      if (chat) {
+        list.append(button);
+      } else {
+        const row = el('div', 'thread-row');
+        const archive = el('button', 'thread-archive', thread.archived ? '还原' : '归档');
+        archive.type = 'button';
+        archive.title = thread.archived ? `取消归档 ${thread.title || '新会话'}` : `归档 ${thread.title || '新会话'}`;
+        archive.setAttribute('aria-label', archive.title);
+        archive.addEventListener('click', async event => {
+          event.stopPropagation();
+          await toggleArchive(thread);
+        });
+        row.append(button, archive);
+        list.append(row);
+      }
+    }
+  }
+  async function toggleArchive(thread) {
+    const archived = !thread.archived;
+    try {
+      await rpc(archived ? 'thread/archive' : 'thread/unarchive', { threadId: thread.id });
+      thread.archived = archived;
+      if (archived && state.selectedId === thread.id) {
+        resetSelection();
+        renderMessages(true);
+        updateTitle();
+      }
+      renderThreads();
+      updateComposer();
+      toast(archived ? '已归档会话，可在「已归档」中查看。' : '已取消归档。');
+    } catch (error) {
+      toast(errorMessage(error, '归档操作失败，请稍后重试。'), true);
     }
   }
   function updateTitle() {
@@ -1390,8 +1455,10 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     try {
       const result = await rpc('thread/continue', { threadId, mode, confirmDesktopIdle: $('desktop-idle').checked }, 90000);
       if (!state.threads.some(t => t.id === result.meta.id)) state.threads.unshift(result.meta);
+      if (result.meta) { result.meta.released = false; result.meta.webHoldsThread = true; }
       $('continue-dialog').close();
       if (await openThread(result.thread.id)) {
+        updateComposer();
         toast(mode === 'resume' ? '已恢复原会话，可以继续发送消息。' : '已创建带上下文的续聊分支。');
       }
     } catch (error) { $('continue-error').textContent = errorMessage(error); $('continue-error').hidden = false; }
@@ -1401,6 +1468,19 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   $('history-filter').addEventListener('change', renderThreads);
   $('history-workspace').addEventListener('change', renderThreads);
   $('continue-desktop').addEventListener('click', showContinueDialog);
+  $('force-takeover').addEventListener('click', async () => {
+    const threadId = state.selectedId;
+    if (!threadId || state.continuing) return;
+    const phrase = window.prompt('确认强制切到网页：本机 Codex 当前回合会被请求停止。输入 TAKE_OVER 继续。');
+    if (phrase !== 'TAKE_OVER') return;
+    state.continuing = true; $('force-takeover').disabled = true;
+    try {
+      const result = await rpc('thread/continue', { threadId, mode: 'resume', forceTakeover: true, forcePhrase: phrase }, 90000);
+      $('continue-dialog').close();
+      if (await openThread(result.thread.id)) toast('已强制切到网页。桌面端请退出并重新启动 Codex。');
+    } catch (error) { $('continue-error').textContent = errorMessage(error); $('continue-error').hidden = false; }
+    finally { state.continuing = false; $('force-takeover').disabled = false; updateComposer(); }
+  });
   $('release-desktop').addEventListener('click', async () => {
     const threadId = state.selectedId;
     try {
@@ -1408,6 +1488,26 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       if (state.selectedId === threadId) { state.needsHandoff = true; updateComposer(); }
       toast('已结束网页接管。回到桌面时请退出并重新启动 Codex，再打开这段会话。');
     } catch (error) { toast(errorMessage(error), true); }
+  });
+  $('thread-lock-toggle').addEventListener('click', async () => {
+    const threadId = state.selectedId;
+    if (!threadId || state.threadLockBusy) return;
+    const active = $('thread-lock-toggle').getAttribute('aria-checked') === 'true';
+    if (active) {
+      state.threadLockBusy = true; updateComposer();
+      try {
+        await rpc('thread/release', { threadId });
+        const meta = state.threads.find(t => t.id === threadId);
+        if (meta) { meta.released = true; meta.webHoldsThread = false; }
+        state.needsHandoff = true; state.activeTurnId = null;
+        toast('已释放网页占用，本机 Codex 可以接管此线程。');
+      } catch (error) { toast(errorMessage(error), true); }
+      finally { state.threadLockBusy = false; updateComposer(); }
+    } else {
+      state.needsHandoff = true;
+      updateComposer();
+      showContinueDialog();
+    }
   });
   $('close-continue').addEventListener('click', () => $('continue-dialog').close());
   $('desktop-idle').addEventListener('change', () => { $('resume-desktop').disabled = !$('desktop-idle').checked || state.continuing; });
@@ -1535,7 +1635,12 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   function showPreviewContent(content, note = '') {
     const pane = $('files-preview-content');
     pane.replaceChildren(content);
-    for (const link of pane.querySelectorAll('[data-preview-path]')) {
+    if (pane !== $('message-list')) bindPreviewLinks(pane);
+    if (note) pane.append(el('p', 'files-preview-truncated', note));
+    pane.scrollTop = 0;
+  }
+  function bindPreviewLinks(container) {
+    for (const link of container.querySelectorAll('[data-preview-path]')) {
       link.addEventListener('click', event => {
         event.preventDefault();
         const target = link.dataset.previewPath;
@@ -1543,8 +1648,20 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
         if (meta) openPreview(meta, { path: target, name: target.split('/').pop(), size: 0 });
       });
     }
-    if (note) pane.append(el('p', 'files-preview-truncated', note));
-    pane.scrollTop = 0;
+  }
+  async function openPreviewFromReply(path) {
+    if (!state.selectedId) { toast('先选择一个会话，再打开工作区文件。', true); return; }
+    const meta = state.threads.find(t => t.id === state.selectedId);
+    if (!meta || meta.kind === 'chat') { toast('当前会话没有可预览的工作区。', true); return; }
+    state.filesThread = state.selectedId;
+    $('files-title').textContent = '工作区文件';
+    $('files-description').textContent = '选择文件进行只读预览，也可下载或附加到当前消息。';
+    $('files-workspace').textContent = state.workspaces.find(w => w.id === meta.workspaceId)?.name || '当前工作区';
+    $('files-path-form').hidden = false;
+    if (!$('files-dialog').open) $('files-dialog').showModal();
+    const directory = path.split('/').slice(0, -1).join('/');
+    await loadFiles(directory);
+    await openPreview(meta, { path, name: path.split('/').pop(), size: 0 });
   }
   function previewText(text, name) {
     if (renderReply && /\.(md|markdown)$/i.test(name)) {
@@ -1654,6 +1771,20 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     if (!state.selectedId && state.viewKind !== 'chat') { toast('先创建会话，再拖入文件。', true); return; }
     uploadFiles([...event.dataTransfer.files]);
   });
+  $('composer').addEventListener('paste', event => {
+    const items = [...(event.clipboardData?.items || [])];
+    const images = items.filter(item => item.kind === 'file' && item.type.startsWith('image/'));
+    if (!images.length) return;
+    event.preventDefault();
+    if (!state.selectedId && state.viewKind !== 'chat') { toast('先创建会话，再粘贴图片。', true); return; }
+    const files = images.map((item, index) => {
+      const file = item.getAsFile();
+      if (!file) return null;
+      const extension = (item.type.match(/^image\/(png|jpe?g|gif|webp|bmp)$/i)?.[1] || 'png').toLowerCase().replace('jpeg', 'jpg');
+      return file.name ? file : new File([file], `pasted-image-${Date.now()}-${index + 1}.${extension}`, { type: file.type });
+    }).filter(Boolean);
+    if (files.length) uploadFiles(files);
+  });
   function setSidebar(open) {
     document.body.classList.toggle('sidebar-open', open);
     $('sidebar-scrim').hidden = !open;
@@ -1747,9 +1878,12 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   $('refresh-network').addEventListener('click', loadClashStatus);
   $('usage-button').addEventListener('click', () => {
     $('usage-dialog').showModal();
-    renderWeeklyUsage();
+    renderUsage();
     if (Date.now() - (state.weeklyUsage?.fetchedAt || 0) > 15000 || state.usageError) loadWeeklyUsage();
   });
+  $('guide-button').addEventListener('click', () => $('guide-dialog').showModal());
+  $('close-guide').addEventListener('click', () => $('guide-dialog').close());
+  $('close-guide-action').addEventListener('click', () => $('guide-dialog').close());
   $('usage-close').addEventListener('click', () => $('usage-dialog').close());
   $('usage-refresh').addEventListener('click', loadWeeklyUsage);
   $('node-search').addEventListener('input', () => { renderClashNodes(); updateClashControls(); });
@@ -1760,6 +1894,8 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   $('network-form').addEventListener('submit', (event) => { event.preventDefault(); switchClashNode(); });
   $('thread-search').addEventListener('input', renderThreads);
   $('message-list').addEventListener('click', async event => {
+    const pathLink = event.target.closest('[data-preview-path]');
+    if (pathLink) { event.preventDefault(); await openPreviewFromReply(pathLink.dataset.previewPath); return; }
     const copy = event.target.closest('.code-block .copy-button');
     if (!copy) return;
     const code = copy.closest('.code-block').querySelector('code').textContent;
