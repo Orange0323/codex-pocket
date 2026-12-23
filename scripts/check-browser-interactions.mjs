@@ -59,6 +59,7 @@ class Backend extends EventEmitter {
     if (method === 'thread/read' && params.threadId === 'desktop-1') return { thread: this.desktopThread };
     if (method === 'thread/resume' && params.threadId === 'desktop-1') return { thread: this.desktopThread };
     if (method === 'thread/archive' || method === 'thread/unarchive') return {};
+    if (method === 'thread/name/set') return {};
     if (['thread/start', 'thread/resume', 'thread/read'].includes(method)) return { thread: this.thread };
     if (method === 'thread/goal/get') return { goal: this.goal };
     if (method === 'thread/goal/set') { this.goal = { ...this.goal, ...params, status: params.status || 'active', tokensUsed: 0, timeUsedSeconds: 0 }; return { goal: this.goal }; }
@@ -150,6 +151,12 @@ try {
   assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:selected-thread')`), backend.thread.id);
   assert.equal(await evaluate(`localStorage.getItem('codex-pocket:selected-thread')`), backend.thread.id);
   console.log(JSON.stringify({ phase: 'refresh-selection-isolation', mobile, stayedInTab: true }));
+  await evaluate(`document.querySelector('.thread-button.active')?.closest('.thread-row')?.querySelector('.thread-rename').click()`);
+  await until(() => evaluate(`!!document.querySelector('.thread-rename-input')`));
+  await evaluate(`(()=>{const input=document.querySelector('.thread-rename-input');input.value='交互验证 · 已改名';input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));})()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent==='交互验证 · 已改名'`));
+  assert.equal(backend.calls.find(call => call.method === 'thread/name/set')?.params.name, '交互验证 · 已改名');
+  console.log(JSON.stringify({ phase: 'inline-rename', mobile, saved: true }));
   if (performanceCheck) {
     await until(() => evaluate(`document.querySelectorAll('#message-list > *').length>=240`));
     const initialOpenMs = Math.round(performance.now() - openStarted);

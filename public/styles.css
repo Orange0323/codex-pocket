@@ -1674,3 +1674,33 @@ html body .pending-message .message-body {
   background: #fff4d6;
   border: 1px dashed #b7791f;
 }
+html body .thread-row .thread-action {
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 7px;
+  padding: 0 5px;
+  color: #555555;
+  background: transparent;
+  font-size: 10px;
+  opacity: 0;
+  pointer-events: none;
+}
+html body .thread-row:hover .thread-action,
+html body .thread-row:focus-within .thread-action,
+html body .thread-action:focus-visible { opacity: 1; pointer-events: auto; }
+html body .thread-action:hover { color: #0d0d0d; background: #dedede; }
+html body .thread-row.editing { min-height: 36px; }
+html body .thread-rename-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 9px;
+  color: #0d0d0d;
+  background: #ffffff;
+  border: 1px solid #6b6b6b;
+  border-radius: 8px;
+  outline: 2px solid rgba(37, 99, 235, .2);
+  font-size: 13px;
+}
+@media (hover: none) {
+  html body .thread-row .thread-action { opacity: 1; pointer-events: auto; }
+}

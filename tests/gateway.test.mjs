@@ -48,6 +48,11 @@ class FakeBackend extends EventEmitter {
       return { thread };
     }
     if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    if (method === 'thread/name/set') {
+      const thread = this.threads.get(params.threadId);
+      if (thread) thread.name = params.name;
+      return {};
+    }
     if (method === 'thread/archive' || method === 'thread/unarchive') {
       const thread = this.threads.get(params.threadId);
       thread.archived = method === 'thread/archive';
@@ -1148,6 +1153,22 @@ test('archiving an active conversation is rejected and archived conversations re
   await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'blocked', clientMessageId: 'archived-turn' }), { code: 'THREAD_ARCHIVED' });
   await client.rpc('thread/unarchive', { threadId: thread.id });
   await client.rpc('turn/send', { threadId: thread.id, text: 'allowed', clientMessageId: 'unarchived-turn' });
+});
+
+test('renaming conversations updates Codex history and keeps chats local', async t => {
+  const f = await fixture(t, { historyEnabled: true });
+  const client = await f.connect();
+  await client.rpc('bootstrap');
+  assert.deepEqual(await client.rpc('thread/rename', { threadId: 'desktop-1', name: '  已重命名\n任务  ' }), { threadId: 'desktop-1', title: '已重命名 任务' });
+  assert.equal(f.backend.calls.find(call => call.method === 'thread/name/set').params.name, '已重命名 任务');
+  const renamed = await client.rpc('thread/open', { threadId: 'desktop-1' });
+  assert.equal(renamed.meta.title, '已重命名 任务');
+  const { thread } = await client.rpc('thread/create', { kind: 'chat' });
+  await client.rpc('thread/rename', { threadId: thread.id, name: '我的新标题' });
+  assert.equal(f.backend.calls.filter(call => call.method === 'thread/name/set').length, 1);
+  assert.equal((await client.rpc('thread/open', { threadId: thread.id })).meta.title, '我的新标题');
+  await assert.rejects(client.rpc('thread/rename', { threadId: thread.id, name: '   ' }), /1 到 160/);
+  await assert.rejects(client.rpc('thread/rename', { threadId: 'unknown-thread', name: '不存在' }), { code: 'NOT_FOUND' });
 });
 
 test('chat archives stay local and can be restored without calling the Codex backend', async t => {

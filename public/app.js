@@ -54,7 +54,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     workspaceCreatePending: readPendingWorkspace(), workspacesReturnToNew: false,
     attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
     previewSequence: 0, previewFile: null,
-    threadLockBusy: false,
+    threadLockBusy: false, renamingThreadId: null,
     history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false,
   };
   const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -833,6 +833,10 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     $('thread-count').textContent = threads.length;
     if (!threads.length) list.append(el('p', 'thread-empty', query ? '没有找到匹配的会话。' : '这里会留下你的想法。\n开始第一段会话吧。'));
     for (const thread of threads) {
+      if (state.renamingThreadId === thread.id) {
+        list.append(threadRenameRow(thread));
+        continue;
+      }
       const button = el('button', `thread-button${thread.id === state.selectedId ? ' active' : ''}`);
       button.type = 'button';
       button.setAttribute('aria-current', thread.id === state.selectedId ? 'page' : 'false');
@@ -845,11 +849,23 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       const count = [...state.requests.values()].filter((r) => r.params?.threadId === thread.id).length;
       if (count) { const badge = el('span', 'pending-count', count); badge.title = `${count} 项待确认`; button.append(badge); }
       button.addEventListener('click', () => openThread(thread.id));
-      if (chat) {
-        list.append(button);
-      } else {
-        const row = el('div', 'thread-row');
-        const archive = el('button', 'thread-archive', thread.archived ? '还原' : '归档');
+      const row = el('div', 'thread-row');
+      const rename = el('button', 'thread-action thread-rename', '改名');
+      rename.type = 'button';
+      rename.title = `重命名 ${thread.title || '新会话'}`;
+      rename.setAttribute('aria-label', rename.title);
+      rename.addEventListener('click', event => {
+        event.stopPropagation();
+        state.renamingThreadId = thread.id;
+        renderThreads();
+        requestAnimationFrame(() => {
+          const input = $('thread-list').querySelector('.thread-rename-input');
+          input?.focus();
+          input?.select();
+        });
+      });
+      if (!chat) {
+        const archive = el('button', 'thread-action thread-archive', thread.archived ? '还原' : '归档');
         archive.type = 'button';
         archive.title = thread.archived ? `取消归档 ${thread.title || '新会话'}` : `归档 ${thread.title || '新会话'}`;
         archive.setAttribute('aria-label', archive.title);
@@ -857,10 +873,50 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
           event.stopPropagation();
           await toggleArchive(thread);
         });
-        row.append(button, archive);
-        list.append(row);
+        row.append(button, rename, archive);
+      } else {
+        row.append(button, rename);
       }
+      list.append(row);
     }
+  }
+  function threadRenameRow(thread) {
+    const row = el('div', 'thread-row editing');
+    const input = el('input', 'thread-rename-input');
+    input.value = thread.title || '新会话';
+    input.maxLength = 160;
+    input.autocomplete = 'off';
+    input.setAttribute('aria-label', `重命名 ${thread.title || '新会话'}`);
+    let finished = false;
+    const finish = async (save) => {
+      if (finished) return;
+      finished = true;
+      const title = input.value.replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim();
+      state.renamingThreadId = null;
+      if (!save || !title || title === thread.title) { renderThreads(); return; }
+      renderThreads();
+      try {
+        const result = await rpc('thread/rename', { threadId: thread.id, name: title });
+        const current = state.threads.find(item => item.id === thread.id);
+        if (current) current.title = result.title;
+        if (state.selectedId === thread.id && state.meta) state.meta.title = result.title;
+        renderThreads(); updateTitle();
+        toast('已重命名会话。');
+      } catch (error) {
+        toast(errorMessage(error, '重命名失败，请稍后重试。'), true);
+        renderThreads();
+      }
+    };
+    input.addEventListener('compositionstart', () => { input.dataset.composing = 'true'; });
+    input.addEventListener('compositionend', () => { delete input.dataset.composing; });
+    input.addEventListener('keydown', event => {
+      event.stopPropagation();
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && input.dataset.composing !== 'true') { event.preventDefault(); finish(true); }
+      else if (event.key === 'Escape') { event.preventDefault(); finish(false); }
+    });
+    input.addEventListener('blur', () => finish(true));
+    row.append(input);
+    return row;
   }
   async function toggleArchive(thread) {
     const archived = !thread.archived;
