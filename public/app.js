@@ -11,10 +11,16 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   const pendingWorkspaceKey = 'codex-pocket:pending-workspace';
   const postRequestHeaders = { 'X-Pocket-Request': '1' };
   function readSavedThreadId() {
-    try { const id = localStorage.getItem(selectedThreadKey); return id && id.length < 256 ? id : null; }
-    catch { return null; }
+    let id = null;
+    try { id = sessionStorage.getItem(selectedThreadKey); } catch { /* Fall back to the shared initial choice. */ }
+    if (!id) try { id = localStorage.getItem(selectedThreadKey); } catch { /* Storage may be unavailable. */ }
+    if (!id || id.length >= 256) return null;
+    try { sessionStorage.setItem(selectedThreadKey, id); } catch { /* The current tab can still use the in-memory id. */ }
+    return id;
   }
   function rememberSelectedThread(id) {
+    try { if (id) sessionStorage.setItem(selectedThreadKey, id); else sessionStorage.removeItem(selectedThreadKey); }
+    catch { /* The current tab still keeps its selection in memory. */ }
     try { if (id) localStorage.setItem(selectedThreadKey, id); else localStorage.removeItem(selectedThreadKey); }
     catch { /* Storage may be disabled in a restricted browser. */ }
   }
@@ -36,7 +42,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     workspaces: [], threads: [], models: [], requests: new Map(), pending: new Map(),
     thread: null, meta: null, viewKind: 'codex', selectedId: readSavedThreadId(), optimistic: [], activeTurnId: null,
     requestSequence: 0, openSequence: 0, reconnectAttempt: 0, reconnectTimer: null,
-    loggingOut: false, sending: false, creating: false, readOnly: true, account: null,
+    loggingOut: false, sending: false, stopBusy: false, creating: false, readOnly: true, account: null,
     defaultPermission: 'read-only', permissionChoice: null, permissionSaving: false, goals: new Map(), goalBusy: false, goalVersions: new Map(),
     weeklyUsage: null, usageLoading: false, usageError: false,
     renderTimer: null, renderAll: false, dirtyItems: new Map(), nodes: new Map(), drafts: new Map(), requestDrafts: new Map(),
@@ -55,6 +61,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   const quotaPercent = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
   let toastTimer;
   let composing = false;
+  let lastEscapeAt = 0;
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -264,18 +271,40 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     } catch (error) { toast(errorMessage(error), true); }
   }
   function canWork() { return state.ready && state.backend.connected && state.account?.loggedIn !== false && state.socket?.readyState === WebSocket.OPEN; }
+  async function stopActiveTurn() {
+    if (!state.activeTurnId || !canWork() || state.stopBusy) return;
+    const threadId = state.selectedId;
+    const turnId = state.activeTurnId;
+    state.stopBusy = true; updateComposer();
+    try {
+      await rpc('turn/stop', { threadId, turnId });
+      toast('已请求停止，正在等待任务结束。');
+    } catch (error) {
+      toast(errorMessage(error), true);
+    } finally {
+      state.stopBusy = false;
+      updateComposer();
+    }
+  }
   function renderUsage() {
     const online = canWork();
     const windows = online && !state.usageError ? state.weeklyUsage?.windows || [] : [];
-    const first = windows.find(window => window.windowMinutes === 5 * 60) || windows[0];
     const expired = window => window.resetsAt !== null && window.resetsAt * 1000 <= Date.now();
     const remaining = window => expired(window) ? '等待重置数据' : `${quotaPercent.format(window.remainingPercent)}%`;
-    const short = first?.windowMinutes === 5 * 60;
-    $('usage-summary').textContent = !first ? '额度' : expired(first) ? '额度待更新' : `${short ? '5小时' : '周'}剩余 ${remaining(first)}`;
-    const reset = $('usage-reset');
-    reset.hidden = !first?.resetsAt || expired(first);
-    reset.textContent = reset.hidden ? '' : `${quotaTime.format(first.resetsAt * 1000)} 重置`;
-    $('usage-button').title = reset.hidden ? '查看 Codex 额度' : `${reset.textContent}（北京时间）`;
+    const shortWindow = windows.find(window => window.windowMinutes === 5 * 60);
+    const weekWindow = windows.find(window => window.windowMinutes === 7 * 24 * 60);
+    const first = shortWindow || weekWindow || windows[0];
+    $('usage-short-summary').textContent = shortWindow ? `5h ${expired(shortWindow) ? '待更新' : remaining(shortWindow)}` : '5h --';
+    $('usage-weekly-summary').textContent = weekWindow ? `本周 ${expired(weekWindow) ? '待更新' : remaining(weekWindow)}` : '本周 --';
+    const showReset = (id, window) => {
+      const reset = $(id);
+      reset.hidden = !window?.resetsAt;
+      reset.textContent = reset.hidden ? '' : `${quotaTime.format(window.resetsAt * 1000)} 重置`;
+    };
+    showReset('usage-short-reset', shortWindow);
+    showReset('usage-weekly-reset', weekWindow);
+    const resetTitles = [shortWindow, weekWindow].filter(window => window?.resetsAt).map(window => `${window.windowMinutes === 300 ? '5h' : '本周'} ${quotaTime.format(window.resetsAt * 1000)} 重置`);
+    $('usage-button').title = resetTitles.length ? `${resetTitles.join('；')}（北京时间）` : `查看 Codex 额度${first ? `，当前 ${remaining(first)}` : ''}`;
     $('usage-refresh').disabled = !online || state.usageLoading;
     if (!$('usage-dialog').open) return;
     $('usage-windows').replaceChildren(...windows.map(window => {
@@ -335,6 +364,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     const busy = Boolean(state.activeTurnId) || state.sending || state.goalBusy || state.permissionSaving;
     const chat = state.viewKind === 'chat';
     const archived = Boolean(state.selectedId && state.meta?.archived);
+    const steering = Boolean(state.activeTurnId && !state.needsHandoff && !archived);
     const handoffThread = Boolean(state.meta && (state.meta.source === 'desktop' || (state.meta.source === 'web' && state.meta.continuedFrom)));
     const webHoldsThread = handoffThread && !state.needsHandoff;
     const toggle = $('thread-lock-toggle');
@@ -353,14 +383,17 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     $('goal-button').hidden = chat;
     $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy || archived;
     renderGoal();
-    $('send-button').disabled = !canWork() || state.needsHandoff || archived || (! $('message-input').value.trim() && !currentAttachments().length) || busy || state.creating || state.uploading;
+    $('send-button').disabled = !canWork() || state.needsHandoff || archived || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
+    $('send-button').setAttribute('aria-label', steering ? '引导当前任务' : '发送消息');
+    $('send-button').title = steering ? '发送以引导当前任务' : '发送消息';
+    $('message-input').placeholder = steering ? '补充要求或调整方向，消息会引导当前任务…' : '描述你的想法，或交给我一件事…';
     $('stop-button').hidden = !state.activeTurnId;
-    $('stop-button').disabled = !canWork();
+    $('stop-button').disabled = !canWork() || state.stopBusy;
     $('model-select').disabled = busy;
     $('effort-select').disabled = busy;
     $('fast-mode').disabled = busy || !canWork();
     $('mode-select').disabled = busy;
-    $('attach-button').disabled = !canWork() || state.uploading || busy;
+    $('attach-button').disabled = !canWork() || state.uploading || state.goalBusy || state.permissionSaving;
     $('handoff-banner').hidden = !state.needsHandoff;
     $('release-banner').hidden = true;
     $('release-desktop').disabled = !canWork() || busy || state.continuing;
@@ -371,17 +404,11 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     $('activity').hidden = !busy;
     const guidance = $('composer-guidance');
     if (state.activeTurnId || state.sending) {
-      guidance.replaceChildren(el('span', '', '当前回合正在处理，暂时无法发送新消息。'), (() => {
-        const stop = el('button', 'button secondary', '停止当前任务');
+      guidance.replaceChildren(el('span', '', '可直接输入来引导当前任务；连按 Esc 两次停止。'), (() => {
+        const stop = el('button', 'button secondary', state.stopBusy ? '正在停止…' : '停止当前任务');
         stop.type = 'button';
-        stop.disabled = !canWork() || !state.activeTurnId;
-        stop.addEventListener('click', async () => {
-          if (!state.activeTurnId || !canWork()) return;
-          stop.disabled = true;
-          try { await rpc('turn/stop', { threadId: state.selectedId, turnId: state.activeTurnId }); toast('已请求停止，正在等待任务结束。'); }
-          catch (error) { toast(errorMessage(error), true); }
-          finally { updateComposer(); }
-        });
+        stop.disabled = !canWork() || !state.activeTurnId || state.stopBusy;
+        stop.addEventListener('click', stopActiveTurn);
         return stop;
       })());
       guidance.hidden = false;
@@ -920,7 +947,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       state.optimistic = state.optimistic.filter((pending) => {
         if (pending.threadId !== threadId) return true;
         const delivered = (state.thread.turns || []).some((turn) =>
-          (pending.turnId ? turn.id === pending.turnId : !pending.knownTurnIds?.includes(turn.id)) &&
+          (pending.steering ? turn.id === pending.expectedTurnId : pending.turnId ? turn.id === pending.turnId : !pending.knownTurnIds?.includes(turn.id)) &&
           (turn.items || []).some((item) => item.type === 'userMessage' && userText(item) === pending.text));
         if (!delivered) pending.uncertain = true;
         return !delivered;
@@ -1045,6 +1072,11 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       if (method === 'turn/completed') {
         // Questions can be nonblocking and outlive a turn. Only the gateway's
         // request/resolved event (using its public ID) may dismiss these cards.
+        for (const pending of state.optimistic) {
+          if (pending.threadId !== state.selectedId || !pending.steering || pending.turnId) continue;
+          const delivered = (turn.items || []).some((item) => item.type === 'userMessage' && userText(item) === pending.text);
+          if (!delivered) pending.notDelivered = true;
+        }
         renderRequests(); renderThreads();
       }
     } else if (method === 'item/started' || method === 'item/completed') {
@@ -1234,7 +1266,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       children.push(generatedImageNode(`generated:${image.name}`, image)); count++;
     }
     for (const pending of state.optimistic.filter((p) => p.threadId === state.selectedId)) {
-      children.push(itemNode(pending.id, { type: 'userMessage', content: [{ type: 'text', text: pending.text }] }, pending.uncertain ? '发送状态待核对' : pending.failed ? '发送未成功' : '发送中')); count++;
+      children.push(itemNode(pending.id, { type: 'userMessage', content: [{ type: 'text', text: pending.text }] }, pending.uncertain ? '发送状态待核对' : pending.failed ? '发送未成功' : pending.notDelivered ? '任务已结束，引导未显示' : pending.accepted ? '已排队，等待引导' : pending.steering ? '引导发送中' : '发送中')); count++;
     }
     $('welcome').hidden = count > 0;
     // Preserve unchanged nodes, text selections, open logs and decoded images.
@@ -1393,7 +1425,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     const text = $('message-input').value.trim();
     const attachments = [...currentAttachments()];
     if (/^\/goal(?:\s|$)/i.test(text) && canWork()) { await runGoalCommand(text.slice(5).trim()); return; }
-    if ((!text && !attachments.length) || !canWork() || state.sending || state.activeTurnId || state.uploading) return;
+    if ((!text && !attachments.length) || !canWork() || state.sending || state.uploading) return;
     if (state.needsHandoff) { showContinueDialog(); return; }
     if (!state.selectedId) {
       if (state.viewKind === 'codex') showNewThreadDialog();
@@ -1401,20 +1433,29 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       return;
     }
     const threadId = state.selectedId;
+    const steering = Boolean(state.activeTurnId);
+    const expectedTurnId = state.activeTurnId;
     const clientMessageId = crypto.randomUUID();
-    const pending = { id: `optimistic-${clientMessageId}`, threadId, text: (text || '请查看附加文件。') + (attachments.length ? '\n附件：' + attachments.map(f => f.name).join('、') : ''), knownTurnIds: (state.thread?.turns || []).map((turn) => turn.id) };
+    const pending = { id: `optimistic-${clientMessageId}`, threadId, steering, expectedTurnId, text: (text || '请查看附加文件。') + (attachments.length ? '\n附件：' + attachments.map(f => f.name).join('、') : ''), knownTurnIds: (state.thread?.turns || []).map((turn) => turn.id) };
     state.optimistic.push(pending);
     state.sending = true;
     $('message-input').value = ''; state.drafts.set(threadId, ''); resizeInput(); renderMessages(true); updateComposer();
-    const params = { threadId, text, clientMessageId, attachments: attachments.map(f => f.path), fast: !$('fast-control').hidden && $('fast-mode').checked };
-    if (state.meta?.kind !== 'chat') params.mode = $('mode-select').value;
+    const params = { threadId, text, clientMessageId, attachments: attachments.map(f => f.path) };
+    if (steering) params.expectedTurnId = expectedTurnId;
+    else {
+      params.fast = !$('fast-control').hidden && $('fast-mode').checked;
+      if (state.meta?.kind !== 'chat') params.mode = $('mode-select').value;
+      if ($('model-select').value) params.model = $('model-select').value;
+      if ($('effort-select').value) params.effort = $('effort-select').value;
+    }
     state.attachments.delete(threadId); renderAttachments();
-    if ($('model-select').value) params.model = $('model-select').value;
-    if ($('effort-select').value) params.effort = $('effort-select').value;
     try {
-      const result = await rpc('turn/send', params, 90000);
-      if (result.turn?.id) pending.turnId = result.turn.id;
-      if (state.selectedId === threadId && result.turn?.id) {
+      const result = await rpc(steering ? 'turn/steer' : 'turn/send', params, 90000);
+      if (steering) {
+        pending.accepted = true;
+        if (state.selectedId === threadId) renderMessages();
+      } else if (state.selectedId === threadId && result.turn?.id) {
+        pending.turnId = result.turn.id;
         const turn = ensureTurn(result.turn.id);
         mergeTurn(turn, result.turn);
         state.activeTurnId = turn.status === 'completed' || turn.status === 'failed' || turn.status === 'interrupted' ? null : turn.id;
@@ -1471,13 +1512,26 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   $('force-takeover').addEventListener('click', async () => {
     const threadId = state.selectedId;
     if (!threadId || state.continuing) return;
-    const phrase = window.prompt('确认强制切到网页：本机 Codex 当前回合会被请求停止。输入 TAKE_OVER 继续。');
-    if (phrase !== 'TAKE_OVER') return;
+    const phrase = window.prompt('确认强制切到网页：本机 Codex 当前回合会被请求停止。输入 takeover 或 TAKE_OVER 继续。');
+    if (phrase === null) return;
+    const normalized = phrase.trim().toUpperCase().replace(/[\s-]+/g, '_');
+    if (!['TAKEOVER', 'TAKE_OVER'].includes(normalized)) {
+      $('continue-error').textContent = '确认词不正确，请输入 takeover 或 TAKE_OVER。';
+      $('continue-error').hidden = false;
+      return;
+    }
+    $('continue-error').hidden = true;
     state.continuing = true; $('force-takeover').disabled = true;
     try {
-      const result = await rpc('thread/continue', { threadId, mode: 'resume', forceTakeover: true, forcePhrase: phrase }, 90000);
+      const result = await rpc('thread/continue', { threadId, mode: 'resume', forceTakeover: true, forcePhrase: normalized === 'TAKEOVER' ? 'TAKE_OVER' : normalized }, 90000);
+      if (result.meta) { result.meta.released = false; result.meta.webHoldsThread = true; }
       $('continue-dialog').close();
-      if (await openThread(result.thread.id)) toast('已强制切到网页。桌面端请退出并重新启动 Codex。');
+      if (await openThread(result.thread.id)) {
+        state.needsHandoff = false; updateComposer();
+        toast(result.fallback === 'fork'
+          ? '桌面端仍持有原线程写入权；已停止其当前回合并创建继承上下文的网页分支，可继续发送。'
+          : '已强制切到网页。桌面端请退出并重新启动 Codex。');
+      }
     } catch (error) { $('continue-error').textContent = errorMessage(error); $('continue-error').hidden = false; }
     finally { state.continuing = false; $('force-takeover').disabled = false; updateComposer(); }
   });
@@ -1658,7 +1712,11 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     $('files-description').textContent = '选择文件进行只读预览，也可下载或附加到当前消息。';
     $('files-workspace').textContent = state.workspaces.find(w => w.id === meta.workspaceId)?.name || '当前工作区';
     $('files-path-form').hidden = false;
-    if (!$('files-dialog').open) $('files-dialog').showModal();
+    const dialog = $('files-dialog');
+    dialog.classList.remove('side-panel');
+    dialog.classList.add('inline-preview');
+    if (!mobileLayout.matches) document.body.classList.add('files-side-open');
+    if (!dialog.open) dialog.show();
     const directory = path.split('/').slice(0, -1).join('/');
     await loadFiles(directory);
     await openPreview(meta, { path, name: path.split('/').pop(), size: 0 });
@@ -1745,21 +1803,39 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     $('files-workspace').textContent = chat ? state.meta.title : state.workspaces.find(w => w.id === state.meta.workspaceId)?.name || '当前工作区';
     $('files-path-form').hidden = chat;
     state.previewSequence++;
-    $('files-dialog').classList.remove('preview-open');
+    const dialog = $('files-dialog');
+    if (dialog.open) dialog.close();
+    dialog.classList.remove('inline-preview', 'preview-open');
     $('files-preview-actions').replaceChildren();
     $('files-preview-actions').hidden = true;
     $('files-preview-name').textContent = '选择文件以预览';
     $('files-preview-meta').textContent = '支持文本、Markdown、常见图片和 PDF，均为只读。';
     showPreviewContent(el('p', 'files-preview-empty', '从左侧选择一个文件。'));
-    $('files-dialog').showModal(); loadFiles('');
+    if (mobileLayout.matches) {
+      dialog.classList.remove('side-panel');
+      document.body.classList.remove('files-side-open');
+      dialog.showModal();
+    } else {
+      dialog.classList.add('side-panel');
+      document.body.classList.add('files-side-open');
+      dialog.show();
+    }
+    loadFiles('');
   });
   $('close-files').addEventListener('click', () => $('files-dialog').close());
+  $('files-dialog').addEventListener('close', () => {
+    $('files-dialog').classList.remove('side-panel', 'inline-preview');
+    document.body.classList.remove('files-side-open');
+  });
   $('files-preview-back').addEventListener('click', closePreview);
   $('files-preview-close').addEventListener('click', closePreview);
   $('files-dialog').addEventListener('cancel', event => { event.preventDefault(); closePreview(); });
   mobileLayout.addEventListener('change', () => {
     if (!$('files-dialog').open) return;
     closePreview();
+    if ($('files-dialog').matches(':modal') || !$('files-dialog').classList.contains('side-panel')) return;
+    $('files-dialog').close();
+    $('files-dialog').classList.remove('side-panel');
   });
   $('files-path-form').addEventListener('submit', event => { event.preventDefault(); loadFiles($('files-path').value.trim().replaceAll('\\', '/')); });
   $('files-up').addEventListener('click', () => loadFiles(state.filesPath.split('/').slice(0, -1).join('/')));
@@ -1957,13 +2033,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   $('message-input').addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !composing && !mobileLayout.matches) { event.preventDefault(); sendMessage(); }
   });
-  $('stop-button').addEventListener('click', async () => {
-    if (!state.activeTurnId || !canWork()) return;
-    $('stop-button').disabled = true;
-    try { await rpc('turn/stop', { threadId: state.selectedId, turnId: state.activeTurnId }); toast('已请求停止，正在等待任务结束。'); }
-    catch (error) { toast(errorMessage(error), true); }
-    finally { updateComposer(); }
-  });
+  $('stop-button').addEventListener('click', stopActiveTurn);
   $('menu-toggle').addEventListener('click', () => { setSidebar(true); $('sidebar-close').focus({ preventScroll: true }); });
   $('sidebar-scrim').addEventListener('click', () => closeSidebar(true));
   $('sidebar-close').addEventListener('click', () => closeSidebar(true));
@@ -1987,7 +2057,23 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     previousMessagesHeight = height;
   }).observe(messages);
   document.addEventListener('keydown', (event) => {
+    const inlinePreview = document.querySelector('dialog.inline-preview[open], dialog.side-panel[open]');
+    if (event.key === 'Escape' && inlinePreview) {
+      event.preventDefault();
+      inlinePreview.close();
+      return;
+    }
     if (event.key === 'Escape' && !document.querySelector('dialog[open]')) {
+      if (state.activeTurnId && canWork() && !event.repeat) {
+        const now = Date.now();
+        if (now - lastEscapeAt <= 650) {
+          event.preventDefault();
+          lastEscapeAt = 0;
+          stopActiveTurn();
+          return;
+        }
+        lastEscapeAt = now;
+      }
       closeSidebar(true);
       if (mobileLayout.matches && $('composer').classList.contains('tools-open')) {
         setComposerTools(false);

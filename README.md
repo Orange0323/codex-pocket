@@ -53,6 +53,8 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 | --- | --- |
 | `host`、`port` | 默认 `127.0.0.1` 和 `8787`，端口也可用 `PORT` 设置 |
 | `codexBin` | 留空时 Windows 查找默认 npm 全局目录，其他平台使用 PATH 中的 `codex`。Windows 桌面运行时目录缺少 `codex-code-mode-host.exe` 时，会自动改用同级 `bin` 下最新且同时包含两类可执行文件的完整运行时 |
+| `defaultModel` | 覆盖模型目录自带的默认项；填写 `model/list` 返回的 `model` 或 `id` |
+| `defaultEffort` | 默认模型首次打开时的思考强度，例如 `ultra`；仅在默认模型声明支持该项时生效 |
 | `publicOrigin` | 本机开发留空，远程使用时填写准确的 HTTPS 站点源，例如 `https://pocket.example.com`。可用 `POCKET_PUBLIC_ORIGIN` 覆盖 |
 | `proxyUrl` | 指定 Codex 子进程的代理，留空时保留进程原有环境。可用 `POCKET_PROXY_URL` 覆盖 |
 | `workspaces` | 固定工作区列表，包含唯一的 `id`、显示名称 `name` 和目录 `path`。相对路径从项目根目录计算 |
@@ -70,7 +72,9 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 - **工作区模式**支持普通对话、计划、持续目标 `/goal`、工具审批和选择题。可用模型、思考强度和 Fast 选项随本机 Codex 版本和账号权限变化。
 - **聊天模式**使用同一个 Codex 后端。每次聊天有自己的 `.data/chat-files/<会话目录>/`，无需选择项目。聊天记录不会自动写入 ChatGPT 网页版会话列表。
 - **桌面历史**会分页读取对话和执行详情。接管原会话前，请先结束桌面上正在执行的任务。希望保留原进度时可用分支续聊。避免在两个入口同时操作同一会话。
-- **文件**从工作区上传时保存到 `.pocket-uploads/<随机目录>/`。常规文件接口单文件上传上限 25 MiB，下载上限 250 MiB；文件面板可只读预览文本、Markdown、常见图片和 PDF，Markdown 内的相对链接可在面板内继续打开，回复中的工作区路径也可点开预览。生成的图片有独立的预览和原图下载接口。
+- **运行中引导**：任务运行时仍可输入、粘贴附件并发送消息，网关会通过 Codex `turn/steer` 把内容送入当前回合；连按 `Esc` 两次停止当前任务。模型和权限等回合级设置仍锁定到任务结束。
+- **文件**从工作区上传时保存到 `.pocket-uploads/<随机目录>/`。常规文件接口单文件上传上限 25 MiB，下载上限 250 MiB；桌面端文件面板停靠在右侧并让会话区缩窄，可只读预览文本、Markdown、常见图片和 PDF；Markdown 内的相对链接可继续打开，回复中的工作区路径也会打开右侧嵌入预览。生成的图片有独立的预览和原图下载接口。
+- **额度**顶栏同时显示 5 小时与本周剩余百分比及各自重置时间；完整窗口信息可在额度面板查看。
 - **本地数据**包含 `.data/` 中的登录信息、会话元数据、诊断记录和附件。完整对话由本机 Codex 管理。`config.json`、`.data/`、`.tools/`、`workspaces/`、截图和本机密钥文件均应留在本地。
 
 ## 二次开发
@@ -113,6 +117,8 @@ npm.cmd test
 **Clash Verge** 支持通过本机命名管道管理 `CODEX-Pocket` 选择组。参考 `clash-rules.example.yaml` 和 `scripts/clash-pocket-extension.js` 按自己的网络合并配置。扩展可创建 `127.0.0.1:7898` 专用监听器，确认它可用后再设置 `proxyUrl` 和 `clash.enabled`。`localGroup`、`preferred` 和 `cloudflaredPath` 均为可选本机参数。`apply-clash-extension.ps1 -ProfileId <脚本编号>` 会备份并写入指定扩展，`enable-clash-rule.py` 会修改本机配置。普通开发无需执行这些脚本。
 
 ## 常见问题
+
+重载运行中的部署时，不要让重启进程停在 Pocket 自己的进程树里：`stop.ps1` 会拒绝从 Pocket 自身进程树内部执行，并提示改用 `restart-codex.ps1 -ScheduleInSeconds 45`。应由运行在进程树之外的统一重载入口完成停止、启动和 PID 校验。
 
 | 现象 | 先检查 |
 | --- | --- |

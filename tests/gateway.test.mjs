@@ -68,6 +68,7 @@ class FakeBackend extends EventEmitter {
     if (method === 'thread/resume' && this.resumeHook) return await this.resumeHook(params);
     if (method === 'thread/read' || method === 'thread/resume') return { thread: this.threads.get(params.threadId) };
     if (method === 'turn/start') return this.turnHook ? await this.turnHook(params) : { turn: { id: `turn-${++this.sequence}`, status: 'inProgress', items: [] } };
+    if (method === 'turn/steer') return { turnId: params.expectedTurnId };
     if (method === 'turn/interrupt') return {};
     throw new Error(`Unexpected fake method: ${method}`);
   }
@@ -172,7 +173,7 @@ class Client {
   event(method) { return once(this.notifications, method).then(([data]) => data); }
 }
 
-async function fixture(t, { clash = null, workspaceStore = null, historyEnabled = false } = {}) {
+async function fixture(t, { clash = null, workspaceStore = null, historyEnabled = false, defaultModel, defaultEffort } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'codex-pocket-gateway-'));
   await mkdir(path.join(root, 'public'));
   await mkdir(path.join(root, '.data'));
@@ -181,7 +182,7 @@ async function fixture(t, { clash = null, workspaceStore = null, historyEnabled 
   await writeFile(path.join(root, '.data', 'private.json'), 'PRIVATE_FILE_CANARY');
   await writeFile(path.join(root, 'config.json'), 'PRIVATE_CONFIG_CANARY');
   const backend = new FakeBackend();
-  const config = { host: '127.0.0.1', port: 0, publicOrigin: '', sandbox: 'read-only', workspaces: [{ id: 'default', name: 'Test workspace', path: path.join(root, 'workspace') }] };
+  const config = { host: '127.0.0.1', port: 0, publicOrigin: '', sandbox: 'read-only', ...(defaultModel ? { defaultModel } : {}), ...(defaultEffort ? { defaultEffort } : {}), workspaces: [{ id: 'default', name: 'Test workspace', path: path.join(root, 'workspace') }] };
   let history = null;
   if (historyEnabled) {
     backend.threads.set('desktop-1', { id: 'desktop-1', name: 'Desktop task', source: 'vscode', cwd: config.workspaces[0].path, updatedAt: 1000, historyMode: 'paginated', status: { type: 'notLoaded' }, turns: Array.from({ length: 7 }, (_, i) => ({ id: 'old-' + i, status: 'completed', items: [{ id: 'message-' + i, type: 'agentMessage', text: 'historical ' + i }] })) });
@@ -509,6 +510,21 @@ test('concurrent duplicate message IDs result in one turn and reject another act
   await assert.rejects(client.rpc('turn/send', { ...params, clientMessageId: 'different-message' }), { code: 'TURN_ACTIVE' });
 });
 
+test('steering sends input into the active turn and rejects stale expected turn IDs', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const started = await client.rpc('turn/send', { threadId: thread.id, text: 'first', clientMessageId: 'first-message' });
+  const steering = { threadId: thread.id, expectedTurnId: started.turn.id, text: 'change direction', clientMessageId: 'steer-message' };
+  const [first, duplicate] = await Promise.all([client.rpc('turn/steer', steering), client.rpc('turn/steer', steering)]);
+  assert.deepEqual(first, duplicate);
+  const calls = f.backend.calls.filter(call => call.method === 'turn/steer');
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].params, { threadId: thread.id, expectedTurnId: started.turn.id, clientUserMessageId: 'steer-message', input: [{ type: 'text', text: 'change direction', text_elements: [] }] });
+  await assert.rejects(client.rpc('turn/steer', { ...steering, expectedTurnId: 'stale', clientMessageId: 'stale-steer' }), { code: 'TURN_NOT_ACTIVE' });
+  f.backend.emit('notification', { method: 'turn/completed', params: { threadId: thread.id, turn: { ...started.turn, status: 'completed' } } });
+  await assert.rejects(client.rpc('turn/steer', { ...steering, clientMessageId: 'late-steer' }), { code: 'TURN_NOT_ACTIVE' });
+});
+
 test('approval replies only allow one-time decisions and become unusable after answering', async t => {
   const f = await fixture(t);
   const client = await f.connect();
@@ -590,6 +606,16 @@ test('refreshing the browser discovers newly advertised models on a running gate
   assert.ok(refreshed.models.some(m => m.model === newModel));
   await client.rpc('thread/create', { workspaceId: 'default', model: newModel });
   assert.equal(f.backend.calls.findLast(c => c.method === 'thread/start').params.model, newModel);
+});
+
+test('configured default model and effort are advertised to the browser', async t => {
+  const f = await fixture(t, { defaultModel: 'new-model', defaultEffort: 'ultra' });
+  const client = await f.connect();
+  const { models } = await client.rpc('bootstrap');
+  const selected = models.find(model => model.isDefault);
+  assert.equal(selected.model, 'new-model');
+  assert.equal(selected.defaultReasoningEffort, 'ultra');
+  assert.equal(models.filter(model => model.isDefault).length, 1);
 });
 
 test('reasoning effort accepts max and ultra advertised by the chosen model and rejects unsupported values', async t => {
@@ -1008,13 +1034,32 @@ test('desktop handoff resumes the same ID with gateway policy and is required ag
 
 test('forced takeover requires an explicit phrase and interrupts the active desktop turn', async t => {
   const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
-  f.backend.threads.get('desktop-1').status = { type: 'active' };
+  const desktop = f.backend.threads.get('desktop-1');
+  desktop.status = { type: 'active' };
+  Object.assign(desktop.turns.at(-1), { id: 'active-desktop-turn', status: 'inProgress' });
   await assert.rejects(client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true }), { code: 'TURN_ACTIVE' });
   await assert.rejects(client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', forceTakeover: true, forcePhrase: 'WRONG' }), /确认/);
-  const result = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', forceTakeover: true, forcePhrase: 'TAKE_OVER' });
+  const result = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', forceTakeover: true, forcePhrase: 'takeover' });
   assert.equal(result.thread.id, 'desktop-1');
-  assert.ok(f.backend.calls.some(call => call.method === 'turn/interrupt' && call.params.threadId === 'desktop-1'));
+  assert.ok(f.backend.calls.some(call => call.method === 'turn/interrupt' && call.params.threadId === 'desktop-1' && call.params.turnId === 'active-desktop-turn'));
   assert.ok(f.backend.calls.some(call => call.method === 'thread/resume' && call.params.threadId === 'desktop-1'));
+});
+
+test('forced takeover falls back to a web fork when Codex keeps the desktop writer', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  const desktop = f.backend.threads.get('desktop-1');
+  desktop.status = { type: 'active' };
+  Object.assign(desktop.turns.at(-1), { id: 'writer-turn', status: 'inProgress' });
+  f.backend.resumeHook = async ({ threadId }) => {
+    if (threadId === 'desktop-1') throw new Error('thread desktop-1 already has an active writer');
+  };
+  const result = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', forceTakeover: true, forcePhrase: 'Take Over' });
+  assert.equal(result.fallback, 'fork');
+  assert.notEqual(result.thread.id, 'desktop-1');
+  assert.equal(result.meta.continuedFrom, 'desktop-1');
+  assert.equal(result.meta.source, 'web');
+  assert.ok(f.backend.calls.some(call => call.method === 'turn/interrupt' && call.params.turnId === 'writer-turn'));
+  assert.ok(f.backend.calls.some(call => call.method === 'thread/fork' && call.params.deferGoalContinuation === true));
 });
 
 test('forked continuation preserves source history and defers automatic goal execution', async t => {

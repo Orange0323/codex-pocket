@@ -19,6 +19,21 @@ $roles = @('tunnel', 'server')
 if ($ServerOnly) { $roles = @('server') }
 if ($TunnelOnly) { $roles = @('tunnel') }
 
+$allProcesses = @(Get-CimInstance Win32_Process)
+$parentByPid = @{}
+foreach ($candidate in $allProcesses) {
+    $parentByPid[[int]$candidate.ProcessId] = [int]$candidate.ParentProcessId
+}
+$ancestorIds = New-Object System.Collections.ArrayList
+$currentId = $PID
+for ($depth = 0; $depth -lt 32; $depth++) {
+    if (-not $parentByPid.ContainsKey($currentId)) { break }
+    $parentId = [int]$parentByPid[$currentId]
+    if ($parentId -le 0 -or $ancestorIds.Contains($parentId)) { break }
+    [void]$ancestorIds.Add($parentId)
+    $currentId = $parentId
+}
+
 foreach ($role in $roles) {
     $statePath = Join-Path $dataDir "$role-process.json"
     if (-not (Test-Path -LiteralPath $statePath)) { Write-Host "No recorded $role process."; continue }
@@ -46,6 +61,9 @@ foreach ($role in $roles) {
     }
     if ($role -eq 'tunnel' -and ($processInfo.Name -ne 'cloudflared.exe' -or $saved.commandMarker -notmatch '^http://(?:127\.0\.0\.1|\[::1\]):\d+$')) {
         throw 'The tunnel record is not a loopback cloudflared process.'
+    }
+    if ($ancestorIds.Contains($targetId)) {
+        throw 'Refusing to stop this process tree from inside it. Use restart-codex.ps1 with -ScheduleInSeconds 45 so Task Scheduler runs outside Pocket.'
     }
     # Identity is checked before stopping this application's tree, including its app-server child.
     & "$env:SystemRoot\System32\taskkill.exe" /PID $targetId /T /F

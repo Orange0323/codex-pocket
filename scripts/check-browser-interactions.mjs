@@ -11,14 +11,50 @@ const root = path.resolve(import.meta.dirname, '..');
 const scratch = await mkdtemp(path.join(tmpdir(), 'pocket-browser-check-'));
 const pause = ms => new Promise(r => setTimeout(r, ms));
 const until = async fn => { for (let i = 0; i < 100; i++) { const v = await fn(); if (v) return v; await pause(100); } throw new Error('Condition timed out'); };
+function contrastAuditInPage() {
+  const parse = (value) => {
+    const match = value.match(/rgba?\(([^)]+)\)/);
+    if (!match) return null;
+    const parts = match[1].split(",").map((part) => Number.parseFloat(part.trim()));
+    return { r: parts[0], g: parts[1], b: parts[2], a: parts[3] ?? 1 };
+  };
+  const luminance = ({ r, g, b }) => {
+    const channel = (value) => {
+      const normalized = value / 255;
+      return normalized <= 0.03928 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+  };
+  const ratio = (a, b) => (Math.max(luminance(a), luminance(b)) + 0.05) / (Math.min(luminance(a), luminance(b)) + 0.05);
+  const failures = [];
+  for (const element of document.querySelectorAll("body *")) {
+    const style = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    if (style.display === "none" || style.visibility === "hidden" || rect.width === 0 || rect.height === 0 || element.classList.contains("sr-only")) continue;
+    const text = [...element.childNodes].filter((node) => node.nodeType === Node.TEXT_NODE).map((node) => node.textContent.trim()).filter(Boolean).join(" ");
+    if (!text) continue;
+    let backdrop = { r: 255, g: 255, b: 255 };
+    for (let current = element; current; current = current.parentElement) {
+      const color = parse(getComputedStyle(current).backgroundColor);
+      if (color?.a === 1) { backdrop = color; break; }
+    }
+    const foreground = parse(style.color);
+    if (foreground && ratio(foreground, backdrop) < 4.5) failures.push({ text: text.slice(0, 40), selector: element.id || element.className || element.tagName, color: style.color, background: backdrop, ownBackground: style.backgroundColor, opacity: style.opacity, disabled: element.disabled });
+  }
+  return failures;
+}
 class Backend extends EventEmitter {
   connected = true; calls = []; answers = []; goal = null; desktopThread = null;
+  rateLimits = { rateLimits: { limitId: 'codex', primary: { windowDurationMins: 300, usedPercent: 35, resetsAt: 1893456000 }, secondary: { windowDurationMins: 10080, usedPercent: 55, resetsAt: 1896048000 } } };
   thread = { id: 'browser-fixture', turns: [] };
   async request(method, params) {
     this.calls.push({ method, params });
-    if (method === 'model/list') return { data: [{ id: 'test', model: 'test', displayName: 'Test model', isDefault: true, supportedReasoningEfforts: [] }] };
+    if (method === 'model/list') return { data: [
+      { id: 'test', model: 'test', displayName: 'Test model', supportedReasoningEfforts: [] },
+      { id: 'new-model', model: 'new-model', displayName: 'New model', supportedReasoningEfforts: ['high', 'ultra'].map(reasoningEffort => ({ reasoningEffort, description: '' })) },
+    ] };
     if (method === 'account/read') return { account: { type: 'chatgpt', planType: 'plus' } };
-    if (method === 'account/rateLimits/read') return {};
+    if (method === 'account/rateLimits/read') return this.rateLimits;
     if (method === 'thread/list') return { data: this.desktopThread && !params.archived ? [{ ...this.desktopThread, turns: [] }] : [], nextCursor: null };
     if (method === 'thread/read' && params.threadId === 'desktop-1') return { thread: this.desktopThread };
     if (method === 'thread/resume' && params.threadId === 'desktop-1') return { thread: this.desktopThread };
@@ -28,6 +64,11 @@ class Backend extends EventEmitter {
     if (method === 'thread/goal/set') { this.goal = { ...this.goal, ...params, status: params.status || 'active', tokensUsed: 0, timeUsedSeconds: 0 }; return { goal: this.goal }; }
     if (method === 'thread/goal/clear') { this.goal = null; return {}; }
     if (method === 'turn/start') return { turn: { id: 'test-turn', status: 'completed', items: [] } };
+    if (method === 'turn/steer') return { turnId: params.expectedTurnId };
+    if (method === 'turn/interrupt') {
+      if (params.threadId === 'desktop-1' && this.desktopThread) this.desktopThread.status = { type: 'idle' };
+      return {};
+    }
     throw new Error('Unexpected method ' + method);
   }
   respond(id, result) { this.answers.push({ id, result }); }
@@ -57,7 +98,7 @@ await writeFile(path.join(scratch, 'preview', 'pixel.png'), Buffer.from('89504e4
 if (!performanceCheck) backend.thread.turns = [{ id: 'preview-link-turn', status: 'completed', items: [{
   id: 'preview-link-reply', type: 'agentMessage', text: `查看 \`${path.join(scratch, 'preview', '说明.md')}\``,
 }] }];
-const gateway = createGateway({ root, dataDir: path.join(scratch, 'data'), password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
+const gateway = createGateway({ root, dataDir: path.join(scratch, 'data'), password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', defaultModel: 'new-model', defaultEffort: 'ultra', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
 let edge, socket;
 try {
   const port = await gateway.listen(), origin = `http://127.0.0.1:${port}`;
@@ -71,6 +112,10 @@ try {
   socket.on('message', raw => { const m = JSON.parse(raw); if (m.id) { const p = pending.get(m.id); if (p) { clearTimeout(p.timer); pending.delete(m.id); m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result); } } else if (m.method === 'Runtime.exceptionThrown') errors.push(m.params.exceptionDetails); });
   const cdp = (method, params = {}) => new Promise((resolve, reject) => { const id = ++seq; const timer = setTimeout(() => reject(new Error('CDP timeout ' + method)), 10000); pending.set(id, { resolve, reject, timer }); socket.send(JSON.stringify({ id, method, params })); });
   const evaluate = async expression => { const r = await cdp('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }); if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails)); return r.result.value; };
+  const assertReadable = async label => {
+    const failures = await evaluate(`(${contrastAuditInPage.toString()})()`);
+    assert.deepEqual(failures, [], `${label} has low-contrast visible text`);
+  };
   const click = async selector => {
     const point = await evaluate(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});e.scrollIntoView({block:'nearest'});const r=e.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()`);
     await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
@@ -85,10 +130,26 @@ try {
   await evaluate(`document.getElementById('password').value='browser-fixture-password'`);
   await click('#login-submit');
   await until(() => evaluate(`document.getElementById('connection-text').textContent==='已连接'`));
-  if (mobile) { await click('#menu-toggle'); await pause(350); }
+  await until(() => evaluate(`document.getElementById('usage-short-summary').textContent.includes('5h 65%') && document.getElementById('usage-weekly-summary').textContent.includes('本周 45%')`));
+  assert.match(await evaluate(`document.getElementById('usage-short-reset').textContent`), /重置$/);
+  assert.match(await evaluate(`document.getElementById('usage-weekly-reset').textContent`), /重置$/);
+  assert.equal(await evaluate(`document.getElementById('model-select').value`), 'new-model');
+  assert.equal(await evaluate(`document.getElementById('effort-select').value`), 'ultra');
+  await assertReadable('main workspace');
+  if (mobile) {
+    await click('#menu-toggle'); await pause(350);
+    await assertReadable('mobile sidebar');
+  }
   const openStarted = performance.now();
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
   await until(() => evaluate(`document.getElementById('thread-title').textContent==='交互验证'`));
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:selected-thread')`), backend.thread.id);
+  await evaluate(`localStorage.setItem('codex-pocket:selected-thread', 'desktop-1')`);
+  await cdp('Page.reload');
+  await until(() => evaluate(`document.getElementById('connection-text').textContent==='已连接' && document.getElementById('thread-title').textContent==='交互验证'`));
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:selected-thread')`), backend.thread.id);
+  assert.equal(await evaluate(`localStorage.getItem('codex-pocket:selected-thread')`), backend.thread.id);
+  console.log(JSON.stringify({ phase: 'refresh-selection-isolation', mobile, stayedInTab: true }));
   if (performanceCheck) {
     await until(() => evaluate(`document.querySelectorAll('#message-list > *').length>=240`));
     const initialOpenMs = Math.round(performance.now() - openStarted);
@@ -206,10 +267,27 @@ try {
   await click('#send-button'); await until(() => backend.goal?.objective === '通过命令设置目标');
   assert.equal(backend.calls.filter(c => c.method === 'turn/start').length, 0);
   console.log(JSON.stringify({ phase: 'permissions-and-goals', mobile, fullAccessApplied: true, duplicateTurns: 0 }));
+  await evaluate(`document.getElementById('guide-button').click()`);
+  await until(() => evaluate(`document.getElementById('guide-dialog').open`));
+  await assertReadable('guide dialog');
+  await click('#close-guide-action');
   if (mobile) await click('#composer-tools-toggle');
   await evaluate(`document.getElementById('files-button').click()`);
   await until(() => evaluate(`document.getElementById('files-dialog').open`));
+  const filesPanel = await evaluate(`(()=>{const d=document.getElementById('files-dialog');const r=d.getBoundingClientRect();const app=document.getElementById('app-view').getBoundingClientRect();return{modal:d.matches(':modal'),sidePanel:d.classList.contains('side-panel'),rightAligned:r.right>=innerWidth-1,appEndsBeforePanel:app.right<=r.left+1,bodyDocked:document.body.classList.contains('files-side-open')};})()`);
+  if (mobile) {
+    assert.equal(filesPanel.modal, true);
+    assert.equal(filesPanel.sidePanel, false);
+    assert.equal(filesPanel.bodyDocked, false);
+  } else {
+    assert.equal(filesPanel.modal, false);
+    assert.equal(filesPanel.sidePanel, true);
+    assert.equal(filesPanel.rightAligned, true);
+    assert.equal(filesPanel.appEndsBeforePanel, true);
+    assert.equal(filesPanel.bodyDocked, true);
+  }
   await until(() => evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).some(e=>e.textContent.includes('preview'))`));
+  await assertReadable('workspace file dialog');
   if (mobile) assert.equal(await evaluate(`getComputedStyle(document.getElementById('files-preview-pane')).display`), 'none');
   await evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).find(e=>e.textContent.includes('preview')).click()`);
   await until(() => evaluate(`document.getElementById('files-path').value==='preview'`));
@@ -228,13 +306,20 @@ try {
   await evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).find(e=>e.textContent.includes('pixel.png')).click()`);
   await until(() => evaluate(`document.querySelector('#files-preview-content img')?.getAttribute('src')?.includes('/api/files/preview')`));
   await click('#close-files');
+  await until(() => evaluate(`!document.body.classList.contains('files-side-open')`));
   console.log(JSON.stringify({ phase: 'workspace-file-preview', mobile, markdownRendered: true, sourceShown: true, imagePreview: true, downloadPreserved: true }));
   await until(() => evaluate(`!!document.querySelector('#message-list [data-preview-path]')`));
   assert.equal(await evaluate(`document.querySelector('#message-list [data-preview-path]').textContent`), path.join(scratch, 'preview', '说明.md'));
   await evaluate(`document.querySelector('#message-list [data-preview-path]').click()`);
   await until(() => evaluate(`document.getElementById('files-dialog').open && document.getElementById('files-preview-name').textContent==='说明.md'`));
   await until(() => evaluate(`document.querySelector('#files-preview-content .files-preview-markdown')?.textContent.includes('文件预览')`));
-  console.log(JSON.stringify({ phase: 'chat-code-path-preview', mobile, clickable: true }));
+  assert.equal(await evaluate(`document.getElementById('files-dialog').matches(':modal')`), false);
+  if (!mobile) {
+    const inlinePanel = await evaluate(`(()=>{const d=document.getElementById('files-dialog').getBoundingClientRect();const app=document.getElementById('app-view').getBoundingClientRect();return{docked:document.body.classList.contains('files-side-open'),appEndsBeforePanel:app.right<=d.left+1};})()`);
+    assert.deepEqual(inlinePanel, { docked: true, appEndsBeforePanel: true });
+  }
+  await assertReadable('inline file preview');
+  console.log(JSON.stringify({ phase: 'chat-code-path-preview', mobile, clickable: true, inline: true }));
   await click('#close-files');
   const pasteResult = await evaluate(`(()=>{
     const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/iQAAAAASUVORK5CYII='), c => c.charCodeAt(0));
@@ -251,6 +336,31 @@ try {
     await until(() => evaluate(`document.getElementById('thread-lock-toggle').hidden`));
     console.log(JSON.stringify({ phase: 'thread-lock-switch', mobile, hiddenForNonHandoffThread: true }));
   }
+  const activeTurn = { id: 'browser-steer-turn', status: 'inProgress', items: [] };
+  backend.emit('notification', { method: 'turn/started', params: { threadId: backend.thread.id, turn: activeTurn } });
+  await until(() => evaluate(`!document.getElementById('composer-guidance').hidden && !document.getElementById('stop-button').hidden`));
+  await assertReadable('steering composer');
+  await evaluate(`(()=>{const e=document.getElementById('message-input');e.value='调整当前任务方向';e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  assert.equal(await evaluate(`document.getElementById('send-button').disabled`), false);
+  await click('#send-button');
+  await until(() => backend.calls.some(call => call.method === 'turn/steer'));
+  const steer = backend.calls.find(call => call.method === 'turn/steer');
+  assert.equal(steer.params.expectedTurnId, activeTurn.id);
+  assert.equal(steer.params.clientUserMessageId.length > 0, true);
+  assert.match(steer.params.input[0].text, /^调整当前任务方向/);
+  assert.match(steer.params.input[0].text, /pasted-image/);
+  await until(() => evaluate(`document.querySelector('.pending-message .message-label')?.textContent.includes('已排队，等待引导')`));
+  backend.emit('notification', { method: 'item/started', params: { threadId: backend.thread.id, turnId: activeTurn.id, item: { id: 'browser-steer-user', type: 'userMessage', content: [{ type: 'text', text: steer.params.input[0].text }] } } });
+  await until(() => evaluate(`!document.querySelector('.pending-message')`));
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape' });
+  await pause(80);
+  await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
+  await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape' });
+  await until(() => backend.calls.some(call => call.method === 'turn/interrupt' && call.params.turnId === activeTurn.id));
+  backend.emit('notification', { method: 'turn/completed', params: { threadId: backend.thread.id, turn: { ...activeTurn, status: 'interrupted', items: [] } } });
+  await until(() => evaluate(`document.getElementById('stop-button').hidden`));
+  console.log(JSON.stringify({ phase: 'steer-and-double-escape', mobile, steered: true, stopped: true }));
   await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-row')).some(row=>row.textContent.includes('交互验证'))`));
   await evaluate(`Array.from(document.querySelectorAll('.thread-row')).find(row=>row.textContent.includes('交互验证')).querySelector('.thread-archive').click()`);
   await until(() => evaluate(`!Array.from(document.querySelectorAll('.thread-button')).some(button=>button.textContent.includes('交互验证'))`));

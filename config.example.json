@@ -3,6 +3,8 @@
   "port": 8787,
   "publicOrigin": "",
   "codexBin": "",
+  "defaultModel": "",
+  "defaultEffort": "",
   "proxyUrl": "",
   "syncCodexWorkspaces": true,
   "allowWorkspaceCreation": true,
