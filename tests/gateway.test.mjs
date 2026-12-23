@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { request } from 'node:http';
-import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
@@ -939,6 +939,27 @@ test('desktop history opens read-only and paginates without resuming or acceptin
   await assert.rejects(client.rpc('turn/send', { threadId: 'desktop-1', text: 'continue', clientMessageId: 'bypass' }), { code: 'DESKTOP_HANDOFF_REQUIRED' });
   await assert.rejects(client.rpc('thread/open', { threadId: 'not-discovered' }), { code: 'NOT_FOUND' });
   await assert.rejects(client.rpc('thread/more', { threadId: 'not-discovered', cursor: '2' }), { code: 'NOT_FOUND' });
+});
+
+test('history refresh replaces a stale Pocket title with the latest Codex thread name', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
+  f.backend.threads.get('desktop-1').name = 'Renamed desktop task';
+  f.backend.threads.get('desktop-1').updatedAt = 1002;
+  const synced = await client.rpc('history/sync');
+  assert.equal(synced.threads.find(thread => thread.id === 'desktop-1').title, 'Renamed desktop task');
+  assert.equal((await client.rpc('thread/open', { threadId: 'desktop-1' })).meta.title, 'Renamed desktop task');
+});
+
+test('thread name notifications update Pocket metadata and persisted titles', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const changed = client.event('threads/changed');
+  f.backend.emit('notification', { method: 'thread/name/updated', params: { threadId: thread.id, threadName: 'Generated title' } });
+  assert.equal((await changed).threads.find(item => item.id === thread.id).title, 'Generated title');
+  assert.equal((await client.rpc('thread/open', { threadId: thread.id })).meta.title, 'Generated title');
+  const saved = JSON.parse(await readFile(path.join(f.root, '.data', 'threads.json'), 'utf8'));
+  assert.equal(saved.find(item => item.id === thread.id).title, 'Generated title');
 });
 
 test('generated images restore from summary history, stream exact PNG bytes and stay within the authorized thread', async t => {
