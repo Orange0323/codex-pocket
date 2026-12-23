@@ -24,9 +24,15 @@ class FakeBackend extends EventEmitter {
   closeHook = null;
   rateLimits = {};
   goals = new Map();
+  skills = [];
+  skillCwd = null;
+  skillErrors = [];
+  compactHook = null;
   lifecycle = [];
   async request(method, params) {
     this.calls.push({ method, params });
+    if (method === 'skills/list') return { data: [{ cwd: this.skillCwd ?? params.cwds?.[0], errors: this.skillErrors, skills: this.skills }] };
+    if (method === 'thread/compact/start') return this.compactHook ? await this.compactHook(params) : {};
     if (method === 'thread/goal/get') return { goal: this.goals.get(params.threadId) || null };
     if (method === 'thread/goal/set') {
       const goal = { status: 'active', tokensUsed: 0, timeUsedSeconds: 0, ...this.goals.get(params.threadId), ...params };
@@ -1276,4 +1282,133 @@ test('nonblocking questions survive completed turns and reconnect, native resolu
   assert.deepEqual(await resolved, { id: question.id });
   assert.equal((await reconnected.rpc('bootstrap')).pendingRequests.length, 0);
   await assert.rejects(reconnected.rpc('request/respond', { requestId: question.id, result: { answers: { choice: { answers: ['B'] } } } }), { code: 'REQUEST_EXPIRED' });
+});
+
+test('native thread compaction locks the thread, forwards ContextCompaction and never starts a text turn', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const entered = deferred(), release = deferred();
+  f.backend.compactHook = async params => { entered.resolve(params); await release.promise; return {}; };
+  const compacting = client.rpc('thread/compact', { threadId: thread.id });
+  assert.deepEqual(await entered.promise, { threadId: thread.id });
+  await assert.rejects(client.rpc('thread/compact', { threadId: thread.id }), { code: 'TURN_ACTIVE' });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'wait', clientMessageId: 'while-compacting' }), { code: 'TURN_ACTIVE' });
+  assert.equal(f.backend.calls.filter(call => call.method === 'turn/start').length, 0);
+  release.resolve();
+  assert.deepEqual(await compacting, {});
+  const emit = async (method, params) => {
+    const event = client.event('codex/event');
+    f.backend.emit('notification', { method, params });
+    return await event;
+  };
+  assert.equal((await emit('turn/started', { threadId: thread.id, turn: { id: 'compact-turn', status: 'inProgress', items: [] } })).method, 'turn/started');
+  const started = await emit('item/started', { threadId: thread.id, turnId: 'compact-turn', item: { id: 'compact-item', type: 'contextCompaction', startedAtMs: 10 } });
+  assert.equal(started.params.item.type, 'contextCompaction');
+  const completed = await emit('item/completed', { threadId: thread.id, turnId: 'compact-turn', item: { id: 'compact-item', type: 'contextCompaction', completedAtMs: 20 } });
+  assert.equal(completed.params.item.type, 'contextCompaction');
+  await emit('turn/completed', { threadId: thread.id, turn: { id: 'compact-turn', status: 'completed', items: [] } });
+  const reopened = await client.rpc('thread/open', { threadId: thread.id });
+  assert.equal(reopened.meta.title, '新对话');
+  assert.equal(reopened.compacting, false);
+  assert.equal(f.backend.calls.filter(call => call.method === 'turn/start').length, 0);
+  await client.rpc('turn/send', { threadId: thread.id, text: 'after compact', clientMessageId: 'after-native-compact' });
+  const turns = f.backend.calls.filter(call => call.method === 'turn/start');
+  assert.equal(turns.length, 1);
+  assert.equal(turns[0].params.input.some(part => JSON.stringify(part).includes('/compact')), false);
+  await assert.rejects(client.rpc('thread/compact', { threadId: thread.id, text: 'extra' }), { code: 'COMPACT_ARGS_FORBIDDEN' });
+});
+
+test('compact stays locked across ambiguous timeouts and retrying errors until terminal evidence', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  f.backend.compactHook = async () => { throw Object.assign(new Error('Request timeout'), { code: 'RPC_TIMEOUT' }); };
+  await assert.rejects(client.rpc('thread/compact', { threadId: thread.id }), { code: 'RPC_TIMEOUT' });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'must wait', clientMessageId: 'after-timeout' }), { code: 'TURN_ACTIVE' });
+  const started = client.event('codex/event');
+  f.backend.emit('notification', { method: 'turn/started', params: { threadId: thread.id, turn: { id: 'timeout-compact', status: 'inProgress', items: [] } } });
+  await started;
+  const compacted = client.event('codex/event');
+  f.backend.emit('notification', { method: 'thread/compacted', params: { threadId: thread.id, turnId: 'timeout-compact' } });
+  await compacted;
+  await client.rpc('turn/send', { threadId: thread.id, text: 'legacy event released lock', clientMessageId: 'legacy-released' });
+
+  const second = (await client.rpc('thread/create', { workspaceId: 'default' })).thread;
+  f.backend.compactHook = null;
+  await client.rpc('thread/compact', { threadId: second.id });
+  assert.equal((await client.rpc('thread/open', { threadId: second.id })).compacting, true);
+  const retry = client.event('codex/event');
+  f.backend.emit('notification', { method: 'error', params: { threadId: second.id, turnId: 'retry-compact', willRetry: true, error: { message: 'temporary' } } });
+  await retry;
+  await assert.rejects(client.rpc('turn/send', { threadId: second.id, text: 'still locked', clientMessageId: 'still-locked' }), { code: 'TURN_ACTIVE' });
+  const terminal = client.event('codex/event');
+  f.backend.emit('notification', { method: 'error', params: { threadId: second.id, turnId: 'retry-compact', willRetry: false, error: { message: 'terminal' } } });
+  await terminal;
+  await client.rpc('turn/send', { threadId: second.id, text: 'terminal released lock', clientMessageId: 'terminal-released' });
+});
+
+test('slash commands cannot fall through to chat, compact failures stay explicit and active turns block compaction', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  f.backend.compactHook = async () => { throw Object.assign(new Error('Nothing to compact'), { code: 'COMPACT_EMPTY' }); };
+  await assert.rejects(client.rpc('thread/compact', { threadId: thread.id }), { code: 'COMPACT_EMPTY' });
+  assert.equal(f.backend.calls.filter(call => call.method === 'turn/start').length, 0);
+  f.backend.compactHook = null;
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: '/compact', clientMessageId: 'compact-text' }), { code: 'COMPACT_PROTOCOL_REQUIRED' });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: '/compact extra', clientMessageId: 'compact-extra' }), { code: 'COMPACT_PROTOCOL_REQUIRED' });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: '/not-a-command', clientMessageId: 'unknown-text' }), { code: 'COMMAND_NOT_SUPPORTED' });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: '/goal finish', clientMessageId: 'goal-text' }), { code: 'COMMAND_PROTOCOL_REQUIRED' });
+  assert.equal(f.backend.calls.filter(call => call.method === 'turn/start').length, 0);
+  const normal = await client.rpc('turn/send', { threadId: thread.id, text: '/tmp/notes.md', clientMessageId: 'path-text' });
+  assert.equal(f.backend.calls.filter(call => call.method === 'turn/start')[0].params.input[0].text, '/tmp/notes.md');
+  await assert.rejects(client.rpc('turn/steer', { threadId: thread.id, text: '/compact', expectedTurnId: normal.turn.id, clientMessageId: 'compact-steer' }), { code: 'COMPACT_PROTOCOL_REQUIRED' });
+  await assert.rejects(client.rpc('thread/compact', { threadId: thread.id }), { code: 'TURN_ACTIVE' });
+  assert.equal(f.backend.calls.filter(call => call.method === 'turn/steer').length, 0);
+  const chat = await client.rpc('thread/create', { kind: 'chat' });
+  await assert.rejects(client.rpc('thread/compact', { threadId: chat.thread.id }), { code: 'COMPACT_UNAVAILABLE' });
+});
+
+test('skills are listed without paths and invoked through server-resolved SkillUserInput', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const skillPath = 'C:\\private-skills\\review\\SKILL.md';
+  f.backend.skills = [
+    { name: 'review', path: skillPath, enabled: true, scope: 'user', description: 'Long review description', interface: { displayName: '代码审阅' } },
+    { name: 'disabled-skill', path: 'C:\\private-skills\\disabled\\SKILL.md', enabled: false, scope: 'user', description: 'Disabled' },
+    { name: 'review', path: 'C:\\duplicate\\SKILL.md', enabled: true, scope: 'user', description: 'Duplicate' },
+  ];
+  f.backend.skillErrors = [{ message: 'PRIVATE_SKILL_ERROR', path: 'C:\\private-skills\\broken' }];
+  const catalog = await client.rpc('skills/list', { threadId: thread.id });
+  assert.deepEqual(catalog, { skills: [{ id: 'review', name: 'review', displayName: '代码审阅', description: 'Long review description', scope: 'user' }] });
+  assert.equal(JSON.stringify(catalog).includes('private-skills'), false);
+  const configuredCwd = f.config.workspaces[0].path;
+  const alternateCwd = configuredCwd.replace(/\\/g, '/');
+  f.backend.skillCwd = process.platform === 'win32' ? alternateCwd.toUpperCase() : alternateCwd;
+  assert.deepEqual(await client.rpc('skills/list', { threadId: thread.id }), catalog);
+  f.backend.skillCwd = path.join(f.root, 'foreign-workspace');
+  await assert.rejects(client.rpc('skills/list', { threadId: thread.id }), { code: 'SKILL_CATALOG_MISMATCH' });
+  f.backend.skillCwd = null;
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: '', skillId: 'disabled-skill', clientMessageId: 'disabled-skill' }), { code: 'SKILL_UNAVAILABLE' });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: 'x', skillId: 'missing-skill', clientMessageId: 'missing-skill' }), { code: 'SKILL_UNAVAILABLE' });
+  await assert.rejects(client.rpc('turn/send', { threadId: thread.id, text: '/missing-skill', clientMessageId: 'missing-command' }), { code: 'COMMAND_NOT_SUPPORTED' });
+  const reviewTurn = await client.rpc('turn/send', { threadId: thread.id, text: 'review this', skillId: 'review', skillPath: 'C:\\evil\\SKILL.md', clientMessageId: 'review-skill' });
+  let turn = f.backend.calls.findLast(call => call.method === 'turn/start');
+  assert.deepEqual(turn.params.input, [
+    { type: 'text', text: 'review this', text_elements: [] },
+    { type: 'skill', name: 'review', path: skillPath },
+  ]);
+  await client.rpc('turn/steer', { threadId: thread.id, text: 'also check tests', skillId: 'review', expectedTurnId: reviewTurn.turn.id, clientMessageId: 'review-steer' });
+  const steer = f.backend.calls.findLast(call => call.method === 'turn/steer');
+  assert.deepEqual(steer.params.input, [
+    { type: 'text', text: 'also check tests', text_elements: [] },
+    { type: 'skill', name: 'review', path: skillPath },
+  ]);
+  const completed = client.event('codex/event');
+  f.backend.emit('notification', { method: 'turn/completed', params: { threadId: thread.id, turn: { ...reviewTurn.turn, status: 'completed', items: [] } } });
+  await completed;
+  await client.rpc('turn/send', { threadId: thread.id, text: '', skillId: 'review', clientMessageId: 'skill-only' });
+  turn = f.backend.calls.findLast(call => call.method === 'turn/start');
+  assert.deepEqual(turn.params.input, [{ type: 'skill', name: 'review', path: skillPath }]);
+  const chat = await client.rpc('thread/create', { kind: 'chat' });
+  await assert.rejects(client.rpc('skills/list', { threadId: chat.thread.id }), { code: 'SKILL_UNAVAILABLE' });
+  await assert.rejects(client.rpc('turn/send', { threadId: chat.thread.id, text: 'x', skillId: 'review', clientMessageId: 'chat-skill' }), { code: 'SKILL_UNAVAILABLE' });
 });

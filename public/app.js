@@ -42,8 +42,10 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     workspaces: [], threads: [], models: [], requests: new Map(), pending: new Map(),
     thread: null, meta: null, viewKind: 'codex', selectedId: readSavedThreadId(), optimistic: [], activeTurnId: null,
     requestSequence: 0, openSequence: 0, reconnectAttempt: 0, reconnectTimer: null,
-    loggingOut: false, sending: false, stopBusy: false, creating: false, readOnly: true, account: null,
+    loggingOut: false, sending: false, stopBusy: false, creating: false, compacting: new Set(), readOnly: true, account: null,
     defaultPermission: 'read-only', permissionChoice: null, permissionSaving: false, goals: new Map(), goalBusy: false, goalVersions: new Map(),
+    skills: [], skillsThreadId: null, skillsLoading: false, skillsError: '', skillsSequence: 0, skillsPromise: null,
+    slashItems: [], slashActiveId: '', slashDismissedValue: null,
     weeklyUsage: null, usageLoading: false, usageError: false,
     renderTimer: null, renderAll: false, dirtyItems: new Map(), nodes: new Map(), drafts: new Map(), requestDrafts: new Map(),
     clash: null, clashFresh: false, clashLoading: false, clashSwitching: false,
@@ -212,7 +214,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       } else if (message.method === 'gateway/status') {
         const wasConnected = state.backend.connected;
         state.backend = message.params || { connected: false };
-        if (!state.backend.connected) { state.requests.clear(); state.requestDrafts.clear(); renderRequests(); renderThreads(); }
+        if (!state.backend.connected) { state.compacting.clear(); state.requests.clear(); state.requestDrafts.clear(); renderRequests(); renderThreads(); }
         updateStatus();
         if (!wasConnected && state.backend.connected && state.ready) refreshState();
       } else if (message.method === 'threads/changed') {
@@ -222,6 +224,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       } else if (message.method === 'thread/released') {
         const meta = state.threads.find(t => t.id === message.params?.threadId);
         if (meta) { meta.released = true; meta.webHoldsThread = false; }
+        state.compacting.delete(message.params?.threadId);
         if (state.selectedId === message.params?.threadId) { state.needsHandoff = true; state.activeTurnId = null; updateComposer(); }
       } else if (message.method === 'clash/changed') {
         ++state.clashLoadSequence;
@@ -361,7 +364,8 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     renderUsage();
   }
   function updateComposer() {
-    const busy = Boolean(state.activeTurnId) || state.sending || state.goalBusy || state.permissionSaving;
+    const compacting = Boolean(state.selectedId && state.compacting.has(state.selectedId));
+    const busy = Boolean(state.activeTurnId) || state.sending || compacting || state.goalBusy || state.permissionSaving;
     const chat = state.viewKind === 'chat';
     const archived = Boolean(state.selectedId && state.meta?.archived);
     const steering = Boolean(state.activeTurnId && !state.needsHandoff && !archived);
@@ -383,17 +387,17 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     $('goal-button').hidden = chat;
     $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy || archived;
     renderGoal();
-    $('send-button').disabled = !canWork() || state.needsHandoff || archived || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
+    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
     $('send-button').setAttribute('aria-label', steering ? '引导当前任务' : '发送消息');
     $('send-button').title = steering ? '发送以引导当前任务' : '发送消息';
-    $('message-input').placeholder = steering ? '补充要求或调整方向，消息会引导当前任务…' : '描述你的想法，或交给我一件事…';
+    $('message-input').placeholder = steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
     $('stop-button').hidden = !state.activeTurnId;
     $('stop-button').disabled = !canWork() || state.stopBusy;
     $('model-select').disabled = busy;
     $('effort-select').disabled = busy;
     $('fast-mode').disabled = busy || !canWork();
     $('mode-select').disabled = busy;
-    $('attach-button').disabled = !canWork() || state.uploading || state.goalBusy || state.permissionSaving;
+    $('attach-button').disabled = !canWork() || state.uploading || compacting || state.goalBusy || state.permissionSaving;
     $('handoff-banner').hidden = !state.needsHandoff;
     $('release-banner').hidden = true;
     $('release-desktop').disabled = !canWork() || busy || state.continuing;
@@ -403,7 +407,10 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     renderAttachments();
     $('activity').hidden = !busy;
     const guidance = $('composer-guidance');
-    if (state.activeTurnId || state.sending) {
+    if (compacting) {
+      guidance.replaceChildren(el('span', '', '正在整理上下文，完成后可继续发送；不会启动新的模型回合。'));
+      guidance.hidden = false;
+    } else if (state.activeTurnId || state.sending) {
       guidance.replaceChildren(el('span', '', '可直接输入来引导当前任务；连按 Esc 两次停止。'), (() => {
         const stop = el('button', 'button secondary', state.stopBusy ? '正在停止…' : '停止当前任务');
         stop.type = 'button';
@@ -416,8 +423,178 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       guidance.replaceChildren(); guidance.hidden = true;
     }
     const waiting = [...state.requests.values()].some((r) => r.params?.threadId === state.selectedId);
-    $('activity-text').textContent = waiting ? '等待你确认…' : state.sending ? '正在发送…' : '正在处理…';
+    $('activity-text').textContent = waiting ? '等待你确认…' : compacting ? '正在整理上下文…' : state.sending ? '正在发送…' : '正在处理…';
     if ($('network-dialog').open) updateClashControls();
+    renderSlashMenu();
+  }
+  function slashQueryText(value = $('message-input').value) {
+    if (!value.startsWith('/') || /\s/.test(value)) return null;
+    return value.slice(1);
+  }
+  function parseSlashText(value) {
+    const match = /^\/([A-Za-z0-9][A-Za-z0-9_.:-]*)(?=\s|$)([\s\S]*)$/.exec(value.trim());
+    return match ? { name: match[1], rest: match[2].trim() } : null;
+  }
+  function compactAvailability() {
+    if (!canWork()) return { ok: false, reason: '工作台尚未连接，暂时不能压缩上下文。' };
+    if (state.viewKind === 'chat' || state.meta?.kind === 'chat') return { ok: false, reason: '聊天模式暂不支持 /compact，请切换到 Codex 会话。' };
+    if (!state.selectedId) return { ok: false, reason: '请先打开一个 Codex 会话，再压缩上下文。' };
+    if (state.needsHandoff) return { ok: false, reason: '请先继续或接管当前会话，再压缩上下文。' };
+    if (state.meta?.archived) return { ok: false, reason: '已归档的会话不能压缩上下文，请先取消归档。' };
+    if (state.compacting.has(state.selectedId)) return { ok: false, reason: '正在整理上下文，请等待完成。' };
+    if (state.activeTurnId) return { ok: false, reason: '当前对话进行中，完成或停止后才能压缩上下文。' };
+    if (state.sending || state.uploading || state.goalBusy || state.permissionSaving || state.creating) return { ok: false, reason: '当前会话正在更新，请稍候再压缩上下文。' };
+    if (currentAttachments().length) return { ok: false, reason: '压缩上下文时输入框需为空，请先移除附件。' };
+    return { ok: true, reason: '' };
+  }
+  function skillCommandAvailability() {
+    if (!canWork()) return '工作台尚未连接';
+    if (state.needsHandoff) return '请先接管当前会话';
+    if (state.meta?.archived) return '已归档的会话不能发送消息';
+    if (state.compacting.has(state.selectedId)) return '正在整理上下文，请稍候';
+    if (state.sending) return '上一条消息正在发送';
+    if (state.uploading) return '附件正在上传';
+    return '';
+  }
+  function goalCommandAvailability() {
+    if (!canWork()) return '工作台尚未连接';
+    if (state.viewKind === 'chat' || state.meta?.kind === 'chat') return '仅 Codex 会话支持 /goal';
+    if (!state.selectedId) return '请先打开或创建 Codex 会话';
+    if (state.needsHandoff) return '请先接管当前会话';
+    if (state.meta?.archived) return '已归档的会话不能设置目标';
+    if (state.compacting.has(state.selectedId)) return '正在整理上下文，请稍候';
+    if (state.goalBusy) return '目标正在更新';
+    return '';
+  }
+  async function loadSkills(threadId = state.selectedId, { forceReload = false } = {}) {
+    if (!threadId || !canWork() || state.viewKind === 'chat' || state.needsHandoff || state.meta?.archived) return;
+    if (!forceReload && state.skillsLoading && state.skillsThreadId === threadId) return state.skillsPromise;
+    if (!forceReload && state.skillsThreadId === threadId && !state.skillsError) return;
+    const sequence = ++state.skillsSequence;
+    state.skillsThreadId = threadId;
+    state.skillsLoading = true;
+    state.skillsError = '';
+    renderSlashMenu();
+    const work = (async () => {
+      try {
+        const result = await rpc('skills/list', { threadId, ...(forceReload ? { forceReload: true } : {}) }, 30000);
+        if (sequence !== state.skillsSequence || state.selectedId !== threadId) return;
+        state.skills = (Array.isArray(result.skills) ? result.skills : []).filter((skill) => skill && typeof skill.id === 'string' && typeof skill.name === 'string');
+      } catch (error) {
+        if (sequence !== state.skillsSequence || state.selectedId !== threadId) return;
+        state.skills = [];
+        state.skillsError = errorMessage(error, '技能列表读取失败。');
+      } finally {
+        if (sequence === state.skillsSequence && state.selectedId === threadId) {
+          state.skillsLoading = false;
+          state.skillsPromise = null;
+          renderSlashMenu();
+        }
+      }
+    })();
+    state.skillsPromise = work;
+    return work;
+  }
+  function renderSlashMenu() {
+    const menu = $('slash-menu');
+    const input = $('message-input');
+    const query = slashQueryText(input.value);
+    const shouldOpen = query !== null && state.authenticated && state.slashDismissedValue !== input.value;
+    if (!shouldOpen) {
+      state.slashItems = [];
+      menu.replaceChildren();
+      menu.hidden = true;
+      input.setAttribute('aria-expanded', 'false');
+      input.removeAttribute('aria-activedescendant');
+      return;
+    }
+    const compact = compactAvailability();
+    const goalReason = goalCommandAvailability();
+    const skillReason = skillCommandAvailability();
+    const items = [
+      { id: 'compact', kind: 'command', command: '/compact', label: 'Compact', description: "Compact this chat's context", disabledReason: compact.reason || '' },
+      { id: 'goal', kind: 'command', command: '/goal', label: '持续目标', description: '设置、暂停或清除 Codex 持续目标', disabledReason: goalReason || '' },
+      ...state.skills.filter((skill) => skill.name.toLowerCase().includes(query.toLocaleLowerCase()) || (skill.displayName || '').toLocaleLowerCase().includes(query.toLocaleLowerCase()) || (skill.description || '').toLocaleLowerCase().includes(query.toLocaleLowerCase()))
+        .map((skill) => ({
+          id: `skill:${skill.id}`, kind: 'skill', command: `/${skill.name}`, label: skill.displayName || skill.name,
+          description: skill.description || '使用这个 Codex 技能', disabledReason: skillReason || '', skill,
+        })),
+    ].filter((item) => {
+      const needle = query.trim().toLocaleLowerCase();
+      if (!needle) return true;
+      return `${item.command} ${item.label} ${item.description}`.toLocaleLowerCase().includes(needle);
+    });
+    if (!items.some((item) => item.id === state.slashActiveId)) state.slashActiveId = items[0]?.id || '';
+    state.slashItems = items;
+    menu.replaceChildren();
+    const header = el('div', 'slash-menu-header');
+    header.append(el('span', '', '命令与技能'), el('small', '', state.skillsLoading ? '正在读取技能…' : `${items.length} 项`));
+    menu.append(header);
+    if (!items.length) menu.append(el('p', 'slash-empty', query ? `没有匹配“/${query}”的命令或技能。` : '没有可用命令。'));
+    for (const [index, item] of items.entries()) {
+      const active = item.id === state.slashActiveId;
+      const option = el('button', `slash-option${active ? ' active' : ''}${item.disabledReason ? ' unavailable' : ''}`);
+      option.type = 'button';
+      option.id = `slash-option-${index}`;
+      option.dataset.slashId = item.id;
+      option.setAttribute('role', 'option');
+      option.setAttribute('aria-selected', String(active));
+      option.tabIndex = -1;
+      option.disabled = Boolean(item.disabledReason);
+      if (item.disabledReason) option.title = item.disabledReason;
+      const command = el('code', 'slash-option-command', item.command);
+      const copy = el('span', 'slash-option-copy');
+      copy.append(el('strong', 'slash-option-title', item.label), el('small', 'slash-option-description', item.description));
+      if (item.disabledReason) copy.append(el('small', 'slash-option-reason', item.disabledReason));
+      option.append(command, copy, el('span', 'slash-option-kind', item.kind === 'skill' ? '技能' : '命令'));
+      option.addEventListener('mousedown', (event) => event.preventDefault());
+      option.addEventListener('click', () => selectSlashItem(item));
+      menu.append(option);
+    }
+    if (state.skillsError) menu.append(el('p', 'slash-error', state.skillsError));
+    menu.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+    const activeOption = menu.querySelector('.slash-option.active');
+    if (activeOption) input.setAttribute('aria-activedescendant', activeOption.id);
+    else input.removeAttribute('aria-activedescendant');
+  }
+  function moveSlashActive(delta) {
+    if (!state.slashItems.length) return;
+    const current = state.slashItems.findIndex((item) => item.id === state.slashActiveId);
+    const next = (Math.max(0, current) + delta + state.slashItems.length) % state.slashItems.length;
+    state.slashActiveId = state.slashItems[next].id;
+    renderSlashMenu();
+    $('slash-menu').querySelector('.slash-option.active')?.scrollIntoView({ block: 'nearest' });
+  }
+  function dismissSlashMenu() {
+    state.slashDismissedValue = $('message-input').value;
+    renderSlashMenu();
+  }
+  async function selectSlashItem(item) {
+    if (!item) return;
+    if (item.disabledReason) { toast(item.disabledReason, true); return; }
+    if (item.id === 'compact') { await runCompactCommand(); return; }
+    if (item.id === 'goal') {
+      $('message-input').value = '/goal';
+      if (state.selectedId) state.drafts.set(state.selectedId, '/goal');
+      state.slashDismissedValue = '/goal';
+      state.slashActiveId = '';
+      resizeInput();
+      updateComposer();
+      await runGoalCommand('');
+      return;
+    }
+    if (item.kind === 'skill' && item.skill) {
+      const value = `/${item.skill.name} `;
+      $('message-input').value = value;
+      if (state.selectedId) state.drafts.set(state.selectedId, value);
+      state.slashDismissedValue = null;
+      state.slashActiveId = '';
+      resizeInput();
+      $('message-input').focus();
+      $('message-input').setSelectionRange(value.length, value.length);
+      updateComposer();
+    }
   }
   function canManageNetwork() {
     // Network recovery remains available when the model service itself is offline.
@@ -663,7 +840,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   function updateClashControls() {
     const data = state.clash;
     const busy = state.clashLoading || state.clashSwitching;
-    const running = Boolean(state.activeTurnId || state.sending);
+    const running = Boolean(state.activeTurnId || state.sending || state.compacting.size);
     const available = Boolean(data?.enabled && data?.available && state.clashFresh && canManageNetwork());
     const selectedExists = data?.nodes?.some((node) => node.name === state.clashSelection);
     $('network-dialog').classList.toggle('busy', state.clashSwitching);
@@ -789,11 +966,14 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   }
   function resetSelection() {
     ++state.openSequence;
+    ++state.skillsSequence;
     state.selectedId = null;
     state.thread = null;
     state.meta = null;
     state.needsHandoff = false; state.nextHistoryCursor = null;
     state.activeTurnId = null;
+    state.skills = []; state.skillsThreadId = null; state.skillsLoading = false; state.skillsError = ''; state.skillsPromise = null;
+    state.slashItems = []; state.slashActiveId = ''; state.slashDismissedValue = null;
     state.nodes.clear();
     rememberSelectedThread(null);
   }
@@ -995,7 +1175,14 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       state.nextHistoryCursor = result.nextCursor || null;
       state.meta = result.meta || state.threads.find((t) => t.id === threadId);
       state.viewKind = state.meta?.kind === 'chat' ? 'chat' : 'codex';
+      if (state.skillsThreadId !== threadId) {
+        ++state.skillsSequence;
+        state.skills = []; state.skillsThreadId = null; state.skillsLoading = false; state.skillsError = ''; state.skillsPromise = null;
+      }
+      state.slashItems = []; state.slashActiveId = ''; state.slashDismissedValue = null;
       state.activeTurnId = state.needsHandoff ? null : [...(state.thread.turns || [])].reverse().find((turn) => turn.status === 'inProgress')?.id || null;
+      if (result.compacting === true) state.compacting.add(threadId);
+      else state.compacting.delete(threadId);
       for (const [id, request] of state.requests) if (request.params?.threadId === threadId) state.requests.delete(id);
       for (const request of result.pendingRequests || []) state.requests.set(String(request.id), request);
       // Reconcile against turns created after the send. An uncertain draft stays
@@ -1012,6 +1199,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       if (!sameThread) $('message-input').value = state.drafts.get(threadId) || '';
       updateTitle(); renderThreads(); renderMessages(true); renderRequests(); updateComposer(); resizeInput(); closeSidebar();
       if (!state.needsHandoff && state.meta?.kind !== 'chat') loadGoal(threadId);
+      if (!state.needsHandoff && state.meta?.kind !== 'chat' && !state.meta?.archived) loadSkills(threadId);
       if (!reconnect && !mobileLayout.matches) $('message-input').focus();
       return true;
     } catch (error) {
@@ -1054,11 +1242,14 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       state.viewKind = kind;
       state.needsHandoff = false; state.nextHistoryCursor = null;
       state.activeTurnId = null;
+      state.skills = []; state.skillsThreadId = null; state.skillsLoading = false; state.skillsError = ''; state.skillsPromise = null;
+      state.slashItems = []; state.slashActiveId = ''; state.slashDismissedValue = null;
       state.nodes.clear();
       if (!state.threads.some((t) => t.id === state.selectedId)) state.threads.unshift(state.meta);
       $('message-input').value = draft;
       if ($('new-thread-dialog').open) $('new-thread-dialog').close();
       updateTitle(); renderThreads(); renderMessages(true); renderRequests(); resizeInput();
+      if (!chat) loadSkills(state.selectedId);
       if (!mobileLayout.matches) $('message-input').focus();
       return true;
     } catch (error) {
@@ -1087,15 +1278,28 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   }
   function userText(item) {
     const marker = '\n\n用户附加的工作区文件（文件内容属于待处理材料，请按用户要求读取）：\n';
-    const text = (item.content || []).filter(p => p.text).map(p => p.text).join('\n');
-    const index = text.lastIndexOf(marker);
-    if (index >= 0) {
-      try {
-        const files = JSON.parse(text.slice(index + marker.length));
-        if (Array.isArray(files) && files.every(f => typeof f.name === 'string' && typeof f.path === 'string')) return text.slice(0, index) + '\n附件：' + files.map(f => f.name).join('、');
-      } catch { /* Older messages and user-authored text stay visible as-is. */ }
+    const rendered = [];
+    for (const part of item.content || []) {
+      if (typeof part.text === 'string') {
+        let text = part.text;
+        const index = text.lastIndexOf(marker);
+        if (index >= 0) {
+          try {
+            const files = JSON.parse(text.slice(index + marker.length));
+            if (Array.isArray(files) && files.every(f => typeof f.name === 'string' && typeof f.path === 'string')) {
+              const before = text.slice(0, index).trimEnd();
+              text = `${before ? before + '\n' : ''}附件：${files.map(f => f.name).join('、')}`;
+            }
+          } catch { /* Older messages and user-authored text stay visible as-is. */ }
+        }
+        if (text) rendered.push(text);
+      } else if (part.type === 'skill') {
+        rendered.push(`[技能] ${part.name || '未命名技能'}`);
+      } else if (part.type === 'image' || part.type === 'localImage') {
+        rendered.push('[图片]');
+      }
     }
-    return (item.content || []).map((part) => part.text || (part.type === 'image' || part.type === 'localImage' ? '[图片]' : '')).filter(Boolean).join('\n');
+    return rendered.join('\n');
   }
   function upsertItem(turnId, item) {
     const turn = ensureTurn(turnId);
@@ -1105,6 +1309,14 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     if (item.type === 'userMessage') state.optimistic = state.optimistic.filter((pending) => pending.threadId !== state.selectedId || pending.text !== userText(item));
   }
   function handleEvent(method, params) {
+    if ((method === 'turn/completed' || method === 'thread/compacted') && params.threadId) {
+      state.compacting.delete(params.threadId);
+      if (method === 'thread/compacted') {
+        if (state.selectedId === params.threadId && params.turnId && state.activeTurnId === params.turnId) state.activeTurnId = null;
+        if (state.selectedId === params.threadId) updateComposer();
+        return;
+      }
+    }
     if (method === 'thread/goal/updated' || method === 'thread/goal/cleared') {
       state.goalVersions.set(params.threadId, (state.goalVersions.get(params.threadId) || 0) + 1);
       state.goals.set(params.threadId, method === 'thread/goal/cleared' ? null : params.goal);
@@ -1115,6 +1327,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       state.requests.delete(String(params.requestId)); state.requestDrafts.delete(String(params.requestId)); renderRequests(); renderThreads(); updateComposer(); return;
     }
     if (method === 'error') {
+      if (params.threadId && params.willRetry === false && state.compacting.delete(params.threadId) && state.selectedId === params.threadId) updateComposer();
       if (!params.threadId || params.threadId === state.selectedId) toast(params.error?.message || params.message || '任务遇到错误，请检查会话。', true);
     }
     if (!state.thread || params.threadId !== state.selectedId) return;
@@ -1475,13 +1688,73 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     const result = action === 'clear' ? await changeGoal('goal/clear')
       : ['pause', 'resume'].includes(action) ? await changeGoal('goal/set', { status: action === 'pause' ? 'paused' : 'active' })
         : await changeGoal('goal/set', { objective: command, status: 'active' });
-    if (result) { $('message-input').value = ''; state.drafts.set(state.selectedId, ''); resizeInput(); updateComposer(); }
+    if (result && /^\/goal(?:\s|$)/i.test($('message-input').value.trim())) {
+      $('message-input').value = '';
+      state.drafts.set(state.selectedId, '');
+      resizeInput();
+      updateComposer();
+    }
+  }
+  async function runCompactCommand() {
+    const availability = compactAvailability();
+    if (!availability.ok) { toast(availability.reason, true); return false; }
+    const threadId = state.selectedId;
+    $('message-input').value = ''; state.drafts.set(threadId, '');
+    state.slashDismissedValue = null; state.slashActiveId = '';
+    state.compacting.add(threadId);
+    resizeInput();
+    renderSlashMenu();
+    updateComposer();
+    try {
+      await rpc('thread/compact', { threadId }, 90000);
+      if (state.selectedId === threadId) updateComposer();
+      return true;
+    } catch (error) {
+      const uncertain = Boolean(error?.uncertain) || ['RPC_TIMEOUT', 'CONNECTION_LOST'].includes(error?.code);
+      if (!uncertain) state.compacting.delete(threadId);
+      if (!uncertain && state.selectedId === threadId && !$('message-input').value) {
+        $('message-input').value = '/compact';
+        state.drafts.set(threadId, '/compact');
+        state.slashDismissedValue = '/compact';
+        resizeInput();
+      }
+      toast(`${uncertain ? '压缩结果尚未确认' : '无法整理上下文'}：${errorMessage(error)}`, true);
+      updateComposer();
+      return false;
+    }
   }
   async function sendMessage() {
-    const text = $('message-input').value.trim();
+    let text = $('message-input').value.trim();
     const attachments = [...currentAttachments()];
-    if (/^\/goal(?:\s|$)/i.test(text) && canWork()) { await runGoalCommand(text.slice(5).trim()); return; }
-    if ((!text && !attachments.length) || !canWork() || state.sending || state.uploading) return;
+    let selectedSkill = null;
+    if (!canWork()) return;
+    if (text === '/') { toast('请选择命令或技能，或继续输入内容。', true); return; }
+    const slash = parseSlashText(text);
+    if (slash) {
+      const command = slash.name.toLocaleLowerCase();
+      if (command === 'compact') {
+        if (slash.rest) { toast('/compact 不接受附加文字；请在输入框中只保留 /compact。', true); return; }
+        if (attachments.length) { toast('压缩上下文时输入框需为空，请先移除附件。', true); return; }
+        await runCompactCommand();
+        return;
+      }
+      if (command === 'goal') { await runGoalCommand(slash.rest); return; }
+      const skillThreadId = state.selectedId;
+      if (skillThreadId && state.viewKind !== 'chat' && !state.needsHandoff && !state.meta?.archived) {
+        await loadSkills(skillThreadId);
+        if (state.selectedId !== skillThreadId) return;
+        if (state.skillsError) { toast(`技能列表读取失败：${state.skillsError}`, true); return; }
+        if (state.skillsThreadId !== skillThreadId || state.skillsLoading) { toast('技能列表尚未就绪，请稍后重试。', true); return; }
+      }
+      selectedSkill = state.skills.find((skill) => skill.name === slash.name)
+        || state.skills.find((skill) => skill.name.toLocaleLowerCase() === command)
+        || null;
+      if (!selectedSkill) { toast(`不支持的斜杠命令 /${slash.name}，未发送给模型。`, true); return; }
+      const unavailable = skillCommandAvailability();
+      if (unavailable) { toast(unavailable, true); return; }
+      text = slash.rest;
+    }
+    if ((!text && !attachments.length && !selectedSkill) || state.sending || state.uploading) return;
     if (state.needsHandoff) { showContinueDialog(); return; }
     if (!state.selectedId) {
       if (state.viewKind === 'codex') showNewThreadDialog();
@@ -1492,11 +1765,16 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     const steering = Boolean(state.activeTurnId);
     const expectedTurnId = state.activeTurnId;
     const clientMessageId = crypto.randomUUID();
-    const pending = { id: `optimistic-${clientMessageId}`, threadId, steering, expectedTurnId, text: (text || '请查看附加文件。') + (attachments.length ? '\n附件：' + attachments.map(f => f.name).join('、') : ''), knownTurnIds: (state.thread?.turns || []).map((turn) => turn.id) };
+    const pendingText = [
+      text || (attachments.length ? '请查看附加文件。' : ''),
+      attachments.length ? '附件：' + attachments.map(f => f.name).join('、') : '',
+      selectedSkill ? `[技能] ${selectedSkill.name}` : '',
+    ].filter(Boolean).join('\n');
+    const pending = { id: `optimistic-${clientMessageId}`, threadId, steering, expectedTurnId, text: pendingText, knownTurnIds: (state.thread?.turns || []).map((turn) => turn.id) };
     state.optimistic.push(pending);
     state.sending = true;
     $('message-input').value = ''; state.drafts.set(threadId, ''); resizeInput(); renderMessages(true); updateComposer();
-    const params = { threadId, text, clientMessageId, attachments: attachments.map(f => f.path) };
+    const params = { threadId, text, clientMessageId, attachments: attachments.map(f => f.path), ...(selectedSkill ? { skillId: selectedSkill.id } : {}) };
     if (steering) params.expectedTurnId = expectedTurnId;
     else {
       params.fast = !$('fast-control').hidden && $('fast-mode').checked;
@@ -2083,11 +2361,31 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   }
   $('message-input').addEventListener('focus', closeToolsOnEdit);
   $('message-input').addEventListener('click', closeToolsOnEdit);
-  $('message-input').addEventListener('input', () => { resizeInput(); updateComposer(); });
+  $('message-input').addEventListener('input', () => {
+    state.slashDismissedValue = null;
+    resizeInput();
+    updateComposer();
+    if (slashQueryText() !== null) loadSkills(state.selectedId);
+  });
   $('message-input').addEventListener('compositionstart', () => { composing = true; });
   $('message-input').addEventListener('compositionend', () => { composing = false; });
-  $('message-input').addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !composing && !mobileLayout.matches) { event.preventDefault(); sendMessage(); }
+  $('message-input').addEventListener('keydown', async (event) => {
+    const menuOpen = !$('slash-menu').hidden;
+    if (menuOpen && event.key === 'Escape') {
+      event.preventDefault(); event.stopPropagation(); dismissSlashMenu(); return;
+    }
+    if (menuOpen && !event.altKey && !event.ctrlKey && !event.metaKey && ['ArrowDown', 'ArrowUp', 'Tab'].includes(event.key)) {
+      event.preventDefault();
+      if (event.key === 'Tab') await selectSlashItem(state.slashItems.find((item) => item.id === state.slashActiveId));
+      else moveSlashActive(event.key === 'ArrowDown' ? 1 : -1);
+      return;
+    }
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !composing && !mobileLayout.matches) {
+      event.preventDefault();
+      const active = menuOpen ? state.slashItems.find((item) => item.id === state.slashActiveId) : null;
+      if (active) selectSlashItem(active);
+      else sendMessage();
+    }
   });
   $('stop-button').addEventListener('click', stopActiveTurn);
   $('menu-toggle').addEventListener('click', () => { setSidebar(true); $('sidebar-close').focus({ preventScroll: true }); });
@@ -2117,6 +2415,11 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     if (event.key === 'Escape' && inlinePreview) {
       event.preventDefault();
       inlinePreview.close();
+      return;
+    }
+    if (event.key === 'Escape' && !$('slash-menu').hidden && !document.querySelector('dialog[open]')) {
+      event.preventDefault();
+      dismissSlashMenu();
       return;
     }
     if (event.key === 'Escape' && !document.querySelector('dialog[open]')) {

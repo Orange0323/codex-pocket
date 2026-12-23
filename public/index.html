@@ -11,8 +11,8 @@
   <title>Pocket · 你的远程工作台</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/pocket-icon-180.png">
-  <link rel="stylesheet" href="/styles.css?v=chatgpt-light-20261223-3">
-  <script src="/app.js?v=chatgpt-parity-20261223-4" type="module"></script>
+  <link rel="stylesheet" href="/styles.css?v=chatgpt-light-20261223-5">
+  <script src="/app.js?v=chatgpt-parity-20261223-6" type="module"></script>
 </head>
 <body>
   <section id="login-view" class="login-view" hidden>
@@ -72,7 +72,8 @@
           <span id="upload-status" class="upload-status" role="status"></span>
           <input id="file-input" type="file" multiple hidden>
           <label for="message-input" class="sr-only">发送消息</label>
-          <textarea id="message-input" rows="1" placeholder="描述你的想法，或交给我一件事…" maxlength="64000"></textarea>
+          <div id="slash-menu" class="slash-menu" role="listbox" aria-label="斜杠命令与技能" hidden></div>
+          <textarea id="message-input" rows="1" placeholder="描述你的想法，或交给我一件事…（输入 / 查看命令与技能）" maxlength="64000" aria-autocomplete="list" aria-controls="slash-menu" aria-expanded="false"></textarea>
           <div class="composer-toolbar">
             <button id="composer-tools-toggle" class="icon-button mobile-menu" type="button" aria-label="附件与工作模式" aria-expanded="false" aria-controls="composer-tools"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>
             <div class="model-controls">

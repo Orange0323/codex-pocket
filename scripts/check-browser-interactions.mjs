@@ -45,6 +45,11 @@ function contrastAuditInPage() {
 }
 class Backend extends EventEmitter {
   connected = true; calls = []; answers = []; goal = null; desktopThread = null;
+  compactError = '';
+  skills = [
+    { name: 'summarize', path: 'C:\\fixture-skills\\summarize\\SKILL.md', enabled: true, scope: 'user', description: '整理并提炼资料', interface: { displayName: '资料整理' } },
+    { name: 'disabled-skill', path: 'C:\\fixture-skills\\disabled\\SKILL.md', enabled: false, scope: 'user', description: '不应出现' },
+  ];
   rateLimits = { rateLimits: { limitId: 'codex', primary: { windowDurationMins: 300, usedPercent: 35, resetsAt: 1893456000 }, secondary: { windowDurationMins: 10080, usedPercent: 55, resetsAt: 1896048000 } } };
   thread = { id: 'browser-fixture', turns: [] };
   async request(method, params) {
@@ -64,7 +69,17 @@ class Backend extends EventEmitter {
     if (method === 'thread/goal/get') return { goal: this.goal };
     if (method === 'thread/goal/set') { this.goal = { ...this.goal, ...params, status: params.status || 'active', tokensUsed: 0, timeUsedSeconds: 0 }; return { goal: this.goal }; }
     if (method === 'thread/goal/clear') { this.goal = null; return {}; }
-    if (method === 'turn/start') return { turn: { id: 'test-turn', status: 'completed', items: [] } };
+    if (method === 'skills/list') return { data: [{ cwd: params.cwds?.[0], errors: [], skills: this.skills }] };
+    if (method === 'thread/compact/start') {
+      if (this.compactError) throw Object.assign(new Error(this.compactError), { code: 'COMPACT_EMPTY' });
+      return {};
+    }
+    if (method === 'turn/start') {
+      const content = (params.input || []).map((part) => part.type === 'text'
+        ? { type: 'text', text: part.text }
+        : part.type === 'skill' ? { type: 'skill', name: part.name, path: part.path } : part);
+      return { turn: { id: 'test-turn', status: 'completed', items: [{ id: 'test-user-message', type: 'userMessage', content }] } };
+    }
     if (method === 'turn/steer') return { turnId: params.expectedTurnId };
     if (method === 'turn/interrupt') {
       if (params.threadId === 'desktop-1' && this.desktopThread) this.desktopThread.status = { type: 'idle' };
@@ -273,7 +288,103 @@ try {
   await until(() => evaluate(`!document.getElementById('send-button').disabled`));
   await click('#send-button'); await until(() => backend.goal?.objective === '通过命令设置目标');
   assert.equal(backend.calls.filter(c => c.method === 'turn/start').length, 0);
+  await until(() => evaluate(`document.getElementById('message-input').value === ''`));
   console.log(JSON.stringify({ phase: 'permissions-and-goals', mobile, fullAccessApplied: true, duplicateTurns: 0 }));
+  const setComposer = async value => evaluate(`(()=>{const e=document.getElementById('message-input');e.focus();e.value=${JSON.stringify(value)};e.setSelectionRange(e.value.length,e.value.length);e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  const pressKey = async key => {
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key });
+  };
+  const turnStartsBeforeCommands = backend.calls.filter(call => call.method === 'turn/start').length;
+  await setComposer('/');
+  await until(() => evaluate(`!document.getElementById('slash-menu').hidden && !!document.querySelector('[data-slash-id="skill:summarize"]')`));
+  const palette = await evaluate(`Array.from(document.querySelectorAll('#slash-menu .slash-option')).map(option=>({id:option.dataset.slashId,text:option.textContent,disabled:option.disabled}))`);
+  assert.ok(
+    palette.some(item => item.id === 'compact' && item.text.includes('Compact') && item.text.includes("Compact this chat's context") && !item.disabled),
+    JSON.stringify(palette),
+  );
+  assert.ok(palette.some(item => item.id === 'goal'));
+  assert.ok(palette.some(item => item.id === 'skill:summarize' && item.text.includes('资料整理')));
+  assert.equal(palette.some(item => item.id === 'skill:disabled-skill'), false);
+  assert.equal(palette.some(item => item.text.includes('fixture-skills')), false);
+  await assertReadable('slash command palette');
+  await pressKey('ArrowDown');
+  assert.equal(await evaluate(`document.querySelector('#slash-menu .slash-option.active')?.dataset.slashId`), 'goal');
+  await pressKey('ArrowUp');
+  assert.equal(await evaluate(`document.querySelector('#slash-menu .slash-option.active')?.dataset.slashId`), 'compact');
+  await pressKey('Escape');
+  assert.equal(await evaluate(`document.getElementById('slash-menu').hidden`), true);
+  if (!mobile) {
+    await setComposer('/sum');
+    await until(() => evaluate(`!document.getElementById('slash-menu').hidden && document.querySelectorAll('#slash-menu .slash-option').length===1`));
+    await pressKey('Enter');
+    await until(() => evaluate(`document.getElementById('message-input').value==='/summarize '`));
+    assert.equal(await evaluate(`document.getElementById('slash-menu').hidden`), true);
+  }
+  await setComposer('/sum');
+  await until(() => evaluate(`!document.getElementById('slash-menu').hidden && document.querySelectorAll('#slash-menu .slash-option').length===1`));
+  await pressKey('Tab');
+  await until(() => evaluate(`document.getElementById('message-input').value==='/summarize '`));
+  assert.equal(await evaluate(`document.getElementById('slash-menu').hidden`), true);
+  await setComposer('/sum');
+  await until(() => evaluate(`!!document.querySelector('[data-slash-id="skill:summarize"]')`));
+  await click('[data-slash-id="skill:summarize"]');
+  await until(() => evaluate(`document.getElementById('message-input').value==='/summarize '`));
+  await setComposer('/summarize 请只总结三点');
+  await click('#send-button');
+  await until(() => backend.calls.filter(call => call.method === 'turn/start').length === turnStartsBeforeCommands + 1);
+  const skillTurn = backend.calls.filter(call => call.method === 'turn/start').at(-1);
+  assert.equal(skillTurn.params.input[0].text, '请只总结三点');
+  assert.equal(skillTurn.params.input[0].text.includes('/summarize'), false);
+  assert.deepEqual(skillTurn.params.input[1], { type: 'skill', name: 'summarize', path: 'C:\\fixture-skills\\summarize\\SKILL.md' });
+  await until(() => evaluate(`Array.from(document.querySelectorAll('#message-list .message.user .message-body')).some(e=>e.textContent.includes('[技能] summarize'))`));
+  assert.equal(await evaluate(`document.querySelector('#message-list .message.user:last-of-type .message-body')?.textContent.includes('/summarize')`), false);
+  console.log(JSON.stringify({ phase: 'slash-skills', mobile, filtered: true, keyboard: true, click: true, structuredSkill: true }));
+
+  await setComposer('/');
+  await until(() => evaluate(`!document.getElementById('slash-menu').hidden && !document.querySelector('[data-slash-id="compact"]')?.disabled`));
+  const compactCallsBefore = backend.calls.filter(call => call.method === 'thread/compact/start').length;
+  await click('[data-slash-id="compact"]');
+  await until(() => backend.calls.filter(call => call.method === 'thread/compact/start').length === compactCallsBefore + 1);
+  assert.deepEqual(backend.calls.filter(call => call.method === 'thread/compact/start').at(-1).params, { threadId: backend.thread.id });
+  assert.equal(await evaluate(`document.getElementById('message-input').value`), '');
+  assert.equal(backend.calls.filter(call => call.method === 'turn/start').length, turnStartsBeforeCommands + 1);
+  await until(() => evaluate(`!document.getElementById('composer-guidance').hidden && document.getElementById('composer-guidance').textContent.includes('正在整理上下文')`));
+  await setComposer('/compact');
+  await until(() => evaluate(`!document.getElementById('slash-menu').hidden`));
+  const pendingCompact = await evaluate(`(()=>{const option=document.querySelector('[data-slash-id="compact"]');return {disabled:option.disabled,text:option.textContent};})()`);
+  assert.equal(pendingCompact.disabled, true);
+  assert.match(pendingCompact.text, /正在整理上下文/);
+  await setComposer('');
+  const compactTurn = { id: 'browser-compact-turn', status: 'inProgress', items: [] };
+  backend.emit('notification', { method: 'turn/started', params: { threadId: backend.thread.id, turn: compactTurn } });
+  backend.emit('notification', { method: 'item/started', params: { threadId: backend.thread.id, turnId: compactTurn.id, item: { id: 'browser-compaction', type: 'contextCompaction', startedAtMs: 1 } } });
+  backend.emit('notification', { method: 'item/completed', params: { threadId: backend.thread.id, turnId: compactTurn.id, item: { id: 'browser-compaction', type: 'contextCompaction', completedAtMs: 2 } } });
+  backend.emit('notification', { method: 'turn/completed', params: { threadId: backend.thread.id, turn: { ...compactTurn, status: 'completed', items: [] } } });
+  await until(() => evaluate(`Array.from(document.querySelectorAll('#message-list .tool-item summary')).some(e=>e.textContent.includes('整理上下文'))`));
+  await until(() => evaluate(`document.getElementById('activity').hidden`));
+  assert.equal(await evaluate(`Array.from(document.querySelectorAll('#message-list .message.user .message-body')).some(e=>e.textContent.trim()==='/compact')`), false);
+
+  backend.compactError = 'Nothing to compact';
+  const compactFailuresBefore = backend.calls.filter(call => call.method === 'thread/compact/start').length;
+  await setComposer('/compact');
+  await click('#send-button');
+  await until(() => backend.calls.filter(call => call.method === 'thread/compact/start').length === compactFailuresBefore + 1);
+  await until(() => evaluate(`!document.getElementById('toast').hidden && document.getElementById('toast').textContent.includes('无法整理上下文')`));
+  assert.match(await evaluate(`document.getElementById('toast').textContent`), /Nothing to compact/);
+  assert.equal(await evaluate(`document.getElementById('message-input').value`), '/compact');
+  assert.equal(backend.calls.filter(call => call.method === 'turn/start').length, turnStartsBeforeCommands + 1);
+  backend.compactError = '';
+  await setComposer('/compact extra');
+  await click('#send-button');
+  await until(() => evaluate(`document.getElementById('toast').textContent.includes('不接受附加文字')`));
+  await setComposer('/not-a-command');
+  await click('#send-button');
+  await until(() => evaluate(`document.getElementById('toast').textContent.includes('不支持的斜杠命令')`));
+  assert.equal(backend.calls.filter(call => call.method === 'thread/compact/start').length, compactFailuresBefore + 1);
+  assert.equal(backend.calls.filter(call => call.method === 'turn/start').length, turnStartsBeforeCommands + 1);
+  await setComposer('');
+  console.log(JSON.stringify({ phase: 'native-compact-command', mobile, protocolCalls: 1, fallbackTurns: 0, contextCompactionShown: true, errorsExplicit: true }));
   await evaluate(`document.getElementById('guide-button').click()`);
   await until(() => evaluate(`document.getElementById('guide-dialog').open`));
   await assertReadable('guide dialog');
@@ -346,6 +457,12 @@ try {
   const activeTurn = { id: 'browser-steer-turn', status: 'inProgress', items: [] };
   backend.emit('notification', { method: 'turn/started', params: { threadId: backend.thread.id, turn: activeTurn } });
   await until(() => evaluate(`!document.getElementById('composer-guidance').hidden && !document.getElementById('stop-button').hidden`));
+  await setComposer('/');
+  await until(() => evaluate(`!document.getElementById('slash-menu').hidden`));
+  const activeCompact = await evaluate(`(()=>{const option=document.querySelector('[data-slash-id="compact"]');return {disabled:option.disabled,text:option.textContent};})()`);
+  assert.equal(activeCompact.disabled, true);
+  assert.match(activeCompact.text, /当前对话进行中/);
+  await setComposer('');
   await assertReadable('steering composer');
   await evaluate(`(()=>{const e=document.getElementById('message-input');e.value='调整当前任务方向';e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
   assert.equal(await evaluate(`document.getElementById('send-button').disabled`), false);
