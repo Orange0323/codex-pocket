@@ -224,6 +224,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       } else if (message.method === 'thread/released') {
         const meta = state.threads.find(t => t.id === message.params?.threadId);
         if (meta) { meta.released = true; meta.webHoldsThread = false; }
+        if (state.meta?.id === message.params?.threadId) state.meta = { ...state.meta, released: true, webHoldsThread: false };
         state.compacting.delete(message.params?.threadId);
         if (state.selectedId === message.params?.threadId) { state.needsHandoff = true; state.activeTurnId = null; updateComposer(); }
       } else if (message.method === 'clash/changed') {
@@ -369,14 +370,14 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     const chat = state.viewKind === 'chat';
     const archived = Boolean(state.selectedId && state.meta?.archived);
     const steering = Boolean(state.activeTurnId && !state.needsHandoff && !archived);
-    const handoffThread = Boolean(state.meta && (state.meta.source === 'desktop' || (state.meta.source === 'web' && state.meta.continuedFrom)));
-    const webHoldsThread = handoffThread && !state.needsHandoff;
+    const releasableThread = Boolean(state.selectedId && !chat && state.meta && (state.meta.source === 'desktop' || state.meta.source === 'web'));
+    const webHoldsThread = Boolean(releasableThread && state.meta.webHoldsThread);
     const toggle = $('thread-lock-toggle');
-    toggle.hidden = !state.selectedId || !handoffThread;
+    toggle.hidden = !releasableThread;
     toggle.setAttribute('aria-checked', String(webHoldsThread));
-    toggle.setAttribute('aria-label', webHoldsThread ? '网页占用当前线程，点击释放' : '网页未占用当前线程，点击接管');
-    $('thread-lock-text').textContent = webHoldsThread ? '网页占用中' : '已让给本机';
-    toggle.title = webHoldsThread ? '点击释放网页占用，让本机 Codex 接管此线程' : '点击接管，需要确认本机已停止该会话';
+    toggle.setAttribute('aria-label', webHoldsThread ? 'Pocket 占用当前线程，点击释放' : 'Pocket 未占用当前线程，点击接管');
+    $('thread-lock-text').textContent = webHoldsThread ? 'Pocket 占用中' : '已让给本机';
+    toggle.title = webHoldsThread ? '点击释放 Pocket 占用，让本机 Codex 接管此线程' : '点击让 Pocket 接管，需要确认本机已停止该会话';
     toggle.disabled = !canWork() || busy || state.threadLockBusy || state.continuing || archived;
     const access = state.meta?.permission || (!state.selectedId && state.permissionChoice) || state.defaultPermission;
     $('permission-select').value = access;
@@ -1846,7 +1847,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   $('force-takeover').addEventListener('click', async () => {
     const threadId = state.selectedId;
     if (!threadId || state.continuing) return;
-    const phrase = window.prompt('确认强制切到网页：本机 Codex 当前回合会被请求停止。输入 takeover 或 TAKE_OVER 继续。');
+    const phrase = window.prompt('确认强制切到 Pocket：本机 Codex 当前回合会被请求停止。输入 takeover 或 TAKE_OVER 继续。');
     if (phrase === null) return;
     const normalized = phrase.trim().toUpperCase().replace(/[\s-]+/g, '_');
     if (!['TAKEOVER', 'TAKE_OVER'].includes(normalized)) {
@@ -1864,7 +1865,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
         state.needsHandoff = false; updateComposer();
         toast(result.fallback === 'fork'
           ? '桌面端仍持有原线程写入权；已停止其当前回合并创建继承上下文的网页分支，可继续发送。'
-          : '已强制切到网页。桌面端请退出并重新启动 Codex。');
+          : '已强制切到 Pocket。桌面端请退出并重新启动 Codex。');
       }
     } catch (error) { $('continue-error').textContent = errorMessage(error); $('continue-error').hidden = false; }
     finally { state.continuing = false; $('force-takeover').disabled = false; updateComposer(); }
@@ -1874,7 +1875,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     try {
       await rpc('thread/release', { threadId });
       if (state.selectedId === threadId) { state.needsHandoff = true; updateComposer(); }
-      toast('已结束网页接管。回到桌面时请退出并重新启动 Codex，再打开这段会话。');
+      toast('已结束 Pocket 接管。回到桌面时请退出并重新启动 Codex，再打开这段会话。');
     } catch (error) { toast(errorMessage(error), true); }
   });
   $('thread-lock-toggle').addEventListener('click', async () => {
@@ -1887,8 +1888,9 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
         await rpc('thread/release', { threadId });
         const meta = state.threads.find(t => t.id === threadId);
         if (meta) { meta.released = true; meta.webHoldsThread = false; }
+        if (state.meta?.id === threadId) state.meta = { ...state.meta, released: true, webHoldsThread: false };
         state.needsHandoff = true; state.activeTurnId = null;
-        toast('已释放网页占用，本机 Codex 可以接管此线程。');
+        toast('已释放 Pocket 占用，本机 Codex 可以接管此线程。');
       } catch (error) { toast(errorMessage(error), true); }
       finally { state.threadLockBusy = false; updateComposer(); }
     } else {

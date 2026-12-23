@@ -65,6 +65,7 @@ class Backend extends EventEmitter {
     if (method === 'thread/resume' && params.threadId === 'desktop-1') return { thread: this.desktopThread };
     if (method === 'thread/archive' || method === 'thread/unarchive') return {};
     if (method === 'thread/name/set') return {};
+    if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
     if (['thread/start', 'thread/resume', 'thread/read'].includes(method)) return { thread: this.thread };
     if (method === 'thread/goal/get') return { goal: this.goal };
     if (method === 'thread/goal/set') { this.goal = { ...this.goal, ...params, status: params.status || 'active', tokensUsed: 0, timeUsedSeconds: 0 }; return { goal: this.goal }; }
@@ -459,10 +460,8 @@ try {
   assert.equal(pasteResult, true);
   await until(() => evaluate(`Array.from(document.querySelectorAll('.attachment-chip')).some(e=>e.textContent.includes('pasted-image'))`));
   console.log(JSON.stringify({ phase: 'clipboard-image-paste', mobile, uploaded: true }));
-  if (!mobile) {
-    await until(() => evaluate(`document.getElementById('thread-lock-toggle').hidden`));
-    console.log(JSON.stringify({ phase: 'thread-lock-switch', mobile, hiddenForNonHandoffThread: true }));
-  }
+  await until(() => evaluate(`!document.getElementById('thread-lock-toggle').hidden && document.getElementById('thread-lock-toggle').getAttribute('aria-checked')==='true'`));
+  console.log(JSON.stringify({ phase: 'thread-lock-switch', mobile, visibleForPocketThread: true, checked: true }));
   const activeTurn = { id: 'browser-steer-turn', status: 'inProgress', items: [] };
   backend.emit('notification', { method: 'turn/started', params: { threadId: backend.thread.id, turn: activeTurn } });
   await until(() => evaluate(`!document.getElementById('composer-guidance').hidden && !document.getElementById('stop-button').hidden`));
@@ -494,6 +493,16 @@ try {
   backend.emit('notification', { method: 'turn/completed', params: { threadId: backend.thread.id, turn: { ...activeTurn, status: 'interrupted', items: [] } } });
   await until(() => evaluate(`document.getElementById('stop-button').hidden`));
   console.log(JSON.stringify({ phase: 'steer-and-double-escape', mobile, steered: true, stopped: true }));
+  await until(() => evaluate(`!document.getElementById('thread-lock-toggle').hidden && !document.getElementById('thread-lock-toggle').disabled`));
+  await click('#thread-lock-toggle');
+  await until(() => backend.calls.some(call => call.method === 'thread/unsubscribe' && call.params.threadId === backend.thread.id));
+  await until(() => evaluate(`document.getElementById('thread-lock-toggle').getAttribute('aria-checked')==='false' && !document.getElementById('handoff-banner').hidden`));
+  assert.equal(await evaluate(`document.getElementById('thread-lock-text').textContent`), '已让给本机');
+  console.log(JSON.stringify({ phase: 'thread-lock-release', mobile, released: true, backendUnsubscribed: true }));
+  await click('#thread-lock-toggle');
+  await until(() => evaluate(`document.getElementById('continue-dialog').open`));
+  assert.equal(await evaluate(`document.getElementById('force-takeover').textContent`), '强制切到 Pocket');
+  await click('#close-continue');
   await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-row')).some(row=>row.textContent.includes('交互验证'))`));
   await evaluate(`Array.from(document.querySelectorAll('.thread-row')).find(row=>row.textContent.includes('交互验证')).querySelector('.thread-archive').click()`);
   await until(() => evaluate(`!Array.from(document.querySelectorAll('.thread-button')).some(button=>button.textContent.includes('交互验证'))`));

@@ -1187,14 +1187,19 @@ test('chat archives stay local and can be restored without calling the Codex bac
   await client.rpc('turn/send', { threadId: thread.id, text: 'allowed', clientMessageId: 'restored-chat' });
 });
 
-test('web-owned threads remain web-owned after joining the shared desktop catalog', async t => {
+test('web-owned history threads stay web-owned without reacquiring a writer lock on open', async t => {
   const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
   const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
   Object.assign(f.backend.threads.get(thread.id), { source: 'vscode', updatedAt: 1001, historyMode: 'paginated' });
   const synced = await client.rpc('history/sync');
   assert.equal(synced.threads.find(t => t.id === thread.id).source, 'web');
+  const resumesBefore = f.backend.calls.filter(call => call.method === 'thread/resume').length;
   f.backend.emit('status', { connected: false }); f.backend.emit('status', { connected: true });
-  assert.equal((await client.rpc('thread/open', { threadId: thread.id })).needsHandoff, false);
+  const opened = await client.rpc('thread/open', { threadId: thread.id });
+  assert.equal(opened.meta.source, 'web');
+  assert.equal(opened.meta.webHoldsThread, false);
+  assert.equal(opened.needsHandoff, true);
+  assert.equal(f.backend.calls.filter(call => call.method === 'thread/resume').length, resumesBefore);
 });
 
 test('releasing a desktop continuation requires idle state and blocks stale cached resumption', async t => {
@@ -1211,6 +1216,25 @@ test('releasing a desktop continuation requires idle state and blocks stale cach
   f.backend.threads.get('desktop-1').status = { type: 'notLoaded' };
   await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
   assert.equal((await client.rpc('thread/open', { threadId: 'desktop-1' })).needsHandoff, false);
+});
+
+test('Pocket-created Codex threads expose their writer lock and can release it for desktop use', async t => {
+  const f = await fixture(t); const client = await f.connect();
+  const created = await client.rpc('thread/create', { workspaceId: 'default' });
+  assert.equal(created.meta.source, 'web');
+  const opened = await client.rpc('thread/open', { threadId: created.thread.id });
+  assert.equal(opened.meta.webHoldsThread, true);
+  assert.equal(opened.needsHandoff, false);
+  const unsubscribeBefore = f.backend.calls.filter(call => call.method === 'thread/unsubscribe').length;
+  await client.rpc('thread/release', { threadId: created.thread.id });
+  assert.equal(f.backend.calls.filter(call => call.method === 'thread/unsubscribe').length, unsubscribeBefore + 1);
+  const released = await client.rpc('thread/open', { threadId: created.thread.id });
+  assert.equal(released.meta.webHoldsThread, false);
+  assert.equal(released.needsHandoff, true);
+  await assert.rejects(
+    client.rpc('turn/send', { threadId: created.thread.id, text: 'blocked after release', clientMessageId: 'released-web-thread' }),
+    { code: 'DESKTOP_HANDOFF_REQUIRED' },
+  );
 });
 
 test('HTTP login cookie remains valid after gateway recreation and uses a 30-day lifetime', async t => {
