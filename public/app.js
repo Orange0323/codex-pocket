@@ -1,6 +1,6 @@
 'use strict';
 
-const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
+const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-20261223-1').catch(() => ({}));
 
 (() => {
   const $ = (id) => document.getElementById(id);

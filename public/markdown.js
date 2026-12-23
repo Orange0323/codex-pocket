@@ -1,6 +1,6 @@
 import MarkdownIt from 'markdown-it';
 import cjkFriendly from 'markdown-it-cjk-friendly';
-import { previewLinkHref } from './file-preview.js';
+import { previewLinkHref, workspaceFilePath, workspaceLinkHref } from './file-preview.js';
 
 const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true }).use(cjkFriendly);
 const escapeHtml = markdown.utils.escapeHtml;
@@ -11,24 +11,12 @@ function replyLink(href, workspace) {
     return target ? { href: target, preview: true } : null;
   }
   if (/^https?:\/\//i.test(href)) return { href, download: false };
-  const root = workspace?.path?.replaceAll('\\', '/').replace(/\/$/, '');
-  if (!root) return null;
-  let target;
-  try { target = decodeURIComponent(href).replaceAll('\\', '/'); }
-  catch { return null; }
-  if (!target.toLowerCase().startsWith(root.toLowerCase() + '/')) return null;
-  const path = target.slice(root.length + 1).replace(/:\d+(?::\d+)?$/, '');
-  return { href: '/api/files/download?' + new URLSearchParams({ workspaceId: workspace.id, path }), download: true };
+  const target = workspaceLinkHref(href, workspace?.path || '');
+  return target ? { href: target, preview: true } : null;
 }
 
 function workspacePath(value, workspace) {
-  const root = workspace?.path?.replaceAll('\\', '/').replace(/\/$/, '');
-  if (!root) return null;
-  let target;
-  try { target = decodeURIComponent(value).replaceAll('\\', '/'); }
-  catch { return null; }
-  if (!target.toLowerCase().startsWith(root.toLowerCase() + '/')) return null;
-  return target.slice(root.length + 1).replace(/:\d+(?::\d+)?$/, '');
+  return workspaceFilePath(value, workspace?.path || '');
 }
 
 function replyCode(token, workspace) {
@@ -69,6 +57,7 @@ markdown.renderer.rules.image = (tokens, index, options, env, renderer) => {
   const label = escapeHtml(renderer.renderInlineAsText(token.children || [], options, env) || '图片');
   const link = replyLink(token.attrGet('src'), env.workspace);
   if (!link) return label;
+  if (link.preview) return `<a href="#" data-preview-path="${escapeHtml(link.href)}">${label}</a>`;
   const attrs = link.download ? 'download' : 'target="_blank" rel="noopener noreferrer"';
   return `<a href="${escapeHtml(link.href)}" ${attrs}>${label}</a>`;
 };

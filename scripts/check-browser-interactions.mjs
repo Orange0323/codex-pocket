@@ -109,10 +109,11 @@ await writeFile(path.join(scratch, 'data', 'history.json'), JSON.stringify({
 backend.desktopThread = { id: 'desktop-1', name: '桌面续聊验证', source: 'vscode', cwd: scratch, updatedAt: 1000, historyMode: 'paginated', status: { type: 'notLoaded' }, turns: [] };
 await mkdir(path.join(scratch, 'preview'));
 await writeFile(path.join(scratch, 'preview', '说明.md'), '# 文件预览\n\n这一行来自本机测试文件。');
+await writeFile(path.join(scratch, 'preview', 'TODO.md'), '# TODO 预览\n\n第六行：TODO.md 显式链接预览成功。\n');
 await writeFile(path.join(scratch, 'preview', 'source.js'), 'const answer = 42;\n');
 await writeFile(path.join(scratch, 'preview', 'pixel.png'), Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c6300010000050001', 'hex'));
 if (!performanceCheck) backend.thread.turns = [{ id: 'preview-link-turn', status: 'completed', items: [{
-  id: 'preview-link-reply', type: 'agentMessage', text: `查看 \`${path.join(scratch, 'preview', '说明.md')}\``,
+  id: 'preview-link-reply', type: 'agentMessage', text: `查看 \`${path.join(scratch, 'preview', '说明.md')}\` 和 [TODO.md](<${path.join(scratch, 'preview', 'TODO.md')}:6>)，以及 [外链](https://example.com/file)。`,
 }] }];
 const gateway = createGateway({ root, dataDir: path.join(scratch, 'data'), password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', defaultModel: 'new-model', defaultEffort: 'ultra', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
 let edge, socket;
@@ -426,8 +427,16 @@ try {
   await click('#close-files');
   await until(() => evaluate(`!document.body.classList.contains('files-side-open')`));
   console.log(JSON.stringify({ phase: 'workspace-file-preview', mobile, markdownRendered: true, sourceShown: true, imagePreview: true, downloadPreserved: true }));
-  await until(() => evaluate(`!!document.querySelector('#message-list [data-preview-path]')`));
-  assert.equal(await evaluate(`document.querySelector('#message-list [data-preview-path]').textContent`), path.join(scratch, 'preview', '说明.md'));
+  await until(() => evaluate(`document.querySelectorAll('#message-list [data-preview-path]').length===2`));
+  const replyLinks = await evaluate(`Array.from(document.querySelectorAll('#message-list [data-preview-path]')).map(link=>({text:link.textContent,path:link.dataset.previewPath,href:link.getAttribute('href'),download:link.hasAttribute('download')}))`);
+  assert.deepEqual(replyLinks.map(link => link.path), ['preview/说明.md', 'preview/TODO.md']);
+  assert.equal(replyLinks.some(link => link.download || link.href !== '#'), false);
+  assert.equal(await evaluate(`(()=>{const link=document.querySelector('#message-list a[href="https://example.com/file"]');return link?.target==='_blank'&&link?.rel==='noopener noreferrer';})()`), true);
+  await evaluate(`Array.from(document.querySelectorAll('#message-list [data-preview-path]')).find(link=>link.textContent==='TODO.md').click()`);
+  await until(() => evaluate(`document.getElementById('files-dialog').open && document.getElementById('files-preview-name').textContent==='TODO.md'`));
+  await until(() => evaluate(`document.querySelector('#files-preview-content .files-preview-markdown')?.textContent.includes('TODO.md 显式链接预览成功')`));
+  await click('#close-files');
+  await until(() => evaluate(`!document.getElementById('files-dialog').open && !document.body.classList.contains('files-side-open')`));
   await evaluate(`document.querySelector('#message-list [data-preview-path]').click()`);
   await until(() => evaluate(`document.getElementById('files-dialog').open && document.getElementById('files-preview-name').textContent==='说明.md'`));
   await until(() => evaluate(`document.querySelector('#files-preview-content .files-preview-markdown')?.textContent.includes('文件预览')`));
@@ -437,7 +446,7 @@ try {
     assert.deepEqual(inlinePanel, { docked: true, appEndsBeforePanel: true });
   }
   await assertReadable('inline file preview');
-  console.log(JSON.stringify({ phase: 'chat-code-path-preview', mobile, clickable: true, inline: true }));
+  console.log(JSON.stringify({ phase: 'chat-code-path-preview', mobile, clickable: true, inline: true, explicitMarkdownLink: true, lineSuffixStripped: true }));
   await click('#close-files');
   const pasteResult = await evaluate(`(()=>{
     const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/iQAAAAASUVORK5CYII='), c => c.charCodeAt(0));

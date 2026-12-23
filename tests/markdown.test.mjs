@@ -13,7 +13,7 @@ test('Chinese emphasis, inline code, lists and tables render in the browser bund
 test('reply formatting keeps code, downloads and links safe under the workbench CSP', () => {
   const workspace = { id: 'test', path: 'D:\\Example project' };
   const html = renderReply([
-    '[下载](<D:/Example project/示例.png>)',
+    '[图片](<D:/Example project/示例.png:6>)',
     '[外链](https://example.com/)',
     '[其他目录](C:/Users/example.txt)',
     '![外部图片](https://example.com/pixel.png)',
@@ -21,8 +21,9 @@ test('reply formatting keeps code, downloads and links safe under the workbench 
     '<img src=x onerror=alert(1)>',
     '```html\n<script>alert(1)</script>\n```',
   ].join('\n\n'), workspace);
-  assert.match(html, /<a href="\/api\/files\/download\?workspaceId=test&amp;path=%E7%A4%BA%E4%BE%8B\.png" download="">下载<\/a>/);
+  assert.match(html, /<a href="#" data-preview-path="示例\.png">图片<\/a>/);
   assert.match(html, /href="https:\/\/example\.com\/" target="_blank" rel="noopener noreferrer"/);
+  assert.doesNotMatch(html, /download=""/);
   assert.doesNotMatch(html, /<img\b|<script\b|href="(?:javascript:|C:\/)/i);
   assert.match(html, /class="copy-button">复制<\/button>/);
   assert.match(html, /<pre><code>&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
@@ -30,8 +31,26 @@ test('reply formatting keeps code, downloads and links safe under the workbench 
 
 test('workspace paths in inline code become preview links while ordinary code stays code', () => {
   const workspace = { id: 'test', path: 'D:\\Example project' };
-  const html = renderReply('查看 `D:\\Example project\\docs\\guide.md` 和 `xhigh`', workspace);
-  assert.match(html, /<a href="#" data-preview-path="docs\/guide\.md">D:\\Example project\\docs\\guide\.md<\/a>/);
+  const html = renderReply('查看 `D:\\Example project\\docs\\guide.md:6` 和 `xhigh`', workspace);
+  assert.match(html, /<a href="#" data-preview-path="docs\/guide\.md">D:\\Example project\\docs\\guide\.md:6<\/a>/);
   assert.match(html, /<code>xhigh<\/code>/);
   assert.equal((html.match(/data-preview-path=/g) || []).length, 1);
+});
+
+test('explicit Markdown links open Windows and relative workspace paths as inline previews', () => {
+  const workspace = { id: 'test', path: 'D:\\Brain' };
+  const html = renderReply([
+    '[反斜杠](D:\\Brain\\00_tools\\007_remote-chromium\\TODO.md:6)',
+    '[尖括号](<D:\\Brain\\00_tools\\007_remote-chromium\\TODO.md:6>)',
+    '[正斜杠](d:/brain/00_tools/007_remote-chromium/TODO.md:6:12)',
+    '[相对路径](00_tools\\007_remote-chromium\\TODO.md:6)',
+    '[外链](https://example.com/file)',
+    '[越界](D:\\Brain2\\secret.md)',
+    '[文件流](D:\\Brain\\docs\\TODO.md:secret)',
+  ].join('\n\n'), workspace);
+  assert.equal((html.match(/data-preview-path="00_tools\/007_remote-chromium\/TODO\.md"/g) || []).length, 4);
+  assert.equal((html.match(/href="#"/g) || []).length, 4);
+  assert.doesNotMatch(html, /download=""/);
+  assert.match(html, /<a href="https:\/\/example\.com\/file" target="_blank" rel="noopener noreferrer">外链<\/a>/);
+  assert.doesNotMatch(html, /href="[^"]*(?:Brain2|TODO\.md:secret)/);
 });
