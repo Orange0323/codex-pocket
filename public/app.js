@@ -220,6 +220,16 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       } else if (message.method === 'threads/changed') {
         state.threads = message.params?.threads || [];
         state.meta = state.threads.find(t => t.id === state.selectedId) || state.meta;
+        if (state.meta?.model && state.meta.id === state.selectedId) {
+          const currentModel = $('model-select').value;
+          const currentEffort = $('effort-select').value || '';
+          const savedModel = state.meta.model || '';
+          const savedEffort = state.meta.effort || '';
+          if (savedModel !== currentModel || (savedEffort && savedEffort !== currentEffort)) {
+            ++preferenceSaveSequence;
+            applyThreadPreferences(state.meta);
+          }
+        }
         renderThreads(); updateTitle(); updateComposer();
       } else if (message.method === 'thread/released') {
         const meta = state.threads.find(t => t.id === message.params?.threadId);

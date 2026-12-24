@@ -71,6 +71,7 @@ class Backend extends EventEmitter {
     if (method === 'thread/archive' || method === 'thread/unarchive') return {};
     if (method === 'thread/name/set') return {};
     if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    if (method === 'thread/settings/update') return {};
     if (method === 'thread/resume' && this.blockedThreadIds.has(params.threadId)) throw new Error(`thread ${params.threadId} already has an active writer`);
     if (method === 'thread/fork') return { thread: { ...this.thread, id: 'unexpected-fork', turns: [] } };
     if (method === 'thread/turns/list') return { data: [], nextCursor: null };

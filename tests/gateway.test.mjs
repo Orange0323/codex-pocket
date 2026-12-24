@@ -55,6 +55,14 @@ class FakeBackend extends EventEmitter {
       return { thread };
     }
     if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    if (method === 'thread/settings/update') {
+      const thread = this.threads.get(params.threadId);
+      if (!thread) throw new Error(`Thread not found: ${params.threadId}`);
+      if (params.model) thread.model = params.model;
+      if (params.effort) thread.reasoningEffort = params.effort;
+      this.emit('notification', { method: 'thread/settings/updated', params: { threadId: params.threadId, threadSettings: { model: thread.model, effort: thread.reasoningEffort || null, serviceTier: 'default' } } });
+      return {};
+    }
     if (method === 'thread/name/set') {
       const thread = this.threads.get(params.threadId);
       if (thread) thread.name = params.name;
@@ -1301,13 +1309,59 @@ test('forked continuation preserves source history and defers automatic goal exe
   const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
   const source = structuredClone(f.backend.threads.get('desktop-1'));
   await client.rpc('thread/preferences', { threadId: 'desktop-1', model: 'new-model', effort: 'ultra', fast: true });
+  // thread/preferences now also persists into Codex thread settings immediately.
+  assert.equal(f.backend.threads.get('desktop-1').model, 'new-model');
+  assert.equal(f.backend.threads.get('desktop-1').reasoningEffort, 'ultra');
   const result = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'fork' });
   assert.notEqual(result.thread.id, source.id); assert.equal(result.meta.continuedFrom, source.id);
   assert.deepEqual({ model: result.meta.model, effort: result.meta.effort, fast: result.meta.fast }, { model: 'new-model', effort: 'ultra', fast: true });
-  assert.deepEqual(f.backend.threads.get('desktop-1'), source);
+  assert.equal(f.backend.threads.get('desktop-1').name, source.name);
+  assert.deepEqual(f.backend.threads.get('desktop-1').turns, source.turns);
   const call = f.backend.calls.find(c => c.method === 'thread/fork');
   assert.equal(call.params.deferGoalContinuation, true); assert.equal(call.params.sandbox, 'read-only');
   assert.equal(f.backend.calls.filter(c => c.method === 'turn/start').length, 0);
+});
+
+test('model choice round-trips: Pocket writes to Codex, survives release, and picks up Desktop changes on return', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
+  // Pocket changes model -> written into Codex immediately.
+  await client.rpc('thread/preferences', { threadId: 'desktop-1', model: 'new-model', effort: 'max', fast: true });
+  assert.equal(f.backend.threads.get('desktop-1').model, 'new-model');
+  assert.equal(f.backend.threads.get('desktop-1').reasoningEffort, 'max');
+
+  // Release to Desktop -> settings/update happens before unsubscribe, preferences remain saved.
+  await client.rpc('thread/release', { threadId: 'desktop-1' });
+  const callsBeforeDesktop = f.backend.calls.length;
+  const releaseIdx = f.backend.calls.findIndex(call => call.method === 'thread/unsubscribe' && call.params.threadId === 'desktop-1');
+  const updateIdx = f.backend.calls.findLastIndex(call => call.method === 'thread/settings/update' && call.params.threadId === 'desktop-1');
+  assert.ok(updateIdx >= 0 && releaseIdx > updateIdx, 'model settings must be written before unsubscribe');
+  assert.equal(f.backend.threads.get('desktop-1').model, 'new-model');
+
+  // Simulate user switching model inside Codex Desktop while Pocket is released.
+  f.backend.threads.get('desktop-1').model = 'test-model';
+  f.backend.threads.get('desktop-1').reasoningEffort = 'medium';
+  const openedWhileDesktop = await client.rpc('thread/open', { threadId: 'desktop-1' });
+  assert.equal(openedWhileDesktop.needsHandoff, true);
+  assert.equal(openedWhileDesktop.meta.model, 'test-model');
+  assert.equal(openedWhileDesktop.meta.effort, 'medium');
+
+  // Simulate backend restart so local resumed cache is cleared, then explicit continue resumes same ID.
+  f.backend.emit('status', { connected: false });
+  f.backend.emit('status', { connected: true });
+  const continued = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
+  assert.equal(continued.thread.id, 'desktop-1');
+  assert.equal(continued.meta.model, 'test-model');
+  assert.equal(continued.meta.effort, 'medium');
+
+  // Send without passing model/effort -> gateway uses this thread's current synced model.
+  f.backend.turnHook = async () => ({ turn: { id: 'roundtrip-turn', status: 'completed', items: [] } });
+  await client.rpc('turn/send', { threadId: 'desktop-1', text: 'back in pocket', clientMessageId: 'roundtrip-1' });
+  const turn = f.backend.calls.findLast(call => call.method === 'turn/start').params;
+  assert.equal(turn.threadId, 'desktop-1');
+  assert.equal(turn.model, 'test-model');
+  assert.equal(turn.effort, 'medium');
+  assert.equal(f.backend.calls.some(call => call.method === 'thread/fork'), false);
 });
 
 test('releasing a web fork persists handoff and blocks reconnect auto-resume', async t => {
