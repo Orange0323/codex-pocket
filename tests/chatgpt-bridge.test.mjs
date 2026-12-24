@@ -45,7 +45,7 @@ function makeMockBridge({ convId = 'conv-real-0001-aaaa-bbbb-cccccccccccc', sseC
   b.callInPage = async (body) => {
     calls.push(['eval', body.slice(0, 60)]);
     if (body.includes('__pocketCaptureInstalled')) return true;
-    if (body.includes('const targetPath =') && body.includes('alreadyThere')) {
+    if (body.includes('const targetPath =') && body.includes('const isHere')) {
       const m = body.match(/const targetPath = (".*?");/);
       if (m) state.path = JSON.parse(m[1]);
       return state.path;
@@ -197,4 +197,47 @@ test('startTurn rejects immediately with explicit HTTP status when ChatGPT retur
   await run.promise;
   assert.ok(events.some(([m]) => m === 'error'));
   assert.equal(b.isRunning('draft-403'), false);
+});
+
+
+test('new chat never piggybacks on an already-open /c/<other> conversation page', async () => {
+  const convId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const chunks = [sseLines([
+    { p: '', o: 'add', v: { message: { id: 'a-9', conversation_id: convId, author: { role: 'assistant' }, channel: 'final', content: { content_type: 'text', parts: ['新会话已建立'] }, status: 'finished_successfully' } } },
+    { type: 'message_stream_complete', conversation_id: convId },
+  ])];
+  const b = makeMockBridge({ convId, sseChunks: chunks });
+  // Simulate container page currently parked on a DIFFERENT existing conversation
+  b._state.path = '/c/99999999-8888-7777-6666-555555555555';
+  const navigations = [];
+  const origCall = b.callInPage;
+  b.callInPage = async (body) => {
+    if (body.includes('const targetPath =') && body.includes('const isHere')) {
+      const m = body.match(/const targetPath = (".*?");/);
+      const target = JSON.parse(m[1]);
+      navigations.push({ from: b._state.path, to: target });
+      b._state.path = target;
+      return b._state.path;
+    }
+    return origCall(body);
+  };
+  const events = [];
+  const run = b.startTurn({ threadId: null, draftId: 'draft-fresh-1', text: '必须是新会话', model: 'auto', onEvent: (m, p) => events.push([m, p]) });
+  const started = await run.readyPromise;
+  await run.promise;
+  assert.equal(navigations.length, 1);
+  assert.equal(navigations[0].from, '/c/99999999-8888-7777-6666-555555555555');
+  assert.equal(navigations[0].to, '/');
+  assert.equal(started.conversationId, convId);
+  assert.ok(events.some(([m, p]) => m === 'chat/thread/started' && p.threadId === convId));
+});
+
+test('withUiLock serializes concurrent UI operations without deadlock on rejection', async () => {
+  const b = new ChatGptBridge();
+  const order = [];
+  await Promise.all([
+    b.withUiLock(async () => { order.push('A-start'); await new Promise((r) => setTimeout(r, 40)); order.push('A-end'); throw new Error('boom'); }).catch((e) => assert.equal(e.message, 'boom')),
+    b.withUiLock(async () => { order.push('B-start'); order.push('B-end'); }),
+  ]);
+  assert.deepEqual(order, ['A-start', 'A-end', 'B-start', 'B-end']);
 });
