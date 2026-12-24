@@ -66,6 +66,9 @@ class Backend extends EventEmitter {
     if (method === 'thread/archive' || method === 'thread/unarchive') return {};
     if (method === 'thread/name/set') return {};
     if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    if (method === 'thread/fork') return { thread: { ...this.thread, id: 'unexpected-fork', turns: [] } };
+    if (method === 'thread/turns/list') return { data: [], nextCursor: null };
+    if (method === 'thread/items/list') return { data: [], nextCursor: null };
     if (['thread/start', 'thread/resume', 'thread/read'].includes(method)) return { thread: this.thread };
     if (method === 'thread/goal/get') return { goal: this.goal };
     if (method === 'thread/goal/set') { this.goal = { ...this.goal, ...params, status: params.status || 'active', tokensUsed: 0, timeUsedSeconds: 0 }; return { goal: this.goal }; }
@@ -102,7 +105,10 @@ if (performanceCheck) {
   ] }));
 }
 await mkdir(path.join(scratch, 'data'));
-await writeFile(path.join(scratch, 'data', 'threads.json'), JSON.stringify([{ id: backend.thread.id, title: '交互验证', workspaceId: 'default' }]));
+await writeFile(path.join(scratch, 'data', 'threads.json'), JSON.stringify([
+  { id: backend.thread.id, title: '交互验证', workspaceId: 'default', source: 'web' },
+  { id: 'second-thread', title: '第二个会话', workspaceId: 'default', source: 'web' },
+]));
 await writeFile(path.join(scratch, 'data', 'history.json'), JSON.stringify({
   entries: [{ id: 'desktop-1', title: '桌面续聊验证', workspaceId: 'default', cwd: scratch, updatedAt: 1797945977000, source: 'desktop', archived: false, historyMode: 'paginated' }],
   workspaces: [], lastSyncedAt: 1797946977694,
@@ -153,6 +159,19 @@ try {
   assert.match(await evaluate(`document.getElementById('usage-weekly-reset').textContent`), /重置$/);
   assert.equal(await evaluate(`document.getElementById('model-select').value`), 'new-model');
   assert.equal(await evaluate(`document.getElementById('effort-select').value`), 'ultra');
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent==='交互验证' && document.getElementById('model-select').value==='new-model'`));
+  await evaluate(`window.__preferenceThreadButton = Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证'))`);
+  await evaluate(`(()=>{const s=document.getElementById('model-select');s.value='test';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await until(() => evaluate(`document.getElementById('model-select').value==='test' && document.getElementById('thread-title').textContent==='交互验证'`));
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')) !== window.__preferenceThreadButton`));
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('第二个会话')).click()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent==='第二个会话' && document.getElementById('model-select').value==='new-model'`));
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent==='交互验证' && document.getElementById('model-select').value==='test'`));
+  await evaluate(`(()=>{const s=document.getElementById('model-select');s.value='new-model';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await until(() => evaluate(`document.getElementById('model-select').value==='new-model' && document.getElementById('effort-select').value==='ultra'`));
+  console.log(JSON.stringify({ phase: 'per-thread-model-preferences', mobile, isolated: true }));
   await assertReadable('main workspace');
   if (mobile) {
     await click('#menu-toggle'); await pause(350);
@@ -502,6 +521,7 @@ try {
   await click('#thread-lock-toggle');
   await until(() => evaluate(`document.getElementById('continue-dialog').open`));
   assert.equal(await evaluate(`document.getElementById('force-takeover').textContent`), '强制切到 Pocket');
+  assert.equal(await evaluate(`document.querySelector('#continue-dialog').innerText.includes('绝不自动创建分支')`), true);
   await click('#close-continue');
   await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-row')).some(row=>row.textContent.includes('交互验证'))`));
   await evaluate(`Array.from(document.querySelectorAll('.thread-row')).find(row=>row.textContent.includes('交互验证')).querySelector('.thread-archive').click()`);

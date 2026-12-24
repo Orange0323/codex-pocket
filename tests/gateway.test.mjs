@@ -663,6 +663,57 @@ test('Fast uses the model catalog tier for one turn, and switching it off reques
   assert.equal(f.backend.calls.filter(call => call.method === 'turn/start').length, 2);
 });
 
+test('model, effort and fast preferences stay independent per conversation and survive restart', async t => {
+  const f = await fixture(t);
+  const originalRequest = f.backend.request.bind(f.backend);
+  f.backend.request = async (method, params) => {
+    const result = await originalRequest(method, params);
+    if (method === 'model/list') result.data.push({
+      id: 'third-model', model: 'third-model', displayName: 'Third model',
+      supportedReasoningEfforts: ['low', 'medium'].map(reasoningEffort => ({ reasoningEffort, description: '' })),
+    });
+    return result;
+  };
+  const client = await f.connect();
+  const a = await client.rpc('thread/create', { workspaceId: 'default', model: 'new-model', effort: 'ultra', fast: true });
+  const b = await client.rpc('thread/create', { workspaceId: 'default', model: 'third-model', effort: 'low' });
+  assert.deepEqual({ model: a.meta.model, effort: a.meta.effort, fast: a.meta.fast }, { model: 'new-model', effort: 'ultra', fast: true });
+  assert.deepEqual({ model: b.meta.model, effort: b.meta.effort, fast: b.meta.fast }, { model: 'third-model', effort: 'low', fast: false });
+  assert.equal((await client.rpc('thread/open', { threadId: a.thread.id })).meta.model, 'new-model');
+  assert.equal((await client.rpc('thread/open', { threadId: b.thread.id })).meta.model, 'third-model');
+
+  assert.deepEqual(
+    await client.rpc('thread/preferences', { threadId: a.thread.id, model: 'test-model', effort: 'medium', fast: false }),
+    { model: 'test-model', effort: 'medium', fast: false },
+  );
+  assert.equal((await client.rpc('thread/open', { threadId: b.thread.id })).meta.model, 'third-model');
+  assert.equal((await client.rpc('thread/open', { threadId: a.thread.id })).meta.model, 'test-model');
+  f.backend.turnHook = async () => ({ turn: { id: 'saved-preferences-turn', status: 'completed', items: [] } });
+  await client.rpc('turn/send', { threadId: a.thread.id, text: 'use stored preferences', clientMessageId: 'stored-preferences' });
+  const turn = f.backend.calls.findLast(call => call.method === 'turn/start').params;
+  assert.equal(turn.model, 'test-model');
+  assert.equal(turn.effort, 'medium');
+  assert.equal(turn.serviceTierForTurn, 'default');
+
+  const login = await f.login();
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  await f.gateway.close(); f.gateway.close = async () => {};
+  await f.backend.start();
+  const next = createGateway({ root: f.root, config: f.config, backend: f.backend, password: 'correct-test-password' });
+  const port = await next.listen(); t.after(() => next.close());
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Origin: `http://127.0.0.1:${port}`, Cookie: cookie } });
+  await once(socket, 'open');
+  try {
+    const reopened = new Client(socket);
+    const savedA = await reopened.rpc('thread/open', { threadId: a.thread.id });
+    const savedB = await reopened.rpc('thread/open', { threadId: b.thread.id });
+    assert.deepEqual({ model: savedA.meta.model, effort: savedA.meta.effort, fast: savedA.meta.fast }, { model: 'test-model', effort: 'medium', fast: false });
+    assert.deepEqual({ model: savedB.meta.model, effort: savedB.meta.effort, fast: savedB.meta.fast }, { model: 'third-model', effort: 'low', fast: false });
+  } finally {
+    socket.terminate();
+  }
+});
+
 test('failed resume remains retryable and opening a restored active thread blocks another turn', async t => {
   const f = await fixture(t);
   const client = await f.connect();
@@ -1056,7 +1107,7 @@ test('forced takeover requires an explicit phrase and interrupts the active desk
   assert.ok(f.backend.calls.some(call => call.method === 'thread/resume' && call.params.threadId === 'desktop-1'));
 });
 
-test('forced takeover falls back to a web fork when Codex keeps the desktop writer', async t => {
+test('forced takeover reports an active writer instead of silently forking', async t => {
   const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
   const desktop = f.backend.threads.get('desktop-1');
   desktop.status = { type: 'active' };
@@ -1064,20 +1115,22 @@ test('forced takeover falls back to a web fork when Codex keeps the desktop writ
   f.backend.resumeHook = async ({ threadId }) => {
     if (threadId === 'desktop-1') throw new Error('thread desktop-1 already has an active writer');
   };
-  const result = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', forceTakeover: true, forcePhrase: 'Take Over' });
-  assert.equal(result.fallback, 'fork');
-  assert.notEqual(result.thread.id, 'desktop-1');
-  assert.equal(result.meta.continuedFrom, 'desktop-1');
-  assert.equal(result.meta.source, 'web');
+  await assert.rejects(
+    client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', forceTakeover: true, forcePhrase: 'Take Over' }),
+    { code: 'ACTIVE_WRITER_CONFLICT' },
+  );
   assert.ok(f.backend.calls.some(call => call.method === 'turn/interrupt' && call.params.turnId === 'writer-turn'));
-  assert.ok(f.backend.calls.some(call => call.method === 'thread/fork' && call.params.deferGoalContinuation === true));
+  assert.equal(f.backend.calls.some(call => call.method === 'thread/fork'), false);
+  assert.equal([...f.backend.threads.keys()].filter(id => id.startsWith('fork-')).length, 0);
 });
 
 test('forked continuation preserves source history and defers automatic goal execution', async t => {
   const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
   const source = structuredClone(f.backend.threads.get('desktop-1'));
+  await client.rpc('thread/preferences', { threadId: 'desktop-1', model: 'new-model', effort: 'ultra', fast: true });
   const result = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'fork' });
   assert.notEqual(result.thread.id, source.id); assert.equal(result.meta.continuedFrom, source.id);
+  assert.deepEqual({ model: result.meta.model, effort: result.meta.effort, fast: result.meta.fast }, { model: 'new-model', effort: 'ultra', fast: true });
   assert.deepEqual(f.backend.threads.get('desktop-1'), source);
   const call = f.backend.calls.find(c => c.method === 'thread/fork');
   assert.equal(call.params.deferGoalContinuation, true); assert.equal(call.params.sandbox, 'read-only');

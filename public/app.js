@@ -1141,8 +1141,19 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     else { const preferred = state.models.find((model) => model.isDefault); if (preferred) $('model-select').value = preferred.model || preferred.id; }
     renderEfforts();
   }
-  function renderEfforts() {
-    const previous = $('effort-select').value;
+  function defaultModelValue() {
+    const preferred = state.models.find((model) => model.isDefault) || state.models[0];
+    return preferred?.model || preferred?.id || '';
+  }
+  function applyThreadPreferences(meta) {
+    const saved = meta?.model;
+    const model = saved && [...$('model-select').options].some((option) => option.value === saved) ? saved : defaultModelValue();
+    if (model) $('model-select').value = model;
+    renderEfforts(meta?.effort || '');
+    $('fast-mode').checked = Boolean(meta?.fast && !$('fast-control').hidden);
+  }
+  function renderEfforts(preferredEffort = $('effort-select').value) {
+    const previous = preferredEffort;
     const model = state.models.find((m) => (m.model || m.id) === $('model-select').value);
     $('effort-select').replaceChildren();
     const efforts = model?.supportedReasoningEfforts || [];
@@ -1160,6 +1171,28 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     if (control.hidden) $('fast-mode').checked = false;
     control.title = [model?.fastDescription, '开启 Fast 会消耗更多额度'].filter(Boolean).join(' · ');
   }
+  let preferenceSaveSequence = 0;
+  async function saveThreadPreferences() {
+    const threadId = state.selectedId;
+    const model = $('model-select').value;
+    if (!threadId || !model || !canWork()) return;
+    const sequence = ++preferenceSaveSequence;
+    const values = {
+      threadId,
+      model,
+      effort: $('effort-select').value || null,
+      fast: !$('fast-control').hidden && $('fast-mode').checked,
+    };
+    try {
+      const result = await rpc('thread/preferences', values);
+      if (state.selectedId !== threadId || sequence !== preferenceSaveSequence) return;
+      state.meta = { ...state.meta, ...result };
+      const meta = state.threads.find((thread) => thread.id === threadId);
+      if (meta) Object.assign(meta, result);
+    } catch (error) {
+      toast(errorMessage(error), true);
+    }
+  }
   async function openThread(threadId, { reconnect = false } = {}) {
     if (!canWork()) { if (!reconnect) toast('工作台尚未连接，请稍等。', true); return false; }
     const sequence = ++state.openSequence;
@@ -1176,6 +1209,8 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       state.nextHistoryCursor = result.nextCursor || null;
       state.meta = result.meta || state.threads.find((t) => t.id === threadId);
       state.viewKind = state.meta?.kind === 'chat' ? 'chat' : 'codex';
+      ++preferenceSaveSequence;
+      applyThreadPreferences(state.meta);
       if (state.skillsThreadId !== threadId) {
         ++state.skillsSequence;
         state.skills = []; state.skillsThreadId = null; state.skillsLoading = false; state.skillsError = ''; state.skillsPromise = null;
@@ -1231,6 +1266,8 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       const params = chat ? { kind } : { workspaceId };
       if (!chat) params.permission = state.permissionChoice || state.defaultPermission;
       if ($('model-select').value) params.model = $('model-select').value;
+      if ($('effort-select').value) params.effort = $('effort-select').value;
+      params.fast = !$('fast-control').hidden && $('fast-mode').checked;
       const result = await rpc('thread/create', params);
       if (sequence !== state.openSequence) return false;
       if (state.selectedId) state.drafts.set(state.selectedId, $('message-input').value);
@@ -1241,6 +1278,8 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       state.thread = result.thread;
       state.meta = result.meta || { id: result.thread.id, workspaceId, title: '新会话' };
       state.viewKind = kind;
+      ++preferenceSaveSequence;
+      applyThreadPreferences(state.meta);
       state.needsHandoff = false; state.nextHistoryCursor = null;
       state.activeTurnId = null;
       state.skills = []; state.skillsThreadId = null; state.skillsLoading = false; state.skillsError = ''; state.skillsPromise = null;
@@ -1863,9 +1902,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       $('continue-dialog').close();
       if (await openThread(result.thread.id)) {
         state.needsHandoff = false; updateComposer();
-        toast(result.fallback === 'fork'
-          ? '桌面端仍持有原线程写入权；已停止其当前回合并创建继承上下文的网页分支，可继续发送。'
-          : '已强制切到 Pocket。桌面端请退出并重新启动 Codex。');
+        toast('已强制切到 Pocket。桌面端请退出并重新启动 Codex。');
       }
     } catch (error) { $('continue-error').textContent = errorMessage(error); $('continue-error').hidden = false; }
     finally { state.continuing = false; $('force-takeover').disabled = false; updateComposer(); }
@@ -2317,7 +2354,9 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       setTimeout(() => { copy.textContent = '复制'; }, 1800);
     } catch { toast('浏览器不允许复制，请选中文本后手动复制。', true); }
   });
-  $('model-select').addEventListener('change', renderEfforts);
+  $('model-select').addEventListener('change', () => { renderEfforts(); saveThreadPreferences(); });
+  $('effort-select').addEventListener('change', saveThreadPreferences);
+  $('fast-mode').addEventListener('change', saveThreadPreferences);
   $('permission-select').addEventListener('change', async () => {
     const value = $('permission-select').value;
     if (!state.selectedId) { state.permissionChoice = value; updateComposer(); return; }
