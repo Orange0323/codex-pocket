@@ -372,14 +372,14 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     const steering = Boolean(state.activeTurnId && !state.needsHandoff && !archived);
     const releasableThread = Boolean(state.selectedId && !chat && state.meta && (state.meta.source === 'desktop' || state.meta.source === 'web'));
     const webHoldsThread = Boolean(releasableThread && state.meta.webHoldsThread);
-    const pendingThread = Boolean(releasableThread && !webHoldsThread && state.ownershipPending.has(state.selectedId));
+    const restartThread = Boolean(releasableThread && !webHoldsThread && state.ownershipPending.has(state.selectedId));
     const toggle = $('thread-lock-toggle');
     toggle.hidden = !releasableThread;
-    toggle.classList.toggle('pending', pendingThread);
-    toggle.setAttribute('aria-checked', String(webHoldsThread || pendingThread));
-    toggle.setAttribute('aria-label', webHoldsThread ? 'Pocket 占用当前线程，点击释放' : pendingThread ? '当前线程已选中，点击取消' : 'Pocket 未占用当前线程，点击加入待切换');
-    $('thread-lock-text').textContent = webHoldsThread ? 'Pocket 占用中' : pendingThread ? '待切换' : '已让给本机';
-    toggle.title = webHoldsThread ? '点击释放 Pocket 占用，让本机 Codex 接管此线程' : pendingThread ? '已加入本次强制切换，点击取消' : '点击加入待切换，再点击左侧“强制切换”统一接管';
+    toggle.classList.toggle('pending', restartThread);
+    toggle.setAttribute('aria-checked', String(webHoldsThread || restartThread));
+    toggle.setAttribute('aria-label', webHoldsThread ? 'Pocket 占用当前线程，点击释放' : restartThread ? '直接接管失败，需要重启 Desktop，点击取消' : '点击尝试直接接管当前线程');
+    $('thread-lock-text').textContent = webHoldsThread ? 'Pocket 占用中' : restartThread ? '待重启接管' : '已让给本机';
+    toggle.title = webHoldsThread ? '点击释放 Pocket 占用，让本机 Codex 接管此线程' : restartThread ? '已在待重启接管列表，点击取消' : '直接接管当前会话；接不上时再手动重启 Desktop';
     toggle.disabled = !canWork() || busy || state.threadLockBusy || state.continuing || archived;
     $('new-thread').disabled = !canWork() || state.autoContinuing || state.ownershipBusy || state.creating;
     for (const kind of ['codex', 'chat']) $(`${kind}-view-mode`).disabled = !canWork() || state.autoContinuing || state.ownershipBusy;
@@ -1091,8 +1091,8 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
         ownership.setAttribute('aria-checked', String(threadOwnershipState(thread) !== 'off'));
         ownership.setAttribute('aria-label', `${thread.title || '新会话'} 的 Pocket 占用开关`);
         ownership.title = threadOwnershipState(thread) === 'held' ? 'Pocket 占用中，点击释放给本机'
-          : threadOwnershipState(thread) === 'pending' ? '已选中，等待强制切换接管'
-            : '未占用；点击加入本次强制切换';
+          : threadOwnershipState(thread) === 'pending' ? '直接接管未成功，待重启 Desktop 时接管；点击取消'
+            : '点击直接接管；若接不上会标记为待重启';
         ownership.disabled = state.autoContinuing || state.ownershipBusy || thread.archived;
         const ownershipTrack = el('span', 'ownership-track');
         ownershipTrack.append(el('span', 'ownership-thumb'));
@@ -1128,24 +1128,18 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     const chat = state.viewKind === 'chat';
     $('ownership-summary').hidden = chat;
     const button = $('ownership-switch-button');
-    button.hidden = chat;
-    if (chat) return;
     const held = state.threads.filter(thread => thread.kind !== 'chat' && !thread.archived && threadIsHeld(thread)).length;
     const pending = state.ownershipPending.size;
     $('ownership-summary').textContent = `Pocket ${held}`;
-    button.disabled = !canWork() || state.autoContinuing || state.ownershipBusy || (!held && !pending);
+    button.hidden = chat || pending === 0;
+    if (chat || pending === 0) return;
+    button.disabled = !canWork() || state.autoContinuing || state.ownershipBusy;
     if (state.ownershipBusy) {
-      button.textContent = '正在切换…';
-      button.title = '正在接管所选会话并重启 Codex Desktop';
-    } else if (pending) {
-      button.textContent = `强制切换（接管 ${pending} 个）`;
-      button.title = `将接管 ${pending} 个待切换会话并保留 ${held} 个已占用会话，然后重启 Desktop`;
-    } else if (held) {
-      button.textContent = `重启 Desktop（保留 ${held} 个）`;
-      button.title = `保留 ${held} 个 Pocket 占用会话并重启 Desktop`;
+      button.textContent = '正在处理…';
+      button.title = '正在处理待重启接管的会话';
     } else {
-      button.textContent = '强制切换';
-      button.title = '先在会话行打开 Pocket 占用开关';
+      button.textContent = `重启 Desktop（${pending}）`;
+      button.title = `只接管这 ${pending} 个直接接不过来的会话，然后重启 Desktop；已占用会话不会重复加载`;
     }
   }
   async function releaseOwnedThread(threadId) {
@@ -1174,7 +1168,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   }
   async function toggleThreadOwnership(thread) {
     if (state.autoContinuing || state.ownershipBusy || !canWork()) {
-      toast(state.ownershipBusy ? '正在切换会话并重启 Desktop，请稍候。' : '工作台尚未就绪，请稍候。');
+      toast(state.ownershipBusy ? '正在处理会话切换，请稍候。' : '工作台尚未就绪，请稍候。');
       return;
     }
     if (!thread || thread.kind === 'chat') return;
@@ -1185,30 +1179,53 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     }
     if (state.ownershipPending.has(thread.id)) {
       state.ownershipPending.delete(thread.id);
-    } else {
-      state.ownershipPending.add(thread.id);
-      toast('已加入待切换；点击左侧“强制切换”后统一接管。');
+      renderThreads(); updateComposer();
+      return;
     }
+    state.threadLockBusy = true;
     renderThreads(); updateComposer();
+    try {
+      const result = await rpc('ownership/handoff', { mode: 'direct', selectedThreadIds: [thread.id] }, 90000);
+      if (Array.isArray(result.threads)) state.threads = result.threads;
+      if (result.selectedThreadIds?.includes(thread.id)) {
+        state.ownershipPending.delete(thread.id);
+        toast(`已直接接管「${thread.title || '当前会话'}」，无需重启 Desktop。`);
+        if (state.selectedId === thread.id) {
+          state.needsHandoff = false;
+          if (state.meta) state.meta = { ...state.meta, webHoldsThread: true, released: false };
+          updateComposer();
+        }
+      } else {
+        state.ownershipPending.add(thread.id);
+        toast('当前会话正被本机 Codex 占用，已标记为「待重启接管」。确认不会影响其他任务后，点击左侧“重启 Desktop”。');
+      }
+    } catch (error) {
+      state.ownershipPending.add(thread.id);
+      toast(`直接接管未成功，已标记为「待重启接管」：${errorMessage(error)}`, true);
+    } finally {
+      state.threadLockBusy = false;
+      renderThreads(); updateComposer();
+    }
   }
   async function runOwnershipHandoff() {
     if (state.ownershipBusy || state.autoContinuing || !canWork()) return;
     pruneOwnershipPending();
-    const held = state.threads.filter(thread => thread.kind !== 'chat' && !thread.archived && threadIsHeld(thread)).map(thread => thread.id);
-    const selectedThreadIds = [...new Set([...held, ...state.ownershipPending])];
-    if (!selectedThreadIds.length) { toast('请先打开至少一个会话的 Pocket 占用开关。'); return; }
+    const selectedThreadIds = [...state.ownershipPending];
+    if (!selectedThreadIds.length) { toast('当前没有「待重启接管」的会话。能直接接管的会话点一下开关就会直接接过来。'); return; }
+    if (!window.confirm(`将重启 Codex Desktop，并只接管这 ${selectedThreadIds.length} 个直接接管失败的会话。\n\nDesktop 中其他正在运行的任务会被中断，但不会自动恢复到 Pocket，也不会创建分支。确认继续？`)) return;
     state.ownershipBusy = true;
     renderThreads(); updateComposer();
     try {
-      const result = await rpc('ownership/handoff', { selectedThreadIds }, 180000);
-      state.ownershipPending.clear();
+      const result = await rpc('ownership/handoff', { mode: 'restart', selectedThreadIds, confirmDesktopRestart: true }, 180000);
+      state.ownershipPending = new Set(result.needRestart || []);
       if (Array.isArray(result.threads)) state.threads = result.threads;
       if (state.selectedId) state.meta = state.threads.find(thread => thread.id === state.selectedId) || state.meta;
       if (state.meta?.kind !== 'chat') {
         state.needsHandoff = !threadIsHeld(state.meta);
         if (state.needsHandoff) state.activeTurnId = null;
       }
-      toast(`已保留 ${result.selectedThreadIds.length} 个 Pocket 会话，并重启 Codex Desktop。`);
+      const failedCount = state.ownershipPending.size;
+      toast(`Desktop 已重启，新接管 ${result.selectedThreadIds.length} 个会话。` + (failedCount ? `仍有 ${failedCount} 个未接管成功，保持只读，未创建分支。` : '所选会话已全部归 Pocket 使用。'), failedCount > 0);
     } catch (error) {
       toast(errorMessage(error), true);
     } finally {
@@ -1276,12 +1293,12 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     const meta = state.threads.find((t) => t.id === state.selectedId) || state.meta;
     $('thread-title').textContent = state.thread ? meta?.title || state.thread.name || '新会话' : chat ? '开始聊天' : '开始一件新事情';
     const workspace = state.workspaces.find((w) => w.id === meta?.workspaceId);
-    $('thread-subtitle').textContent = chat ? '日常问答' : state.thread ? workspace?.name || '个人工作区' : '你的想法，在家里的电脑上继续';
+    $('thread-subtitle').textContent = chat ? 'Pocket 本地轻会话（非 ChatGPT 网页历史）' : state.thread ? workspace?.name || '个人工作区' : '你的想法，在家里的电脑上继续';
     $('chat-view-mode').setAttribute('aria-pressed', String(chat));
     $('codex-view-mode').setAttribute('aria-pressed', String(!chat));
     $('new-thread-label').textContent = chat ? '新建聊天' : '新建会话';
     $('welcome-title').textContent = chat ? '今天想聊点什么？' : '今天，想一起做点什么？';
-    $('welcome-copy').textContent = chat ? '直接提问，或上传文件一起讨论。' : '选一个工作区，开始提问、整理思路或推进任务。';
+    $('welcome-copy').textContent = chat ? '这里使用 Pocket 本地轻会话，不会读取 chatgpt.com 网页历史。直接提问，或上传文件一起讨论。' : '选一个工作区，开始提问、整理思路或推进任务。';
     $('starter-grid').hidden = chat;
     $('work-mode-control').hidden = chat;
     $('files-button').textContent = chat ? '▱ 会话附件' : '▱ 工作区文件';

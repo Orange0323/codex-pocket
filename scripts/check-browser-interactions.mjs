@@ -32,7 +32,7 @@ function contrastAuditInPage() {
   for (const element of document.querySelectorAll("body *")) {
     const style = getComputedStyle(element);
     const rect = element.getBoundingClientRect();
-    if (style.display === "none" || style.visibility === "hidden" || rect.width === 0 || rect.height === 0 || element.classList.contains("sr-only")) continue;
+    if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0 || rect.width === 0 || rect.height === 0 || element.classList.contains("sr-only")) continue;
     const text = [...element.childNodes].filter((node) => node.nodeType === Node.TEXT_NODE).map((node) => node.textContent.trim()).filter(Boolean).join(" ");
     if (!text) continue;
     let backdrop = { r: 255, g: 255, b: 255 };
@@ -47,7 +47,7 @@ function contrastAuditInPage() {
 }
 class Backend extends EventEmitter {
   connected = true; calls = []; answers = []; goal = null; desktopThread = null;
-  compactError = ''; resumeDelay = 0;
+  compactError = ''; resumeDelay = 0; blockedThreadIds = new Set();
   skills = [
     { name: 'summarize', path: 'C:\\fixture-skills\\summarize\\SKILL.md', enabled: true, scope: 'user', description: '整理并提炼资料', interface: { displayName: '资料整理' } },
     { name: 'disabled-skill', path: 'C:\\fixture-skills\\disabled\\SKILL.md', enabled: false, scope: 'user', description: '不应出现' },
@@ -71,6 +71,7 @@ class Backend extends EventEmitter {
     if (method === 'thread/archive' || method === 'thread/unarchive') return {};
     if (method === 'thread/name/set') return {};
     if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+    if (method === 'thread/resume' && this.blockedThreadIds.has(params.threadId)) throw new Error(`thread ${params.threadId} already has an active writer`);
     if (method === 'thread/fork') return { thread: { ...this.thread, id: 'unexpected-fork', turns: [] } };
     if (method === 'thread/turns/list') return { data: [], nextCursor: null };
     if (method === 'thread/items/list') return { data: [], nextCursor: null };
@@ -136,6 +137,7 @@ function fakeHandoffRunner({ manifestPath, requestDir }) {
   const wait = (async () => {
     handoffCalls.push(JSON.parse(await readFile(manifestPath, 'utf8')));
     await writeFile(path.join(requestDir, 'desktop-stopped.flag'), '{}');
+    backend.blockedThreadIds.clear();
     await until(() => existsSync(path.join(requestDir, 'pocket-ready.flag')) || existsSync(path.join(requestDir, 'abort.flag')));
     await writeFile(path.join(requestDir, 'desktop-started.flag'), '{}');
     if (existsSync(path.join(requestDir, 'abort.flag'))) {
@@ -571,9 +573,9 @@ try {
   assert.equal(await evaluate(`document.getElementById('thread-lock-text').textContent`), '已让给本机');
   console.log(JSON.stringify({ phase: 'thread-lock-release', mobile, released: true, backendUnsubscribed: true }));
   await click('#thread-lock-toggle');
-  await until(() => evaluate(`document.getElementById('thread-lock-toggle').classList.contains('pending') && document.getElementById('thread-lock-text').textContent==='待切换'`));
+  await until(() => evaluate(`document.getElementById('thread-lock-toggle').getAttribute('aria-checked')==='true' && document.getElementById('thread-lock-text').textContent==='Pocket 占用中'`));
   await click('#thread-lock-toggle');
-  await until(() => evaluate(`!document.getElementById('thread-lock-toggle').classList.contains('pending')`));
+  await until(() => evaluate(`document.getElementById('thread-lock-toggle').getAttribute('aria-checked')==='false'`));
   await click('#continue-desktop');
   await until(() => evaluate(`document.getElementById('continue-dialog').open`));
   assert.equal(await evaluate(`document.getElementById('force-takeover').textContent`), '强制切到 Pocket');
@@ -594,27 +596,55 @@ try {
   }
   const ownershipToggle = label => `Array.from(document.querySelectorAll('.thread-row')).find(row=>row.textContent.includes(${JSON.stringify(label)})).querySelector('.ownership-toggle')`;
   await until(() => evaluate(`${ownershipToggle('第二个会话')}.classList.contains('held')`));
-  await evaluate(`${ownershipToggle('桌面续聊验证')}.click()`);
-  await until(() => evaluate(`${ownershipToggle('桌面续聊验证')}.classList.contains('pending') && document.getElementById('ownership-switch-button').textContent.includes('接管 1 个')`));
-  await click('#ownership-switch-button');
-  await until(async () => handoffCalls.length === 1 && await evaluate(`${ownershipToggle('桌面续聊验证')}.classList.contains('held') && ${ownershipToggle('第二个会话')}.classList.contains('held')`));
-  assert.deepEqual([...handoffCalls[0].selectedThreadIds].sort(), ['desktop-1', 'second-thread']);
+  const handoffCallsBeforeDirect = handoffCalls.length;
+  backend.blockedThreadIds.add('second-thread');
+  backend.blockedThreadIds.add('desktop-1');
+  await evaluate(`${ownershipToggle('第二个会话')}.click()`); // release held green -> off
+  await until(() => evaluate(`${ownershipToggle('第二个会话')}.classList.contains('off')`));
+  await evaluate(`${ownershipToggle('第二个会话')}.click()`); // direct takeover fails -> amber pending
+  await until(() => evaluate(`${ownershipToggle('第二个会话')}.classList.contains('pending') && !document.getElementById('ownership-switch-button').hidden && document.getElementById('ownership-switch-button').textContent.includes('重启 Desktop')`));
+  assert.equal(handoffCalls.length, handoffCallsBeforeDirect);
+  assert.match(await evaluate(`getComputedStyle((${ownershipToggle('第二个会话')}).querySelector('.ownership-track')).backgroundColor`), /rgb\(212, 168, 83\)/);
+
+  // A thread that CAN be resumed directly turns green without touching restart.
+  await evaluate(`${ownershipToggle('交互验证')}.click()`); // direct resume -> green
+  await until(() => evaluate(`${ownershipToggle('交互验证')}.classList.contains('held')`));
+  assert.equal(handoffCalls.length, handoffCallsBeforeDirect);
+
+  // Restart button only handles pending items, never auto-adding already-held threads.
+  await evaluate(`window.confirm = () => true`);
+  await evaluate(`document.getElementById('ownership-switch-button').click()`);
+  await until(async () => handoffCalls.length === handoffCallsBeforeDirect + 1);
+  assert.deepEqual(handoffCalls[handoffCallsBeforeDirect].selectedThreadIds, ['second-thread']);
+  await until(() => evaluate(`${ownershipToggle('第二个会话')}.classList.contains('held')`));
   assert.equal(backend.calls.filter(call => call.method === 'thread/fork').length, 0);
-  assert.equal(await evaluate(`document.getElementById('ownership-summary').textContent`), 'Pocket 2');
-  await until(() => evaluate(`!document.getElementById('ownership-switch-button').disabled && document.getElementById('ownership-switch-button').textContent.includes('重启 Desktop（保留 2 个）')`));
-  await evaluate(`${ownershipToggle('交互验证')}.click()`);
-  await until(() => evaluate(`${ownershipToggle('交互验证')}.classList.contains('pending') && document.getElementById('ownership-switch-button').textContent.includes('接管 1 个')`));
-  await click('#ownership-switch-button');
-  await until(async () => handoffCalls.length === 2 && await evaluate(`${ownershipToggle('桌面续聊验证')}.classList.contains('held') && ${ownershipToggle('第二个会话')}.classList.contains('held') && ${ownershipToggle('交互验证')}.classList.contains('held')`));
-  assert.deepEqual([...handoffCalls[1].selectedThreadIds].sort(), ['browser-fixture', 'desktop-1', 'second-thread']);
-  assert.equal(await evaluate(`document.getElementById('ownership-summary').textContent`), 'Pocket 3');
-  assert.equal(backend.calls.filter(call => call.method === 'thread/fork').length, 0);
-  await until(() => evaluate(`!document.getElementById('ownership-switch-button').disabled && document.getElementById('ownership-switch-button').textContent.includes('重启 Desktop（保留 3 个）')`));
+  await until(() => evaluate(`document.getElementById('ownership-switch-button').hidden`));
+
+  // Verify Claude skill tokens and avatar rendering (terracotta disc + native light icon, not a black square).
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证'))?.click()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent.includes('交互验证') && document.querySelector('.message:not(.user) .message-avatar')`));
+  const claudeStyle = await evaluate(`(()=>{
+    const avatar = document.querySelector('.message:not(.user) .message-avatar');
+    const mark = avatar.querySelector('.chatgpt-mark');
+    return {
+      bodyBg: getComputedStyle(document.body).backgroundColor,
+      sendBg: (()=>{const input=document.getElementById('message-input');const before=input.value;input.value='style probe';input.dispatchEvent(new Event('input',{bubbles:true}));const bg=getComputedStyle(document.getElementById('send-button')).backgroundColor;input.value=before;input.dispatchEvent(new Event('input',{bubbles:true}));return bg;})(),
+      avatarBg: getComputedStyle(avatar).backgroundColor,
+      markFilter: getComputedStyle(mark).filter,
+      focus: getComputedStyle(document.documentElement).getPropertyValue('--claude-primary').trim(),
+    };
+  })()`);
+  assert.equal(claudeStyle.bodyBg, 'rgb(250, 248, 245)');
+  assert.equal(claudeStyle.sendBg, 'rgb(184, 80, 45)');
+  assert.equal(claudeStyle.avatarBg, 'rgb(217, 119, 87)');
+  assert.equal(claudeStyle.markFilter, 'none');
+  assert.equal(claudeStyle.focus, '#D97757');
+
   await evaluate(`${ownershipToggle('第二个会话')}.click()`);
-  await until(() => evaluate(`${ownershipToggle('第二个会话')}.classList.contains('off') && document.getElementById('ownership-summary').textContent==='Pocket 2'`));
+  await until(() => evaluate(`${ownershipToggle('第二个会话')}.classList.contains('off') && document.getElementById('ownership-summary').textContent==='Pocket 1'`));
   assert.ok(backend.calls.some(call => call.method === 'thread/unsubscribe' && call.params.threadId === 'second-thread'));
   await assertReadable('ownership controls');
-  console.log(JSON.stringify({ phase: 'multi-thread-handoff', mobile, held: 3, released: 1, forked: false }));
+  console.log(JSON.stringify({ phase: 'direct-first-ownership-and-claude-style', mobile, directResumed: true, pendingRestartOnly: true, avatarVisible: true, forked: false }));
   console.log(JSON.stringify({ phase: 'submitted', mobile, errors: errors.map(e => e.text) }));
   assert.equal(errors.length, 0);
   }
