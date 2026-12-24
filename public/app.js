@@ -62,6 +62,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   const state = {
     socket: null, authenticated: false, ready: false, backend: { connected: false },
     workspaces: [], threads: [], models: [], requests: new Map(), pending: new Map(),
+    chatThreads: [], chatModels: [], chatLoading: false, chatError: '', chatLoadedAt: 0,
     thread: null, meta: null, viewKind: 'codex', selectedId: readSavedThreadId(), optimistic: [], activeTurnId: null,
     requestSequence: 0, openSequence: 0, reconnectAttempt: 0, reconnectTimer: null,
     loggingOut: false, sending: false, stopBusy: false, creating: false, compacting: new Set(), readOnly: true, account: null,
@@ -198,7 +199,13 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
         updateStatus();
         loadWeeklyUsage();
         loadClashStatus();
-        if (state.selectedId && state.backend.connected) await openThread(state.selectedId, { reconnect: true });
+        loadChatGptThreads({ silent: true }).then(() => {
+          if (state.viewKind === 'chat') renderModels();
+        });
+        if (state.selectedId && state.backend.connected) {
+          if (state.viewKind === 'chat') openThread(state.selectedId, { reconnect: true });
+          else openThread(state.selectedId, { reconnect: true });
+        }
       } catch (error) {
         if (state.socket !== socket) return;
         state.backend = { connected: false, error: errorMessage(error) };
@@ -251,6 +258,14 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
             ++preferenceSaveSequence;
             applyThreadPreferences(state.meta);
           }
+        }
+        renderThreads(); updateTitle(); updateComposer();
+      } else if (message.method === 'chat/threads/changed') {
+        const incoming = Array.isArray(message.params?.threads) ? message.params.threads : [];
+        const localDrafts = state.chatThreads.filter((t) => t.draft && !incoming.some((i) => i.id === t.id));
+        state.chatThreads = [...incoming, ...localDrafts].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        if (state.meta && state.viewKind === 'chat') {
+          state.meta = state.chatThreads.find((t) => t.id === state.selectedId) || state.meta;
         }
         renderThreads(); updateTitle(); updateComposer();
       } else if (message.method === 'thread/released') {
@@ -424,10 +439,10 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('goal-button').hidden = chat;
     $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy || archived || state.ownershipBusy;
     renderGoal();
-    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || state.autoContinuing || state.ownershipBusy || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
-    $('send-button').setAttribute('aria-label', steering ? '引导当前任务' : '发送消息');
-    $('send-button').title = steering ? '发送以引导当前任务' : '发送消息';
-    $('message-input').placeholder = steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
+    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || state.autoContinuing || state.ownershipBusy || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || (chat && Boolean(state.activeTurnId)) || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
+    $('send-button').setAttribute('aria-label', chat ? '发送消息到 ChatGPT' : steering ? '引导当前任务' : '发送消息');
+    $('send-button').title = chat && state.activeTurnId ? 'ChatGPT 正在回答中，请先点停止' : steering ? '发送以引导当前任务' : '发送消息';
+    $('message-input').placeholder = chat ? (state.activeTurnId ? 'ChatGPT 正在回答，可点「停止」结束后再发…' : '给 ChatGPT 发消息…') : steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
     $('stop-button').hidden = !state.activeTurnId;
     $('stop-button').disabled = !canWork() || state.stopBusy;
     $('model-select').disabled = busy;
@@ -454,7 +469,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       guidance.replaceChildren(el('span', '', '正在整理上下文，完成后可继续发送；不会启动新的模型回合。'));
       guidance.hidden = false;
     } else if (state.activeTurnId || state.sending) {
-      guidance.replaceChildren(el('span', '', '可直接输入来引导当前任务；连按 Esc 两次停止。'), (() => {
+      guidance.replaceChildren(el('span', '', chat ? 'ChatGPT 正在回答…（也可连按 Esc 两次停止）' : '可直接输入来引导当前任务；连按 Esc 两次停止。'), (() => {
         const stop = el('button', 'button secondary', state.stopBusy ? '正在停止…' : '停止当前任务');
         stop.type = 'button';
         stop.disabled = !canWork() || !state.activeTurnId || state.stopBusy;
@@ -1004,7 +1019,8 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     return date.toLocaleString('zh-CN', sameDay ? { hour: '2-digit', minute: '2-digit' } : { month: 'short', day: 'numeric' });
   }
   function reconcileSelection() {
-    if (!state.selectedId || state.threads.some((thread) => thread.id === state.selectedId)) return;
+    if (!state.selectedId || state.threads.some((thread) => thread.id === state.selectedId) || state.chatThreads.some((thread) => thread.id === state.selectedId)) return;
+    if (state.viewKind === 'chat') return;
     resetSelection();
     updateTitle(); renderMessages(true);
   }
@@ -1020,6 +1036,34 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     state.slashItems = []; state.slashActiveId = ''; state.slashDismissedValue = null;
     state.nodes.clear();
     rememberSelectedThread(null);
+  }
+  function selectedChatModel() {
+    return $('model-select').value || state.meta?.model || 'auto';
+  }
+  async function loadChatGptThreads({ silent = false } = {}) {
+    if (state.chatLoading || !state.authenticated || state.socket?.readyState !== WebSocket.OPEN) return false;
+    state.chatLoading = true;
+    if (!silent) { state.chatError = ''; renderThreads(); }
+    try {
+      const result = await rpc('chatgpt/list', {}, 60000);
+      const drafts = state.chatThreads.filter((t) => t.draft && (t.id === state.selectedId));
+      state.chatThreads = [...(result.threads || []), ...drafts.filter((d) => !(result.threads || []).some((t) => t.id === d.id))];
+      state.chatModels = Array.isArray(result.models) && result.models.length ? result.models : state.chatModels;
+      state.chatLoadedAt = Date.now();
+      state.chatError = '';
+      renderModels();
+      renderThreads();
+      if (state.viewKind === 'chat') updateComposer();
+      return true;
+    } catch (error) {
+      state.chatError = errorMessage(error);
+      if (!silent) toast(state.chatError, true);
+      renderThreads();
+      return false;
+    } finally {
+      state.chatLoading = false;
+      if (state.viewKind === 'chat') renderThreads();
+    }
   }
   function blockWhileAutoContinuing() {
     if (state.ownershipBusy) {
@@ -1041,7 +1085,10 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     resetSelection();
     state.viewKind = kind;
     $('message-input').value = newChat ? '' : state.drafts.get(`draft:${kind}`) || '';
+    renderModels();
     updateTitle(); renderThreads(); renderMessages(true); renderRequests(); resizeInput(); updateComposer();
+    if (kind === 'chat' && (!state.chatLoadedAt || Date.now() - state.chatLoadedAt > 20_000)) loadChatGptThreads({ silent: true });
+    if (kind === 'chat' && !mobileLayout.matches) $('message-input').focus();
   }
   function startNewConversation() {
     if (state.viewKind === 'codex') return showNewThreadDialog();
@@ -1055,24 +1102,40 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     const query = $('thread-search').value.trim().toLocaleLowerCase();
     const list = $('thread-list');
     list.replaceChildren();
-    $('thread-count').textContent = state.threads.length;
-    const filter = $('history-filter').value, workspaceFilter = $('history-workspace').value;
+    const workspaceFilter = $('history-workspace').value;
     const options = $('history-workspace'); options.replaceChildren(new Option('所有工作区', ''));
     options.hidden = chat;
-    $('history-filter').parentElement.hidden = chat;
-    $('history-status').hidden = chat;
+    $('history-filter').parentElement.hidden = false;
+    if (chat) {
+      if ($('history-filter').dataset.mode !== 'chat') {
+        state.codexFilter = $('history-filter').value || 'all';
+        $('history-filter').replaceChildren(new Option('全部聊天', 'chat-all'), new Option('已归档聊天', 'archived'));
+        $('history-filter').dataset.mode = 'chat';
+        $('history-filter').value = 'chat-all';
+      }
+    } else if ($('history-filter').dataset.mode === 'chat') {
+      $('history-filter').replaceChildren(new Option('全部会话', 'all'), new Option('桌面历史', 'desktop'), new Option('网页会话', 'web'), new Option('已归档', 'archived'));
+      $('history-filter').dataset.mode = 'codex';
+      $('history-filter').value = state.codexFilter || 'all';
+    }
+    const filter = $('history-filter').value;
+    $('sync-history').textContent = chat ? '刷新 ChatGPT 列表' : '刷新本机历史';
+    $('sync-history').disabled = chat ? state.chatLoading || !canWork() : state.historySyncing || !state.ready;
+    $('history-status').hidden = false;
+    $('history-status').textContent = chat
+      ? (state.chatLoading ? '正在读取 ChatGPT 网页历史…' : state.chatError ? `读取失败：${state.chatError}` : state.chatLoadedAt ? `已连接 ChatGPT · ${formatDate(state.chatLoadedAt)}` : '')
+      : (state.historySyncing ? '正在同步本机历史…' : state.history.error || (state.history.lastSyncedAt ? '已同步 · ' + formatDate(state.history.lastSyncedAt) : ''));
     for (const workspace of state.workspaces) options.append(new Option(workspace.name, workspace.id));
     if ([...options.options].some(o => o.value === workspaceFilter)) options.value = workspaceFilter;
-    $('sync-history').disabled = state.historySyncing || !state.ready;
-    $('history-status').textContent = state.historySyncing ? '正在同步本机历史…' : state.history.error || (state.history.lastSyncedAt ? '已同步 · ' + formatDate(state.history.lastSyncedAt) : '');
-    const threads = state.threads.filter((thread) => (thread.kind === 'chat') === chat &&
+    const sourceThreads = chat ? state.chatThreads : state.threads;
+    const threads = sourceThreads.filter((thread) => (thread.kind === 'chat') === chat &&
       String(thread.title || '新会话').toLocaleLowerCase().includes(query) &&
-      (chat ? !thread.archived : (filter === 'archived' ? thread.archived : !thread.archived) &&
+      (chat ? (filter === 'archived' ? thread.archived : !thread.archived && filter !== 'desktop') : (filter === 'archived' ? thread.archived : !thread.archived) &&
         (filter !== 'desktop' || thread.source === 'desktop') && (filter !== 'web' || thread.source !== 'desktop') &&
         (!options.value || thread.workspaceId === options.value)));
     renderOwnershipControls();
     $('thread-count').textContent = threads.length;
-    if (!threads.length) list.append(el('p', 'thread-empty', query ? '没有找到匹配的会话。' : '这里会留下你的想法。\n开始第一段会话吧。'));
+    if (!threads.length) list.append(el('p', 'thread-empty', query ? '没有找到匹配的会话。' : chat ? state.chatLoading ? '正在读取你的 ChatGPT 历史会话…' : state.chatError || '这里还没有 ChatGPT 对话，直接输入问题开始第一段吧。' : '这里会留下你的想法。\n开始第一段会话吧。'));
     for (const thread of threads) {
       if (state.renamingThreadId === thread.id) {
         list.append(threadRenameRow(thread));
@@ -1135,7 +1198,13 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
         });
         row.append(button, ownership, rename, archive);
       } else {
-        row.append(button, rename);
+        const archive = el('button', 'thread-action thread-archive', thread.archived ? '还原' : '归档');
+        archive.type = 'button';
+        archive.disabled = state.autoContinuing || state.ownershipBusy || thread.draft;
+        archive.title = thread.archived ? `取消归档 ${thread.title || '对话'}` : `归档 ${thread.title || '对话'}`;
+        archive.setAttribute('aria-label', archive.title);
+        archive.addEventListener('click', async (event) => { event.stopPropagation(); await toggleArchive(thread); });
+        row.append(button, archive, rename);
       }
       list.append(row);
     }
@@ -1281,8 +1350,9 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       if (!save || !title || title === thread.title) { renderThreads(); return; }
       renderThreads();
       try {
-        const result = await rpc('thread/rename', { threadId: thread.id, name: title });
-        const current = state.threads.find(item => item.id === thread.id);
+        const isChat = thread.kind === 'chat';
+        const result = await rpc('thread/rename', { threadId: thread.id, name: title, ...(isChat ? { chatSource: 'chatgpt' } : {}) });
+        const current = (isChat ? state.chatThreads : state.threads).find(item => item.id === thread.id);
         if (current) current.title = result.title;
         if (state.selectedId === thread.id && state.meta) state.meta.title = result.title;
         renderThreads(); updateTitle();
@@ -1306,8 +1376,12 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   async function toggleArchive(thread) {
     const archived = !thread.archived;
     try {
-      await rpc(archived ? 'thread/archive' : 'thread/unarchive', { threadId: thread.id });
+      await rpc(archived ? 'thread/archive' : 'thread/unarchive', { threadId: thread.id, ...(thread.kind === 'chat' ? { chatSource: 'chatgpt' } : {}) });
       thread.archived = archived;
+      if (thread.kind === 'chat') {
+        const ct = state.chatThreads.find((t) => t.id === thread.id);
+        if (ct) ct.archived = archived;
+      }
       if (archived && state.selectedId === thread.id) {
         resetSelection();
         renderMessages(true);
@@ -1322,34 +1396,54 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   }
   function updateTitle() {
     const chat = state.viewKind === 'chat';
-    const meta = state.threads.find((t) => t.id === state.selectedId) || state.meta;
-    $('thread-title').textContent = state.thread ? meta?.title || state.thread.name || '新会话' : chat ? '开始聊天' : '开始一件新事情';
+    const meta = (chat ? state.chatThreads.find((t) => t.id === state.selectedId) : state.threads.find((t) => t.id === state.selectedId)) || state.meta;
+    $('thread-title').textContent = state.thread ? meta?.title || state.thread.name || '新会话' : chat ? 'ChatGPT' : '开始一件新事情';
     const workspace = state.workspaces.find((w) => w.id === meta?.workspaceId);
-    $('thread-subtitle').textContent = chat ? 'Pocket 本地轻会话（非 ChatGPT 网页历史）' : state.thread ? workspace?.name || '个人工作区' : '你的想法，在家里的电脑上继续';
+    $('thread-subtitle').textContent = chat ? (state.chatError ? 'ChatGPT 连接异常' : 'ChatGPT 网页版 · 家里浏览器实时接入') : state.thread ? workspace?.name || '个人工作区' : '你的想法，在家里的电脑上继续';
     $('chat-view-mode').setAttribute('aria-pressed', String(chat));
     $('codex-view-mode').setAttribute('aria-pressed', String(!chat));
     $('new-thread-label').textContent = chat ? '新建聊天' : '新建会话';
     $('welcome-title').textContent = chat ? '今天想聊点什么？' : '今天，想一起做点什么？';
-    $('welcome-copy').textContent = chat ? '这里使用 Pocket 本地轻会话，不会读取 chatgpt.com 网页历史。直接提问，或上传文件一起讨论。' : '选一个工作区，开始提问、整理思路或推进任务。';
+    $('welcome-copy').textContent = chat ? '这里连接的是你 ChatGPT 账号的真实会话，历史、发送与停止都与 ChatGPT 网页版实时同步。' : '选一个工作区，开始提问、整理思路或推进任务。';
     $('starter-grid').hidden = chat;
     $('work-mode-control').hidden = chat;
     $('files-button').textContent = chat ? '▱ 会话附件' : '▱ 工作区文件';
+    if (chat && state.meta?.archived) $('thread-subtitle').textContent = '已归档的 ChatGPT 对话（取消归档后可继续发送）';
     document.title = state.thread ? `${$('thread-title').textContent} · Pocket` : 'Pocket · 你的远程工作台';
   }
   function renderModels() {
+    const chat = state.viewKind === 'chat' || state.meta?.kind === 'chat';
+    const sourceModels = chat ? state.chatModels : state.models;
     const selected = $('model-select').value;
     $('model-select').replaceChildren();
-    if (!state.models.length) $('model-select').append(new Option('默认模型', ''));
-    else for (const model of state.models) $('model-select').append(new Option(model.displayName || model.model || model.id, model.model || model.id));
+    if (!sourceModels.length) $('model-select').append(new Option(chat ? 'Auto（自动选择）' : '默认模型', chat ? 'auto' : ''));
+    else for (const model of sourceModels) $('model-select').append(new Option(model.displayName || model.model || model.id, model.model || model.id));
     if ([...$('model-select').options].some((o) => o.value === selected)) $('model-select').value = selected;
-    else { const preferred = state.models.find((model) => model.isDefault); if (preferred) $('model-select').value = preferred.model || preferred.id; }
+    else { const preferred = sourceModels.find((model) => model.isDefault); if (preferred) $('model-select').value = preferred.model || preferred.id; }
+    $('effort-select').parentElement.hidden = chat;
+    $('fast-control').hidden = chat || $('fast-control').hidden;
     renderEfforts();
   }
   function defaultModelValue() {
+    if (state.viewKind === 'chat' || state.meta?.kind === 'chat') return state.chatModels.find((m) => m.isDefault)?.model || 'auto';
     const preferred = state.models.find((model) => model.isDefault) || state.models[0];
     return preferred?.model || preferred?.id || '';
   }
   function applyThreadPreferences(meta) {
+    if (meta?.kind === 'chat' || state.viewKind === 'chat') {
+      const models = state.chatModels.length ? state.chatModels : [{ model: 'auto', displayName: 'Auto（自动选择）' }];
+      const options = [...$('model-select').options];
+      if (!options.some((o) => models.some((m) => (m.model || m.id) === o.value))) {
+        $('model-select').replaceChildren(...models.map((m) => new Option(m.displayName || m.model || m.id, m.model || m.id)));
+      }
+      const desired = (!state.selectedId && state.draftModelChoice) || meta?.model || state.draftModelChoice || 'auto';
+      if ([...$('model-select').options].some((o) => o.value === desired)) $('model-select').value = desired;
+      else $('model-select').value = 'auto';
+      $('effort-select').parentElement.hidden = true;
+      $('fast-control').hidden = true;
+      return;
+    }
+    $('effort-select').parentElement.hidden = false;
     const saved = meta?.model;
     const model = saved && [...$('model-select').options].some((option) => option.value === saved) ? saved : defaultModelValue();
     if (model) $('model-select').value = model;
@@ -1379,7 +1473,17 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   async function saveThreadPreferences() {
     const threadId = state.selectedId;
     const model = $('model-select').value;
-    if (!threadId || !model || !canWork()) return;
+    if (!canWork()) return;
+    if (state.viewKind === 'chat' || state.meta?.kind === 'chat') {
+      state.draftModelChoice = model || 'auto';
+      if (!threadId) return;
+      try {
+        const result = await rpc('thread/preferences', { threadId, model, effort: '', chatSource: 'chatgpt' });
+        if (state.selectedId === threadId && state.meta) state.meta = { ...state.meta, ...result };
+      } catch (error) { toast(errorMessage(error), true); }
+      return;
+    }
+    if (!threadId || !model) return;
     const sequence = ++preferenceSaveSequence;
     const values = {
       threadId,
@@ -1397,9 +1501,48 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       toast(errorMessage(error), true);
     }
   }
+  async function openChatThread(threadId, { reconnect = false } = {}) {
+    const sequence = ++state.openSequence;
+    if (state.selectedId && state.selectedId !== threadId) state.drafts.set(state.selectedId, $('message-input').value);
+    try {
+      const result = await rpc('thread/open', { threadId, metaSource: 'chatgpt' }, 60000);
+      if (sequence !== state.openSequence) return false;
+      const sameThread = state.selectedId === threadId;
+      state.selectedId = threadId;
+      rememberSelectedThread(threadId);
+      state.thread = result.thread || { id: threadId, turns: [] };
+      state.thread.generatedImages = [];
+      state.needsHandoff = false;
+      state.nextHistoryCursor = null;
+      state.meta = result.meta || state.chatThreads.find((t) => t.id === threadId);
+      state.viewKind = 'chat';
+      ++preferenceSaveSequence;
+      applyThreadPreferences(state.meta);
+      state.activeTurnId = [...(state.thread.turns || [])].reverse().find((t) => t.status === 'inProgress')?.id || null;
+      state.compacting.delete(threadId);
+      state.optimistic = state.optimistic.filter((p) => {
+        if (p.threadId !== threadId) return true;
+        const delivered = (state.thread.turns || []).some((t) => (t.items || []).some((i) => i.type === 'userMessage' && userText(i) === p.text));
+        if (delivered) return false;
+        p.failed = p.failed || false;
+        return true;
+      });
+      state.nodes.clear();
+      if (!sameThread) $('message-input').value = state.drafts.get(threadId) || '';
+      updateTitle(); renderThreads(); renderMessages(true); renderRequests(); updateComposer(); resizeInput(); closeSidebar();
+      if (!reconnect && !mobileLayout.matches) $('message-input').focus();
+      return true;
+    } catch (error) {
+      if (sequence === state.openSequence && !reconnect) toast(errorMessage(error), true);
+      return false;
+    }
+  }
+
   async function openThread(threadId, { reconnect = false } = {}) {
     if (!canWork()) { if (!reconnect) toast('工作台尚未连接，请稍等。', true); return false; }
     if (blockWhileAutoContinuing()) return false;
+    const knownChat = state.chatThreads.find((t) => t.id === threadId) || (state.viewKind === 'chat' ? state.chatThreads.find((t) => t.draft && t.id === threadId) : null);
+    if (state.viewKind === 'chat' || knownChat) return await openChatThread(threadId, { reconnect });
     const sequence = ++state.openSequence;
     if (state.selectedId) state.drafts.set(state.selectedId, $('message-input').value);
     try {
@@ -1507,7 +1650,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('create-error').hidden = true;
     updateComposer();
     try {
-      const params = chat ? { kind } : { workspaceId };
+      const params = chat ? { kind, chatSource: 'chatgpt' } : { workspaceId };
       if (!chat) params.permission = state.permissionChoice || state.defaultPermission;
       if ($('model-select').value) params.model = $('model-select').value;
       if ($('effort-select').value) params.effort = $('effort-select').value;
@@ -1529,7 +1672,9 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       state.skills = []; state.skillsThreadId = null; state.skillsLoading = false; state.skillsError = ''; state.skillsPromise = null;
       state.slashItems = []; state.slashActiveId = ''; state.slashDismissedValue = null;
       state.nodes.clear();
-      if (!state.threads.some((t) => t.id === state.selectedId)) state.threads.unshift(state.meta);
+      if (chat) {
+        state.chatThreads = [state.meta, ...state.chatThreads.filter((t) => t.id !== state.selectedId)];
+      } else if (!state.threads.some((t) => t.id === state.selectedId)) state.threads.unshift(state.meta);
       $('message-input').value = draft;
       if ($('new-thread-dialog').open) $('new-thread-dialog').close();
       updateTitle(); renderThreads(); renderMessages(true); renderRequests(); resizeInput();
@@ -1593,6 +1738,29 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     if (item.type === 'userMessage') state.optimistic = state.optimistic.filter((pending) => pending.threadId !== state.selectedId || pending.text !== userText(item));
   }
   function handleEvent(method, params) {
+    if (method === 'chat/thread/refreshed') {
+      if (state.selectedId === params.threadId) {
+        state.thread = { id: params.threadId, turns: params.turns || [] };
+        if (params.meta) {
+          state.meta = { ...state.meta, ...params.meta };
+          applyThreadPreferences(state.meta);
+        }
+        state.activeTurnId = null;
+        state.nodes.clear();
+        renderMessages(true); updateTitle(); updateComposer();
+      }
+      return;
+    }
+    if (method === 'chat/items/snapshot') {
+      if (params.threadId === state.selectedId) {
+        const turn = ensureTurn(params.turnId);
+        for (const item of params.items || []) upsertItem(params.turnId, item);
+        if (turn) turn.status = 'inProgress';
+        state.activeTurnId = params.turnId;
+        scheduleRender(); updateComposer();
+      }
+      return;
+    }
     if ((method === 'turn/completed' || method === 'thread/compacted') && params.threadId) {
       state.compacting.delete(params.threadId);
       if (method === 'thread/compacted') {
@@ -1620,6 +1788,16 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       if (!incoming?.id) return;
       const turn = ensureTurn(incoming.id);
       mergeTurn(turn, incoming);
+      if (method === 'turn/started' && params.threadId && params.draftHandoff) {
+        // New ChatGPT conversation created on first send: its turn already holds user+assistant items.
+        if (state.selectedId === params.threadId || state.meta?.draft) {
+          state.selectedId = params.threadId;
+          rememberSelectedThread(params.threadId);
+          if (!state.meta || state.meta.id !== params.threadId) state.meta = { id: params.threadId, kind: 'chat', chatSource: 'chatgpt', title: userText(incoming.items?.find((i) => i.type === 'userMessage') || {}) || 'ChatGPT 对话', model: $('model-select').value || 'auto' };
+          state.thread = { id: params.threadId, turns: [turn], generatedImages: [] };
+          state.nodes.clear();
+        }
+      }
       for (const item of turn.items) if (item.type === 'userMessage') state.optimistic = state.optimistic.filter((pending) => pending.threadId !== state.selectedId || pending.text !== userText(item));
       state.activeTurnId = method === 'turn/started' ? incoming.id : state.activeTurnId === incoming.id ? null : state.activeTurnId;
       if (method === 'turn/completed') {
@@ -2013,6 +2191,71 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     const attachments = [...currentAttachments()];
     let selectedSkill = null;
     if (!canWork()) return;
+    const inChatView = state.viewKind === 'chat' || state.meta?.kind === 'chat';
+    if (inChatView) {
+      if (!text && !attachments.length) return;
+      if (state.sending || state.uploading || state.activeTurnId) {
+        if (state.activeTurnId) toast('ChatGPT 正在回答这条对话，请先点「停止」或等它说完。', true);
+        return;
+      }
+      if (state.meta?.archived) { toast('已归档的 ChatGPT 对话请先取消归档再发送。', true); return; }
+      if (text.startsWith('/') && parseSlashText(text)) { toast('聊天页直接输入问题即可，不需要斜杠命令。', true); return; }
+      const draftKey = state.selectedId || 'draft:chat';
+      state.sending = true;
+      updateComposer();
+      try {
+        if (!state.selectedId || state.meta?.draft) {
+          const draftInput = $('message-input').value;
+          if (!state.selectedId) {
+            const ok = await createThread('chat');
+            if (!ok) return;
+            $('message-input').value = draftInput;
+          }
+        }
+        const threadId = state.selectedId;
+        const clientMessageId = crypto.randomUUID();
+        const pendingText = [text || '请查看附加文件。', attachments.length ? '附件：' + attachments.map((f) => f.name).join('、') : ''].filter(Boolean).join('\n');
+        const pending = { id: `optimistic-${clientMessageId}`, threadId, steering: false, text: pendingText, knownTurnIds: (state.thread?.turns || []).map((t) => t.id) };
+        state.optimistic.push(pending);
+        $('message-input').value = ''; state.drafts.set(threadId, ''); state.attachments.delete(threadId);
+        resizeInput(); renderMessages(true); renderAttachments();
+        const model = $('model-select').value || state.meta?.model || 'auto';
+        const result = await rpc('turn/send', { threadId, text, clientMessageId, attachments: attachments.map((f) => f.path), model, chatSource: 'chatgpt' }, 120000);
+        state.optimistic = state.optimistic.filter((p) => p !== pending);
+        if (result.replacedDraftId) {
+          state.chatThreads = state.chatThreads.filter((t) => t.id !== result.replacedDraftId);
+          state.drafts.delete(result.replacedDraftId);
+        }
+        const newId = result.conversationId || threadId;
+        if (newId !== threadId || result.meta) {
+          state.selectedId = newId;
+          rememberSelectedThread(newId);
+          if (result.meta) {
+            state.meta = result.meta;
+            state.chatThreads = [result.meta, ...state.chatThreads.filter((t) => t.id !== newId)];
+          }
+        }
+        if (result.turn && result.turn.items?.length) {
+          const turn = ensureTurn(result.turn.id);
+          if (turn) mergeTurn(turn, result.turn);
+          // Keep the user message visible under turn-... until canonical refresh arrives
+          const userTurnId = 'turn-' + result.turn.id;
+          if (!state.thread.turns.some((t) => t.id === userTurnId) && result.items) {
+            state.thread.turns.push({ id: userTurnId, status: 'completed', items: result.items.filter((i) => i.type === 'userMessage') });
+          }
+        }
+        state.activeTurnId = result.turn?.status === 'inProgress' ? result.turn.id : null;
+        updateTitle(); renderThreads(); renderMessages(true); updateComposer();
+      } catch (error) {
+        if (error.uncertain) toast('网络等待超时，请检查对话是否已开始回复（不会自动重发）。', true);
+        else {
+          toast(errorMessage(error), true);
+          if (!$('message-input').value) { $('message-input').value = text; state.attachments.set(state.selectedId, attachments); resizeInput(); renderAttachments(); }
+        }
+        state.optimistic = state.optimistic.filter((p) => p.threadId !== state.selectedId);
+      } finally { state.sending = false; renderMessages(); updateComposer(); }
+      return;
+    }
     if (text === '/') { toast('请选择命令或技能，或继续输入内容。', true); return; }
     const slash = parseSlashText(text);
     if (slash) {
@@ -2094,6 +2337,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   function resizeInput() { $('message-input').style.height = 'auto'; $('message-input').style.height = `${Math.min($('message-input').scrollHeight, 160)}px`; }
   async function syncHistory() {
     if (state.historySyncing || !state.ready) return;
+    if (state.viewKind === 'chat') { await loadChatGptThreads({ silent: false }); return; }
     state.historySyncing = true; renderThreads();
     try {
       const result = await rpc('history/sync', {}, 90000);

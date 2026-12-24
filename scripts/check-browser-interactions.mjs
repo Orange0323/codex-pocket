@@ -148,7 +148,65 @@ function fakeHandoffRunner({ manifestPath, requestDir }) {
   })();
   return { wait: () => wait };
 }
-const gateway = createGateway({ root, dataDir, history, handoffRunner: fakeHandoffRunner, password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', defaultModel: 'new-model', defaultEffort: 'ultra', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
+const chatGptBridge = {
+  threads: new Map([
+    ['cg-1', {
+      meta: { id: 'cg-1', title: 'ChatGPT历史甲', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 3000 },
+      turns: [
+        { id: 'turn-u1', status: 'completed', items: [{ id: 'u1', type: 'userMessage', content: [{ type: 'text', text: '你好 ChatGPT' }] }] },
+        { id: 'turn-a1', status: 'completed', items: [{ id: 'a1', type: 'agentMessage', text: '这是来自 ChatGPT 网页的真实回答。' }] },
+      ],
+    }],
+    ['cg-2', { meta: { id: 'cg-2', title: '已归档的 ChatGPT 对话', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: true, updatedAt: 2000 }, turns: [] }],
+  ]),
+  running: new Map(),
+  calls: [],
+  cdp: { close() {} },
+  async listThreads() { this.calls.push('listThreads'); return [...this.threads.values()].map((x) => ({ ...x.meta })); },
+  async getModels() { return [{ id: 'auto', model: 'auto', displayName: 'Auto（自动选择）', isDefault: true, supportedReasoningEfforts: [] }, { id: 'gpt-6', model: 'gpt-6', displayName: 'GPT-6', isDefault: false, supportedReasoningEfforts: [] }]; },
+  async getThread(id) {
+    this.calls.push(['getThread', id]);
+    if (!this.threads.has(id)) throw new Error('missing chatgpt thread');
+    const entry = this.threads.get(id);
+    return { thread: { id, turns: structuredClone(entry.turns) }, meta: { ...entry.meta } };
+  },
+  isRunning(id) { return this.running.has(id); },
+  getRunningTurn(id) { return this.running.get(id) || null; },
+  async stop(id) { this.calls.push(['stop', id]); this.running.delete(id); },
+  async renameThread(id, title) { this.calls.push(['rename', id, title]); const t = this.threads.get(id); t.meta.title = title; return t.meta; },
+  async setArchived(id, archived) { this.calls.push(['archive', id, archived]); const t = this.threads.get(id); t.meta.archived = archived; return t.meta; },
+  startTurn(params) {
+    this.calls.push(['startTurn', { threadId: params.threadId, text: params.text, model: params.model }]);
+    const realId = params.threadId || 'cg-new-9';
+    const turnId = 'cg-run-' + Date.now();
+    const meta = this.threads.get(realId)?.meta || { id: realId, title: params.displayText.slice(0, 40), kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: Date.now() };
+    const userItems = [{ id: 'u-' + turnId, type: 'userMessage', content: [{ type: 'text', text: params.displayText }] }];
+    const entry = this.threads.get(realId) || { meta, turns: [] };
+    entry.meta = meta;
+    entry.turns.push({ id: 'turn-' + turnId, status: 'inProgress', items: structuredClone(userItems) });
+    this.threads.set(realId, entry);
+    const self = this;
+    const ready = Promise.resolve({ conversationId: realId, turnId, meta, items: structuredClone(userItems) });
+    const promise = (async () => {
+      await ready;
+      self.running.set(realId, { id: turnId, status: 'inProgress', items: structuredClone(userItems) });
+      params.onEvent('chat/thread/started', { threadId: realId, turnId, meta, items: structuredClone(userItems) });
+      await pause(450);
+      if (!self.running.has(realId)) return;
+      params.onEvent('item/agentMessage/delta', { threadId: realId, turnId, itemId: 'agent-' + turnId, delta: '流式第一句 ' });
+      await pause(450);
+      params.onEvent('item/agentMessage/delta', { threadId: realId, turnId, itemId: 'agent-' + turnId, delta: '完整回答' });
+      entry.turns[entry.turns.length - 1].items.push({ id: 'agent-' + turnId, type: 'agentMessage', text: '流式第一句 完整回答' });
+      params.onEvent('item/completed', { threadId: realId, turnId, item: { id: 'agent-' + turnId, type: 'agentMessage', text: '流式第一句 完整回答' } });
+      params.onEvent('turn/completed', { threadId: realId, turn: { id: turnId, status: 'completed', items: entry.turns[entry.turns.length - 1].items } });
+      self.running.delete(realId);
+      params.onEvent('chat/thread/refreshed', { threadId: realId, turns: structuredClone(entry.turns), meta: { ...meta, title: params.threadId ? meta.title : 'ChatGPT自动标题' } });
+    })();
+    promise.catch(() => {});
+    return { turnId, readyPromise: ready, promise };
+  },
+};
+const gateway = createGateway({ root, dataDir, history, handoffRunner: fakeHandoffRunner, password: 'browser-fixture-password', backend, chatgptBridge: chatGptBridge, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', defaultModel: 'new-model', defaultEffort: 'ultra', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
 let edge, socket;
 try {
   const port = await gateway.listen(), origin = `http://127.0.0.1:${port}`;
@@ -664,6 +722,52 @@ try {
   await until(() => evaluate(`document.documentElement.dataset.theme === 'light' && localStorage.getItem('codex-pocket:theme') === 'light'`));
   await assertReadable('light mode restored');
   console.log(JSON.stringify({ phase: 'claude-dark-mode', mobile, toggled: true, persisted: true, contrastClean: true }));
+
+  // ChatGPT web history bridge regression (isolated bridge, never touches Codex backend for chat turns).
+  const codexTurnStartBeforeChat = backend.calls.filter((c) => c.method === 'turn/start').length;
+  await evaluate(`document.getElementById('codex-view-mode').click(); document.getElementById('chat-view-mode').click()`);
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('ChatGPT历史甲'))`));
+  assert.equal(await evaluate(`document.getElementById('history-filter').value`), 'chat-all');
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('ChatGPT历史甲')).click()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent==='ChatGPT历史甲' && document.getElementById('messages').textContent.includes('这是来自 ChatGPT 网页的真实回答。')`));
+  assert.equal(await evaluate(`document.getElementById('model-select').value`), 'auto');
+  assert.equal(await evaluate(`Array.from(document.getElementById('model-select').options).some(o=>o.value==='new-model')`), false);
+  assert.match(await evaluate(`document.getElementById('thread-subtitle').textContent`), /ChatGPT 网页版/);
+  await assertReadable('chatgpt conversation light');
+  // Switch model to GPT-6 then send a message and observe streaming.
+  await evaluate(`(()=>{const s=document.getElementById('model-select');s.value='gpt-6';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await setComposer('从 Pocket 发给 ChatGPT 的消息');
+  await click('#send-button');
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('流式第一句')`));
+  assert.equal(await evaluate(`document.getElementById('messages').textContent.includes('从 Pocket 发给 ChatGPT 的消息')`), true);
+  assert.equal(await evaluate(`Boolean(document.getElementById('stop-button').hidden)`), false);
+  await assertReadable('chatgpt streaming dark ready');
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('流式第一句 完整回答') && document.getElementById('stop-button').hidden`), { timeout: 10000 }).catch(() => {});
+  for (let i = 0; i < 50 && !(await evaluate(`document.getElementById('stop-button').hidden && document.getElementById('messages').textContent.includes('流式第一句 完整回答')`)); i++) await pause(100);
+  assert.equal(await evaluate(`document.getElementById('stop-button').hidden`), true);
+  assert.equal(backend.calls.filter((c) => c.method === 'turn/start').length, codexTurnStartBeforeChat);
+
+  // Stop path on an active ChatGPT reply
+  chatGptBridge.running.set('cg-1', { id: 'cg-manual-turn', status: 'inProgress', items: [{ id: 'u-man', type: 'userMessage', content: [{ type: 'text', text: '长问题' }] }] });
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('ChatGPT历史甲')).click()`);
+  await until(() => evaluate(`!document.getElementById('stop-button').hidden`));
+  await click('#stop-button');
+  await until(() => chatGptBridge.calls.some((c) => Array.isArray(c) && c[0] === 'stop' && c[1] === 'cg-1'));
+
+  // Filter archived, unarchive via archive button
+  await evaluate(`(()=>{const f=document.getElementById('history-filter');f.value='archived';f.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('已归档的 ChatGPT 对话'))`));
+  assert.equal(await evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('ChatGPT历史甲'))`), false);
+  await evaluate(`Array.from(document.querySelectorAll('.thread-archive')).find(e=>e.getAttribute('aria-label').startsWith('取消归档')).click()`);
+  await until(() => chatGptBridge.calls.some((c) => Array.isArray(c) && c[0] === 'archive' && c[1] === 'cg-2' && c[2] === false));
+
+  // Switch back to Codex restores Codex list and filters cleanly
+  await evaluate(`document.getElementById('codex-view-mode').click()`);
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('交互验证'))`));
+  assert.equal(await evaluate(`document.getElementById('history-filter').value`), 'all');
+  assert.equal(await evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('ChatGPT'))`), false);
+  assert.deepEqual(errors, [], 'ChatGPT chat view must not throw client errors');
+  console.log(JSON.stringify({ phase: 'chatgpt-web-bridge', mobile, historyListed: true, streamed: true, stopped: true, archivedFiltered: true, codexIsolated: true }));
   console.log(JSON.stringify({ phase: 'submitted', mobile, errors: errors.map(e => e.text) }));
   assert.equal(errors.length, 0);
   }

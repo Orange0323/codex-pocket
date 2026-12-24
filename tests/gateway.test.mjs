@@ -210,7 +210,67 @@ class Client {
   event(method) { return once(this.notifications, method).then(([data]) => data); }
 }
 
-async function fixture(t, { clash = null, workspaceStore = null, historyEnabled = false, defaultModel, defaultEffort, handoffRunner = null } = {}) {
+class FakeChatGptBridge {
+  constructor() {
+    this.threads = new Map();
+    this.running = new Map();
+    this.calls = [];
+    this.cdp = { close: () => {} };
+  }
+  async listThreads() {
+    this.calls.push(['listThreads']);
+    return [...this.threads.values()].map((x) => ({ ...x.meta })).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+  async getModels() {
+    return [
+      { id: 'auto', model: 'auto', displayName: 'Auto（自动选择）', isDefault: true, supportedReasoningEfforts: [] },
+      { id: 'gpt-6', model: 'gpt-6', displayName: 'GPT-6', isDefault: false, supportedReasoningEfforts: [] },
+    ];
+  }
+  async getThread(id) {
+    this.calls.push(['getThread', id]);
+    if (!this.threads.has(id)) throw new Error('ChatGPT thread missing');
+    const t = this.threads.get(id);
+    return { thread: { id, turns: structuredClone(t.turns || []) }, meta: { ...t.meta } };
+  }
+  isRunning(id) { return this.running.has(id); }
+  getRunningTurn(id) { return this.running.get(id) || null; }
+  async renameThread(id, title) {
+    this.calls.push(['renameThread', id, title]);
+    const item = this.threads.get(id); item.meta.title = title; item.meta.updatedAt = Date.now(); return item.meta;
+  }
+  async setArchived(id, archived) {
+    this.calls.push(['setArchived', id, archived]);
+    const item = this.threads.get(id); item.meta.archived = archived; item.meta.updatedAt = Date.now(); return item.meta;
+  }
+  async stop(id) { this.calls.push(['stop', id]); this.running.delete(id); }
+  startTurn(params) {
+    this.calls.push(['startTurn', { threadId: params.threadId, text: params.text, displayText: params.displayText, model: params.model, effort: params.effort }]);
+    const realId = params.threadId || 'cg-real-' + Math.random().toString(36).slice(2, 10);
+    const turnId = 'cg-turn-' + Math.random().toString(36).slice(2, 8);
+    const meta = { id: realId, title: (params.displayText || params.text).slice(0, 48), kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: Date.now() };
+    const userItems = [{ id: 'u-' + turnId, type: 'userMessage', content: [{ type: 'text', text: params.displayText || params.text }] }];
+    this.threads.set(realId, { meta, turns: [{ id: 'turn-' + turnId, status: 'inProgress', items: [...structuredClone(userItems), { id: 'agent-' + turnId, type: 'agentMessage', text: 'CHAT_REPLY_OK' }] }] });
+    const ready = Promise.resolve({ conversationId: realId, turnId, meta, items: structuredClone(userItems) });
+    const self = this;
+    const run = {
+      turnId,
+      readyPromise: ready,
+      promise: (async () => {
+        await ready;
+        params.onEvent('chat/thread/started', { threadId: realId, turnId, meta, items: structuredClone(userItems) });
+        params.onEvent('item/agentMessage/delta', { threadId: realId, turnId, itemId: 'agent-' + turnId, delta: 'CHAT_REPLY_OK' });
+        params.onEvent('turn/completed', { threadId: realId, turn: { id: turnId, status: 'completed', items: [...structuredClone(userItems), { id: 'agent-' + turnId, type: 'agentMessage', text: 'CHAT_REPLY_OK' }] } });
+        self.running.delete(realId);
+      })(),
+    };
+    this.running.set(realId, { id: turnId, status: 'inProgress', items: structuredClone(userItems) });
+    run.promise.then(() => { self.running.delete(realId); });
+    return run;
+  }
+}
+
+async function fixture(t, { clash = null, workspaceStore = null, historyEnabled = false, defaultModel, defaultEffort, handoffRunner = null, chatgptBridge = null } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'codex-pocket-gateway-'));
   await mkdir(path.join(root, 'public'));
   await mkdir(path.join(root, '.data'));
@@ -225,7 +285,8 @@ async function fixture(t, { clash = null, workspaceStore = null, historyEnabled 
     backend.threads.set('desktop-1', { id: 'desktop-1', name: 'Desktop task', source: 'vscode', cwd: config.workspaces[0].path, updatedAt: 1000, historyMode: 'paginated', status: { type: 'notLoaded' }, turns: Array.from({ length: 7 }, (_, i) => ({ id: 'old-' + i, status: 'completed', items: [{ id: 'message-' + i, type: 'agentMessage', text: 'historical ' + i }] })) });
     history = new CodexHistory({ backend, dataDir: path.join(root, '.data') });
   }
-  const gateway = createGateway({ root, config, backend, clash, workspaceStore, history, handoffRunner, generatedImagesRoot: path.join(root, 'generated_images'), password: 'correct-test-password' });
+  const cgFake = chatgptBridge || new FakeChatGptBridge();
+  const gateway = createGateway({ root, config, backend, clash, workspaceStore, history, handoffRunner, generatedImagesRoot: path.join(root, 'generated_images'), password: 'correct-test-password', chatgptBridge: cgFake });
   const port = await gateway.listen();
   const origin = `http://127.0.0.1:${port}`;
   const clients = [];
@@ -264,7 +325,7 @@ async function fixture(t, { clash = null, workspaceStore = null, historyEnabled 
       });
     });
   }
-  return { root, backend, config, gateway, origin, login, connect, rejectedSocket, history };
+  return { root, backend, config, gateway, origin, login, connect, rejectedSocket, history, cgFake };
 }
 
 test('password login creates HttpOnly session; wrong password and foreign origins fail', async t => {
@@ -1820,4 +1881,101 @@ test('skills are listed without paths and invoked through server-resolved SkillU
   const chat = await client.rpc('thread/create', { kind: 'chat' });
   await assert.rejects(client.rpc('skills/list', { threadId: chat.thread.id }), { code: 'SKILL_UNAVAILABLE' });
   await assert.rejects(client.rpc('turn/send', { threadId: chat.thread.id, text: 'x', skillId: 'review', clientMessageId: 'chat-skill' }), { code: 'SKILL_UNAVAILABLE' });
+});
+
+test('ChatGPT SSE parser reconstructs initial messages, appends and stream completion', async () => {
+  const { parseConversationSse } = await import('../lib/chatgpt-bridge.mjs');
+  const sse = [
+    'event: delta_encoding\ndata: "v1"\n\n',
+    'data: ' + JSON.stringify({ type: 'input_message', input_message: { id: 'u-1', author: { role: 'user' }, content: { content_type: 'text', parts: ['hi'] } } }) + '\n\n',
+    'data: ' + JSON.stringify({ p: '', o: 'add', v: { message: { id: 'a-1', conversation_id: 'conv-123', author: { role: 'assistant' }, content: { content_type: 'text', parts: ['Hel'] }, status: 'in_progress' } } }) + '\n\n',
+    'data: ' + JSON.stringify({ p: '/message/content/parts/0', o: 'append', v: 'lo ' }) + '\n\n',
+    'data: ' + JSON.stringify({ o: 'patch', v: [{ p: '/message/content/parts/0', o: 'append', v: 'world' }, { p: '/message/status', o: 'replace', v: 'finished_successfully' }] }) + '\n\n',
+    'data: ' + JSON.stringify({ type: 'message_stream_complete', conversation_id: 'conv-123' }) + '\n\n',
+  ].join('');
+  const parsed = parseConversationSse(sse);
+  assert.equal(parsed.conversationId, 'conv-123');
+  assert.equal(parsed.inputMessageId, 'u-1');
+  assert.equal(parsed.complete, true);
+  assert.deepEqual(parsed.segments.map((s) => s.text), ['Hello world']);
+});
+
+test('ChatGPT bridge turns follow current_node branch and skip tool/thought noise', async () => {
+  const { buildTurns } = await import('../lib/chatgpt-bridge.mjs');
+  const conversation = {
+    current_node: 'm4',
+    mapping: {
+      root: { children: ['m1'], message: { id: 'root', parent: null, author: { role: 'system' }, content: { content_type: 'text', parts: [''] } } },
+      m1: { parent: 'root', children: ['m2'], message: { id: 'm1', parent: 'root', author: { role: 'user' }, content: { content_type: 'text', parts: ['第一问'] } } },
+      m2: { parent: 'm1', children: ['m3'], message: { id: 'm2', parent: 'm1', author: { role: 'assistant' }, channel: 'analysis', recipient: 'web.run', content: { content_type: 'text', parts: ['thinking'] } } },
+      m3: { parent: 'm2', children: ['m4'], message: { id: 'm3', parent: 'm2', author: { role: 'assistant' }, channel: 'final', content: { content_type: 'text', parts: ['**答案一**'] } } },
+      m4: { parent: 'm3', children: [], message: { id: 'm4', parent: 'm3', author: { role: 'user' }, content: { content_type: 'multimodal_text', parts: ['第二问', { content_type: 'image_asset_pointer' }] } } },
+      alt: { parent: 'm1', children: [], message: { id: 'alt', parent: 'm1', author: { role: 'assistant' }, channel: 'final', content: { content_type: 'text', parts: ['未选中分支'] } } },
+    },
+  };
+  const { turns, currentNode } = buildTurns(conversation);
+  assert.equal(currentNode, 'm4');
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0].items.length, 2);
+  assert.equal(turns[0].items[1].text, '**答案一**');
+  assert.equal(turns[1].items[0].content[0].text.includes('第二问'), true);
+  assert.equal(JSON.stringify(turns).includes('未选中分支'), false);
+});
+
+test('ChatGPT chat view lists real conversations, streams replies, isolates Codex threads and supports stop/archive/rename', async t => {
+  const f = await fixture(t);
+  f.cgFake.threads.set('cg-existing-1', {
+    meta: { id: 'cg-existing-1', title: '历史 ChatGPT 会话', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: 2000 },
+    turns: [{ id: 'turn-old', status: 'completed', items: [{ id: 'u-old', type: 'userMessage', content: [{ type: 'text', text: '老问题' }] }, { id: 'a-old', type: 'agentMessage', text: '老回答' }] }],
+  });
+  const client = await f.connect();
+  const listed = await client.rpc('chatgpt/list');
+  assert.equal(listed.threads.length, 1);
+  assert.equal(listed.threads[0].id, 'cg-existing-1');
+  assert.equal(listed.threads[0].chatSource, 'chatgpt');
+  assert.ok(listed.models.some((m) => m.model === 'auto'));
+
+  // Opening an existing ChatGPT thread returns its turns and never resumes Codex.
+  const codexCallsBefore = f.backend.calls.length;
+  const opened = await client.rpc('thread/open', { threadId: 'cg-existing-1', metaSource: 'chatgpt' });
+  assert.equal(opened.meta.chatSource, 'chatgpt');
+  assert.equal(opened.thread.turns.length, 1);
+  assert.equal(f.backend.calls.length, codexCallsBefore);
+
+  // Existing thread send: events arrive under the real conversation id; no Codex turn/start happens.
+  const deltas = [];
+  const done = new Promise((resolve) => {
+    const handler = (outer) => {
+      const p = outer?.params || outer;
+      if (outer?.method !== 'turn/completed' || p?.threadId !== 'cg-existing-1') return;
+      deltas.push(p);
+      resolve(p);
+    };
+    client.notifications.on('codex/event', handler);
+  });
+  const sent = await client.rpc('turn/send', { threadId: 'cg-existing-1', chatSource: 'chatgpt', text: '接着聊', model: 'gpt-6', clientMessageId: 'msg-1' });
+  assert.equal(sent.conversationId, 'cg-existing-1');
+  await done;
+  assert.equal(f.backend.calls.filter((c) => c.method === 'turn/start').length, 0);
+  assert.ok(f.cgFake.calls.some((c) => c[0] === 'startTurn' && c[1].threadId === 'cg-existing-1' && c[1].model === 'gpt-6'));
+
+  // Rename and archive round-trip through bridge, never Codex backend.
+  await client.rpc('thread/rename', { threadId: 'cg-existing-1', name: '改名后的 ChatGPT 对话' });
+  assert.equal(f.cgFake.threads.get('cg-existing-1').meta.title, '改名后的 ChatGPT 对话');
+  await client.rpc('thread/archive', { threadId: 'cg-existing-1' });
+  assert.equal(f.cgFake.threads.get('cg-existing-1').meta.archived, true);
+  await assert.rejects(client.rpc('turn/send', { threadId: 'cg-existing-1', chatSource: 'chatgpt', text: 'x', clientMessageId: 'msg-archived' }), { code: 'THREAD_ARCHIVED' });
+  await client.rpc('thread/unarchive', { threadId: 'cg-existing-1' });
+  assert.equal(f.cgFake.threads.get('cg-existing-1').meta.archived, false);
+
+  // Brand-new chat: thread/create returns a draft, first turn/send creates a new real ChatGPT conversation id.
+  const draft = await client.rpc('thread/create', { kind: 'chat', chatSource: 'chatgpt', model: 'auto' });
+  assert.equal(draft.draft, true);
+  assert.equal(draft.meta.kind, 'chat');
+  const draftOpen = await client.rpc('thread/open', { threadId: draft.thread.id });
+  assert.deepEqual(draftOpen.thread.turns, []);
+  const newSent = await client.rpc('turn/send', { threadId: draft.thread.id, chatSource: 'chatgpt', text: '新对话第一句', model: 'auto', clientMessageId: 'msg-new' });
+  assert.ok(newSent.conversationId.startsWith('cg-real-'));
+  assert.equal(newSent.replacedDraftId, draft.thread.id);
+  assert.equal(f.backend.calls.filter((c) => c.method === 'turn/start').length, 0);
 });
