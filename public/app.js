@@ -1739,15 +1739,20 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   }
   function handleEvent(method, params) {
     if (method === 'chat/thread/refreshed') {
+      if (params.meta) {
+        state.chatThreads = [params.meta, ...state.chatThreads.filter((t) => t.id !== params.meta.id)];
+      }
       if (state.selectedId === params.threadId) {
         state.thread = { id: params.threadId, turns: params.turns || [] };
         if (params.meta) {
-          state.meta = { ...state.meta, ...params.meta };
+          const keepModel = state.meta?.model;
+          state.meta = { ...state.meta, ...params.meta, model: keepModel || params.meta.model };
           applyThreadPreferences(state.meta);
         }
         state.activeTurnId = null;
+        state.optimistic = state.optimistic.filter((p) => p.threadId !== params.threadId);
         state.nodes.clear();
-        renderMessages(true); updateTitle(); updateComposer();
+        renderMessages(true); updateTitle(); renderThreads(); updateComposer();
       }
       return;
     }
@@ -1788,18 +1793,30 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       if (!incoming?.id) return;
       const turn = ensureTurn(incoming.id);
       mergeTurn(turn, incoming);
-      if (method === 'turn/started' && params.threadId && params.draftHandoff) {
-        // New ChatGPT conversation created on first send: its turn already holds user+assistant items.
-        if (state.selectedId === params.threadId || state.meta?.draft) {
+      if (method === 'turn/started' && params.threadId && (params.draftHandoff || params.draftId || state.meta?.draft || state.selectedId === params.threadId)) {
+        // Draft -> real ChatGPT conversation: switch id without dropping pending turns.
+        const prevId = params.draftId || (state.meta?.draft ? state.selectedId : null);
+        const switching = state.selectedId !== params.threadId;
+        if (switching && prevId && prevId !== params.threadId) {
+          const draftText = state.drafts.get(prevId);
+          state.drafts.delete(prevId);
+          if (draftText) state.drafts.set(params.threadId, draftText);
+          state.chatThreads = state.chatThreads.filter((t) => t.id !== prevId);
+          for (const item of state.optimistic) if (item.threadId === prevId) item.threadId = params.threadId;
+        }
+        if (switching || state.meta?.draft) {
+          const oldTurns = state.thread?.turns || [];
+          const oldModel = state.meta?.model || $('model-select').value || 'auto';
           state.selectedId = params.threadId;
           rememberSelectedThread(params.threadId);
-          if (!state.meta || state.meta.id !== params.threadId) state.meta = { id: params.threadId, kind: 'chat', chatSource: 'chatgpt', title: userText(incoming.items?.find((i) => i.type === 'userMessage') || {}) || 'ChatGPT 对话', model: $('model-select').value || 'auto' };
-          state.thread = { id: params.threadId, turns: [turn], generatedImages: [] };
+          state.meta = { id: params.threadId, kind: 'chat', chatSource: 'chatgpt', draft: false, title: userText(incoming.items?.find((i) => i.type === 'userMessage') || {}) || 'ChatGPT 对话', model: oldModel };
+          state.thread = { id: params.threadId, turns: [...oldTurns.filter((t) => t.id !== turn.id), turn], generatedImages: [] };
           state.nodes.clear();
+          updateTitle(); renderThreads();
         }
       }
       for (const item of turn.items) if (item.type === 'userMessage') state.optimistic = state.optimistic.filter((pending) => pending.threadId !== state.selectedId || pending.text !== userText(item));
-      state.activeTurnId = method === 'turn/started' ? incoming.id : state.activeTurnId === incoming.id ? null : state.activeTurnId;
+      state.activeTurnId = method === 'turn/started' ? incoming.id : (state.activeTurnId === incoming.id || params.meta?.kind === 'chat' || state.meta?.kind === 'chat') ? null : state.activeTurnId;
       if (method === 'turn/completed') {
         // Questions can be nonblocking and outlive a turn. Only the gateway's
         // request/resolved event (using its public ID) may dismiss these cards.

@@ -1,0 +1,200 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ChatGptBridge, parseConversationSse, slugFromModelLabel } from '../lib/chatgpt-bridge.mjs';
+
+function sseLines(lines) {
+  return lines.map((obj) => 'data: ' + JSON.stringify(obj) + '\n\n').join('');
+}
+
+function makeMockBridge({ convId = 'conv-real-0001-aaaa-bbbb-cccccccccccc', sseChunks = [], status = 200, urlAfterSend = null } = {}) {
+  const b = new ChatGptBridge();
+  const events = [];
+  const calls = [];
+  const state = {
+    path: '/',
+    ceText: '',
+    clickedSend: false,
+    pollCount: 0,
+  };
+  b.ensurePage = async () => ({
+    send: async (method, params) => {
+      calls.push(['cdp', method, params]);
+      return {};
+    },
+  });
+  b.cdpMouseClickPoint = async (x, y) => {
+    calls.push(['mouseClick', x, y]);
+    state.clickedSend = true;
+    if (urlAfterSend) state.path = `/c/${urlAfterSend}`;
+    else if (convId) state.path = `/c/${convId}`;
+  };
+  b.cdpPressKey = async (key) => { calls.push(['key', key]); };
+  b.cdpClickElementByJs = async (findExpr) => {
+    calls.push(['clickJs', findExpr]);
+    if (findExpr.includes('contenteditable')) return true;
+    if (findExpr.includes('Switch mode')) return true;
+    return true;
+  };
+  b.ensureChatGptMode = async () => { calls.push(['ensureChatGptMode']); return true; };
+  b.selectChatModel = async (model) => { calls.push(['selectChatModel', model]); return true; };
+  b.getThread = async (id) => ({
+    thread: { id, turns: [{ id: 't-final', status: 'completed', items: [{ id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'hi' }] }, { id: 'a1', type: 'agentMessage', text: b._lastEmittedForTest || '模拟回答全文' }] }] },
+    meta: { id, title: '模拟会话', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: Date.now() },
+  });
+
+  b.callInPage = async (body) => {
+    calls.push(['eval', body.slice(0, 60)]);
+    if (body.includes('__pocketCaptureInstalled')) return true;
+    if (body.includes('const targetPath =') && body.includes('alreadyThere')) {
+      const m = body.match(/const targetPath = (".*?");/);
+      if (m) state.path = JSON.parse(m[1]);
+      return state.path;
+    }
+    if (body.includes('ready: Boolean(el)') && body.includes('path: location.pathname')) {
+      return { ready: true, path: threadPath(state) };
+    }
+    if (body.includes('ceText') && body.includes('send-button')) {
+      return { ceText: state.ceText, found: true, disabled: false, x: 100, y: 200 };
+    }
+    if (body.includes('window.__pocketChatRun =')) {
+      state.clickedSend = false;
+      state.pollCount = 0;
+      state.sentAt = Date.now();
+      return true;
+    }
+    if (body.includes('earlyText: cap?.streamText')) {
+      return { url: 'https://chatgpt.com' + state.path, status: state.clickedSend ? status : null, error: status !== 200 ? '{"detail":"rate limit"}' : '', matched: state.clickedSend ? 1 : 0, done: false, earlyText: '' };
+    }
+    if (body.includes('const cap = window.__pocketChatRun;') && body.includes('seenBlocks: cap.seenBlocks')) {
+      // simulate composer cleared after send
+      state.ceText = '';
+      const idx = Math.min(state.pollCount, sseChunks.length - 1);
+      const piece = sseChunks[idx] || '';
+      state.pollCount++;
+      return { status, error: '', done: idx === sseChunks.length - 1, seenBlocks: 2, text: piece };
+    }
+    if (body.includes('const el = [...document.querySelectorAll(\'[contenteditable="true"]\')].find(e => e.getBoundingClientRect().width > 0);\n          el.focus()')) {
+      return true;
+    }
+    return {};
+  };
+  // Record inserted text via cdp Input.insertText
+  const origEnsure = b.ensurePage;
+  b.ensurePage = async () => {
+    const c = await origEnsure();
+    const origSend = c.send;
+    c.send = async (method, params) => {
+      if (method === 'Input.insertText') state.ceText = params.text;
+      return origSend(method, params);
+    };
+    return c;
+  };
+  b._state = state;
+  b._events = events;
+  return b;
+}
+
+function threadPath(state) {
+  return state.path.startsWith('/c/') ? state.path : state.path;
+}
+
+test('slugFromModelLabel converts visible model labels to stable slugs', () => {
+  assert.equal(slugFromModelLabel('GPT-6.3 Astra'), 'gpt-6.3-astra');
+  assert.equal(slugFromModelLabel('GPT-6.2 Sol'), 'gpt-6.2-sol');
+  assert.equal(slugFromModelLabel('Default'), 'default');
+});
+
+test('draft turn emits real conversation id on every stream/completion event and never on draft id', async () => {
+  const convId = '11111111-2222-3333-4444-555555555555';
+  const chunks = [
+    sseLines([
+      { p: '', o: 'add', v: { message: { id: 'a-1', conversation_id: convId, author: { role: 'assistant' }, channel: 'final', content: { content_type: 'text', parts: ['口袋'] }, status: 'in_progress' } } },
+    ]),
+    sseLines([
+      { p: '/message/content/parts/0', o: 'append', v: '桥已' },
+    ]),
+    sseLines([
+      { o: 'patch', v: [{ p: '/message/content/parts/0', o: 'append', v: '通' }] },
+      { type: 'message_stream_complete', conversation_id: convId },
+    ]),
+  ];
+  const b = makeMockBridge({ convId, sseChunks: chunks });
+  const events = [];
+  const run = b.startTurn({ threadId: null, draftId: 'draft-ABC', text: '测试草稿', displayText: '测试草稿', model: 'auto', onEvent: (m, p) => events.push([m, p]) });
+  const started = await run.readyPromise;
+  assert.equal(started.conversationId, convId);
+  await run.promise;
+
+  const startedEv = events.find(([m]) => m === 'chat/thread/started');
+  assert.ok(startedEv, 'must emit chat/thread/started');
+  assert.equal(startedEv[1].threadId, convId);
+  assert.equal(startedEv[1].draftId, 'draft-ABC');
+
+  const streamEvents = events.filter(([m]) => m === 'item/agentMessage/delta' || m === 'item/snapshot' || m === 'item/completed' || m === 'turn/completed');
+  assert.ok(streamEvents.length >= 3);
+  for (const [, p] of streamEvents) assert.equal(p.threadId, convId, 'all stream/completion events must use real conversationId');
+  const completed = events.find(([m]) => m === 'turn/completed');
+  assert.equal(completed[1].turn.status, 'completed');
+});
+
+test('startTurn rejects readyPromise explicitly and emits error (never fake success with null id) when no conversation id arrives', async () => {
+  const b = makeMockBridge({ convId: null, sseChunks: [] });
+  // Override URL check so location stays '/' after clicking Send
+  const baseCall = b.callInPage;
+  b.callInPage = async (body) => {
+    if (body.includes('earlyText: cap?.streamText')) return { url: 'https://chatgpt.com/', status: null, error: '', matched: 0, done: false, earlyText: '' };
+    if (body.includes('const cap = window.__pocketChatRun;')) return { status: null, error: '', done: false, seenBlocks: 0, text: '' };
+    return baseCall(body);
+  };
+  // Speed up the 35s deadline check by monkeypatching Date.now progression
+  const realNow = Date.now;
+  let fakeOffset = 0;
+  Date.now = () => realNow() + fakeOffset;
+  // Step fakeOffset after first few polls via wrap of callInPage
+  let pollCount = 0;
+  const wrapped = b.callInPage;
+  b.callInPage = async (body) => {
+    const r = await wrapped(body);
+    if (body.includes('earlyText: cap?.streamText')) {
+      pollCount++;
+      fakeOffset = pollCount * 8000;
+    }
+    return r;
+  };
+  const events = [];
+  try {
+    const run = b.startTurn({ threadId: null, draftId: 'draft-stuck', text: '不会发出', onEvent: (m, p) => events.push([m, p]) });
+    await assert.rejects(run.readyPromise, (err) => {
+      assert.equal(err.code, 'CHATGPT_NO_CONVERSATION_ID');
+      return true;
+    });
+    await run.promise;
+  } finally {
+    Date.now = realNow;
+  }
+  assert.ok(events.some(([m]) => m === 'error'));
+  assert.equal(events.some(([m]) => m === 'turn/completed'), false);
+  assert.equal(b.isRunning('draft-stuck'), false);
+});
+
+test('startTurn rejects immediately with explicit HTTP status when ChatGPT returns 403 on f/conversation', async () => {
+  const b = makeMockBridge({ convId: null, status: 403 });
+  const origCall = b.callInPage;
+  b.callInPage = async (body) => {
+    if (body.includes('earlyText: cap?.streamText')) {
+      return { url: 'https://chatgpt.com/', status: 403, error: '{"detail":"Unusual activity has been detected from your device."}', matched: 1, done: true, earlyText: '' };
+    }
+    return origCall(body);
+  };
+  const events = [];
+  const run = b.startTurn({ threadId: null, draftId: 'draft-403', text: '测试403', onEvent: (m, p) => events.push([m, p]) });
+  await assert.rejects(run.readyPromise, (err) => {
+    assert.equal(err.code, 'CHATGPT_SEND_FAILED');
+    assert.match(err.message, /403/);
+    assert.match(err.message, /Unusual activity/);
+    return true;
+  });
+  await run.promise;
+  assert.ok(events.some(([m]) => m === 'error'));
+  assert.equal(b.isRunning('draft-403'), false);
+});

@@ -2011,3 +2011,71 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   assert.equal(newSent.replacedDraftId, draft.thread.id);
   assert.equal(f.backend.calls.filter((c) => c.method === 'turn/start').length, 0);
 });
+
+test('ChatGPT draft handoff only removes the matching draft and never returns null conversationId on failure', async t => {
+  class MultiDraftBridge extends FakeChatGptBridge {
+    startTurn(params) {
+      const events = params.onEvent;
+      if (params.text === 'FAIL_NO_ID') {
+        const err = Object.assign(new Error('ChatGPT 未返回会话编号'), { code: 'CHATGPT_NO_CONVERSATION_ID' });
+        return {
+          turnId: 'cg-fail',
+          readyPromise: Promise.reject(err),
+          promise: Promise.resolve().then(() => {
+            events('error', { threadId: params.draftId, turnId: 'cg-fail', willRetry: false, error: { message: err.message } });
+          }),
+        };
+      }
+      const realId = 'cg-real-draft-hd-1';
+      const turnId = 'cg-hd-turn';
+      const meta = { id: realId, title: '草稿A真实标题', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: Date.now() };
+      const userItems = [{ id: 'u-hd', type: 'userMessage', content: [{ type: 'text', text: params.displayText }] }];
+      this.threads.set(realId, { meta, turns: [] });
+      return {
+        turnId,
+        readyPromise: Promise.resolve({ conversationId: realId, turnId, meta, items: userItems, completedBeforeReturn: false }),
+        promise: Promise.resolve().then(async () => {
+          events('chat/thread/started', { threadId: realId, draftId: params.draftId, turnId, meta, items: userItems });
+          await new Promise((r) => setTimeout(r, 20));
+          events('item/agentMessage/delta', { threadId: realId, turnId, itemId: 'a-hd', delta: '第一段 ' });
+          events('item/agentMessage/delta', { threadId: realId, turnId, itemId: 'a-hd', delta: '第二段' });
+          events('turn/completed', { threadId: realId, turn: { id: turnId, status: 'completed', items: [...userItems, { id: 'a-hd', type: 'agentMessage', text: '第一段 第二段' }] } });
+        }),
+      };
+    }
+  }
+  const f = await fixture(t, { chatgptBridge: new MultiDraftBridge() });
+  const client = await f.connect();
+  const dA = await client.rpc('thread/create', { kind: 'chat', chatSource: 'chatgpt', model: 'auto' });
+  const dB = await client.rpc('thread/create', { kind: 'chat', chatSource: 'chatgpt', model: 'auto' });
+  assert.notEqual(dA.thread.id, dB.thread.id);
+
+  const eventThreadIds = [];
+  client.notifications.on('codex/event', (ev) => {
+    const p = ev?.params || {};
+    if (ev?.method === 'turn/started' || ev?.method === 'item/agentMessage/delta' || ev?.method === 'turn/completed') {
+      eventThreadIds.push({ method: ev.method, threadId: p.threadId, draftId: p.draftId || null });
+    }
+  });
+
+  const resA = await client.rpc('turn/send', { threadId: dA.thread.id, chatSource: 'chatgpt', text: '草稿A第一句', clientMessageId: 'mA' });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(resA.conversationId, 'cg-real-draft-hd-1');
+  assert.equal(resA.replacedDraftId, dA.thread.id);
+
+  // Unrelated draft B must still exist and open as draft
+  const openB = await client.rpc('thread/open', { threadId: dB.thread.id, metaSource: 'chatgpt' });
+  assert.equal(openB.meta.draft, true);
+
+  // Every post-start stream event went to real id, never to old draft id or null
+  assert.ok(eventThreadIds.some((e) => e.method === 'turn/started' && e.threadId === 'cg-real-draft-hd-1' && e.draftId === dA.thread.id));
+  assert.ok(eventThreadIds.some((e) => e.method === 'item/agentMessage/delta' && e.threadId === 'cg-real-draft-hd-1'));
+  assert.equal(eventThreadIds.some((e) => !e.threadId), false);
+
+  // Bridge returning null conversationId or rejecting readyPromise surfaces an explicit RPC error
+  const dC = await client.rpc('thread/create', { kind: 'chat', chatSource: 'chatgpt', model: 'auto' });
+  await assert.rejects(
+    client.rpc('turn/send', { threadId: dC.thread.id, chatSource: 'chatgpt', text: 'FAIL_NO_ID', clientMessageId: 'mFail' }),
+    /未返回会话编号|NO_CONVERSATION|ChatGPT/,
+  );
+});

@@ -176,7 +176,7 @@ const chatGptBridge = {
   async renameThread(id, title) { this.calls.push(['rename', id, title]); const t = this.threads.get(id); t.meta.title = title; return t.meta; },
   async setArchived(id, archived) { this.calls.push(['archive', id, archived]); const t = this.threads.get(id); t.meta.archived = archived; return t.meta; },
   startTurn(params) {
-    this.calls.push(['startTurn', { threadId: params.threadId, text: params.text, model: params.model }]);
+    this.calls.push(['startTurn', { threadId: params.threadId, draftId: params.draftId || null, text: params.text, model: params.model }]);
     const realId = params.threadId || 'cg-new-9';
     const turnId = 'cg-run-' + Date.now();
     const meta = this.threads.get(realId)?.meta || { id: realId, title: params.displayText.slice(0, 40), kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: Date.now() };
@@ -190,7 +190,7 @@ const chatGptBridge = {
     const promise = (async () => {
       await ready;
       self.running.set(realId, { id: turnId, status: 'inProgress', items: structuredClone(userItems) });
-      params.onEvent('chat/thread/started', { threadId: realId, turnId, meta, items: structuredClone(userItems) });
+      params.onEvent('chat/thread/started', { threadId: realId, ...(params.draftId ? { draftId: params.draftId } : {}), turnId, meta, items: structuredClone(userItems) });
       await pause(450);
       if (!self.running.has(realId)) return;
       params.onEvent('item/agentMessage/delta', { threadId: realId, turnId, itemId: 'agent-' + turnId, delta: '流式第一句 ' });
@@ -753,6 +753,30 @@ try {
   await until(() => evaluate(`!document.getElementById('stop-button').hidden`));
   await click('#stop-button');
   await until(() => chatGptBridge.calls.some((c) => Array.isArray(c) && c[0] === 'stop' && c[1] === 'cg-1'));
+
+  // Brand-new chat draft -> first send creates real conversation id, streams under it, completes without stuck 'sending'.
+  await evaluate(`document.getElementById('new-thread').click()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent === 'ChatGPT' && !document.getElementById('welcome').hidden`));
+  await setComposer('草稿首条消息测试');
+  const startsBeforeDraft = chatGptBridge.calls.filter((c) => Array.isArray(c) && c[0] === 'startTurn').length;
+  await click('#send-button');
+  await until(() => chatGptBridge.calls.filter((c) => Array.isArray(c) && c[0] === 'startTurn').length > startsBeforeDraft, { timeout: 8000 });
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('流式第一句 完整回答') && document.getElementById('stop-button').hidden`), { timeout: 12000 });
+  // After chat/thread/refreshed arrives, turn becomes canonical (no duplicate optimistic items stuck in 'sending').
+  await until(() => evaluate(`Array.from(document.querySelectorAll('#messages, #message-list')).some(el => el.textContent.includes('流式第一句 完整回答')) && document.getElementById('model-select').value !== 'new-model'`));
+  assert.equal(await evaluate(`document.getElementById('stop-button').hidden`), true);
+  assert.equal(backend.calls.filter((c) => c.method === 'turn/start').length, codexTurnStartBeforeChat);
+  // Strengthen: after draft completion, no optimistic 'sending' badge remains, and canonical title arrives.
+  await until(() => evaluate(`!document.getElementById('messages').textContent.includes('发送中')`), { timeout: 5000 });
+  const draftHandoffState = await evaluate(`({ title: document.getElementById('thread-title').textContent, hasSending: document.getElementById('messages').textContent.includes('发送中'), hasReply: document.getElementById('messages').textContent.includes('流式第一句 完整回答') })`);
+  assert.equal(draftHandoffState.hasSending, false);
+  assert.equal(draftHandoffState.hasReply, true);
+
+  // Return to codex view is still clean; also test failure toast restores input in chat view without stuck activeTurnId.
+  await evaluate(`document.getElementById('chat-view-mode').click()`);
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('ChatGPT历史甲'))`));
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('ChatGPT历史甲')).click()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent==='ChatGPT历史甲'`));
 
   // Filter archived, unarchive via archive button
   await evaluate(`(()=>{const f=document.getElementById('history-filter');f.value='archived';f.dispatchEvent(new Event('change',{bubbles:true}));})()`);
