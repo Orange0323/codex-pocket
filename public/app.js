@@ -1,5 +1,12 @@
 'use strict';
 
+try {
+  if (localStorage.getItem('codex-pocket:theme') === 'dark') {
+    document.documentElement.dataset.theme = 'dark';
+    document.documentElement.style.colorScheme = 'dark';
+  }
+} catch {}
+
 const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-20261223-1').catch(() => ({}));
 
 (() => {
@@ -8,6 +15,21 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   const selectedThreadKey = 'codex-pocket:selected-thread';
   const automaticNode = 'CODEX-Pocket-Auto';
   const nodeLabel = name => name === automaticNode ? '自动优选' : name;
+  const themeKey = 'codex-pocket:theme';
+  function applyTheme(theme) {
+    state.theme = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = state.theme;
+    document.documentElement.style.colorScheme = state.theme === 'dark' ? 'dark' : 'light';
+    const button = $('theme-toggle');
+    if (button) {
+      button.textContent = state.theme === 'dark' ? '浅色' : '深色';
+      button.setAttribute('aria-pressed', String(state.theme === 'dark'));
+      button.title = state.theme === 'dark' ? '切换到 Claude 浅色模式' : '切换到 Claude 深色模式';
+    }
+  }
+  function readTheme() {
+    try { return localStorage.getItem(themeKey) === 'dark' ? 'dark' : 'light'; } catch { return 'light'; }
+  }
   const pendingWorkspaceKey = 'codex-pocket:pending-workspace';
   const postRequestHeaders = { 'X-Pocket-Request': '1' };
   function readSavedThreadId() {
@@ -56,7 +78,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     workspaceCreatePending: readPendingWorkspace(), workspacesReturnToNew: false,
     attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
     previewSequence: 0, previewFile: null,
-    threadLockBusy: false, renamingThreadId: null, ownershipPending: new Set(), ownershipBusy: false,
+    threadLockBusy: false, renamingThreadId: null, ownershipPending: new Set(), ownershipBusy: false, theme: 'light',
     history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false, autoContinuing: false,
   };
   const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -2532,6 +2554,12 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('usage-dialog').showModal();
     renderUsage();
     if (Date.now() - (state.weeklyUsage?.fetchedAt || 0) > 15000 || state.usageError) loadWeeklyUsage();
+  });
+  applyTheme(readTheme());
+  $('theme-toggle').addEventListener('click', () => {
+    const next = state.theme === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+    try { localStorage.setItem(themeKey, next); } catch {}
   });
   $('guide-button').addEventListener('click', () => $('guide-dialog').showModal());
   $('close-guide').addEventListener('click', () => $('guide-dialog').close());

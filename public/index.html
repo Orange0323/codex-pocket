@@ -11,8 +11,8 @@
   <title>Pocket · 你的远程工作台</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/pocket-icon-180.png">
-  <link rel="stylesheet" href="/styles.css?v=claude-skill-20261224-1">
-  <script src="/app.js?v=claude-skill-20261224-2" type="module"></script>
+  <link rel="stylesheet" href="/styles.css?v=claude-dark-20261224-3">
+  <script src="/app.js?v=claude-dark-20261224-3" type="module"></script>
 </head>
 <body>
   <section id="login-view" class="login-view" hidden>
@@ -54,6 +54,7 @@
         <div class="title-group"><h1 id="thread-title">开始一件新事情</h1><p id="thread-subtitle">你的想法，在家里的电脑上继续</p></div>
         <button id="thread-lock-toggle" class="thread-lock" type="button" role="switch" aria-checked="false" aria-label="Pocket 占用当前线程" hidden><span id="thread-lock-text" class="thread-lock-text">Pocket 占用中</span><span class="thread-lock-track" aria-hidden="true"><span class="thread-lock-thumb"></span></span></button>
         <button id="guide-button" class="text-button" type="button" aria-haspopup="dialog" aria-controls="guide-dialog">使用引导</button>
+        <button id="theme-toggle" class="text-button theme-toggle" type="button" aria-pressed="false" title="切换浅色 / 深色模式">深色</button>
         <button id="usage-button" class="usage-button" type="button" aria-haspopup="dialog" aria-controls="usage-dialog"><span class="usage-compact-item"><strong id="usage-short-summary">5h</strong><small id="usage-short-reset" hidden></small></span><span class="usage-compact-item"><strong id="usage-weekly-summary">本周</strong><small id="usage-weekly-reset" hidden></small></span></button>
         <span id="connection-status" class="status-pill connecting"><span class="status-dot" aria-hidden="true"></span><span id="connection-text">连接中</span></span>
       </header>

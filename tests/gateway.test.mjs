@@ -1364,6 +1364,41 @@ test('model choice round-trips: Pocket writes to Codex, survives release, and pi
   assert.equal(f.backend.calls.some(call => call.method === 'thread/fork'), false);
 });
 
+test('continuing a desktop thread inherits its rollout permission and bypasses workspace resolution queue', async t => {
+  let resolveCalls = 0;
+  const workspaceStore = {
+    async snapshot() {
+      return { workspaces: [], workspaceManagement: { canCreate: false } };
+    },
+    async resolve(id) { resolveCalls++; throw new Error('workspaceStore.resolve should not be called: ' + id); },
+    async create() { throw new Error('not needed'); },
+  };
+  const f = await fixture(t, { historyEnabled: true, workspaceStore });
+  const client = await f.connect(); await client.rpc('bootstrap');
+  const rolloutPath = path.join(f.root, 'rollout-permission.jsonl');
+  const line = JSON.stringify({
+    type: 'turn_context',
+    payload: {
+      cwd: f.config.workspaces[0].path,
+      model: 'workbuddy/deepseek-v4.1-flash',
+      effort: 'ultra',
+      approval_policy: 'never',
+      permission_profile: { type: 'disabled' },
+      sandbox_policy: { type: 'disabled' },
+    },
+  }) + '\n';
+  await writeFile(rolloutPath, line);
+  f.backend.threads.get('desktop-1').path = rolloutPath;
+
+  const result = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
+  const resumeCall = f.backend.calls.findLast(call => call.method === 'thread/resume' && call.params.threadId === 'desktop-1');
+  assert.equal(result.meta.permission, 'danger-full-access');
+  assert.equal(resumeCall.params.sandbox, 'danger-full-access');
+  assert.equal(resumeCall.params.approvalPolicy, 'never');
+  assert.equal(resumeCall.params.cwd, f.config.workspaces[0].path);
+  assert.equal(resolveCalls, 0, 'must not touch workspaceStore.resolve queue');
+});
+
 test('releasing a web fork persists handoff and blocks reconnect auto-resume', async t => {
   const f = await fixture(t, { historyEnabled: true });
   const client = await f.connect(); await client.rpc('bootstrap');

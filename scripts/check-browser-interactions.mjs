@@ -646,6 +646,24 @@ try {
   assert.ok(backend.calls.some(call => call.method === 'thread/unsubscribe' && call.params.threadId === 'second-thread'));
   await assertReadable('ownership controls');
   console.log(JSON.stringify({ phase: 'direct-first-ownership-and-claude-style', mobile, directResumed: true, pendingRestartOnly: true, avatarVisible: true, forked: false }));
+
+  // Claude dark mode toggle + persistence + contrast audit.
+  await evaluate(`document.getElementById('theme-toggle').blur(); localStorage.removeItem('codex-pocket:theme'); document.getElementById('theme-toggle').click()`);
+  await pause(100);
+  await until(() => evaluate(`document.documentElement.dataset.theme === 'dark' && document.getElementById('theme-toggle').textContent === '浅色'`));
+  assert.equal(await evaluate(`localStorage.getItem('codex-pocket:theme')`), 'dark');
+  await assertReadable('dark mode main workspace');
+  await setComposer('/');
+  await until(() => evaluate(`!document.getElementById('slash-menu').hidden`));
+  await assertReadable('dark mode slash menu');
+  await evaluate(`(()=>{const e=document.getElementById('message-input');e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await cdp('Page.reload');
+  await until(() => evaluate(`document.getElementById('connection-text').textContent==='已连接' && document.documentElement.dataset.theme === 'dark'`));
+  await assertReadable('dark mode after reload');
+  await evaluate(`document.getElementById('theme-toggle').click()`);
+  await until(() => evaluate(`document.documentElement.dataset.theme === 'light' && localStorage.getItem('codex-pocket:theme') === 'light'`));
+  await assertReadable('light mode restored');
+  console.log(JSON.stringify({ phase: 'claude-dark-mode', mobile, toggled: true, persisted: true, contrastClean: true }));
   console.log(JSON.stringify({ phase: 'submitted', mobile, errors: errors.map(e => e.text) }));
   assert.equal(errors.length, 0);
   }
