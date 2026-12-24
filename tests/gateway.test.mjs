@@ -1922,6 +1922,38 @@ test('ChatGPT bridge turns follow current_node branch and skip tool/thought nois
   assert.equal(JSON.stringify(turns).includes('未选中分支'), false);
 });
 
+test('ChatGPT bridge ensurePage is single-flight and never aborts a CONNECTING socket under concurrent calls', async () => {
+  const { ChatGptBridge } = await import('../lib/chatgpt-bridge.mjs');
+  const b = new ChatGptBridge();
+  let closedCount = 0;
+  let createdCount = 0;
+  const fakeCdp = {
+    wsUrl: 'ws://127.0.0.1:9222/devtools/page/FAKE',
+    ws: { readyState: 0 }, // CONNECTING
+    opening: Promise.resolve(),
+    close: () => { closedCount++; fakeCdp.ws = { readyState: 3 }; },
+    connect: () => Promise.resolve(),
+    send: async () => ({}),
+  };
+  const realList = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/json/list')) {
+      createdCount++;
+      return { ok: true, json: async () => [{ type: 'page', id: 'FAKE', url: 'https://chatgpt.com/', webSocketDebuggerUrl: fakeCdp.wsUrl }] };
+    }
+    return realList(url);
+  };
+  b.cdp = fakeCdp;
+  try {
+    const results = await Promise.all([b.ensurePage(), b.ensurePage(), b.ensurePage()]);
+    assert.equal(results[0], results[1]);
+    assert.equal(closedCount, 0);
+    assert.equal(createdCount, 1); // single-flight deduplicated the 3 concurrent calls
+  } finally {
+    globalThis.fetch = realList;
+  }
+});
+
 test('ChatGPT chat view lists real conversations, streams replies, isolates Codex threads and supports stop/archive/rename', async t => {
   const f = await fixture(t);
   f.cgFake.threads.set('cg-existing-1', {
