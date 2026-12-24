@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { request } from 'node:http';
-import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
@@ -147,6 +148,23 @@ function deferred() {
   return { promise, resolve };
 }
 
+function fakeHandoffRunner(calls) {
+  return ({ manifestPath, requestDir }) => {
+    const wait = (async () => {
+      calls.push(JSON.parse(await readFile(manifestPath, 'utf8')));
+      await writeFile(path.join(requestDir, 'desktop-stopped.flag'), '{}');
+      for (let attempt = 0; attempt < 300; attempt++) {
+        if (existsSync(path.join(requestDir, 'pocket-ready.flag')) || existsSync(path.join(requestDir, 'abort.flag'))) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await writeFile(path.join(requestDir, 'desktop-started.flag'), '{}');
+      if (existsSync(path.join(requestDir, 'abort.flag'))) throw new Error('fixture handoff aborted');
+      return { code: 0 };
+    })();
+    return { wait: () => wait };
+  };
+}
+
 class Client {
   constructor(socket) {
     this.socket = socket;
@@ -173,10 +191,10 @@ class Client {
       this.waiters.clear();
     });
   }
-  rpc(method, params = {}) {
+  rpc(method, params = {}, timeoutMs = 2500) {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.waiters.delete(id); reject(new Error(`Test RPC timeout: ${method}`)); }, 2500);
+      const timer = setTimeout(() => { this.waiters.delete(id); reject(new Error(`Test RPC timeout: ${method}`)); }, timeoutMs);
       this.waiters.set(id, { resolve, reject, timer });
       this.socket.send(JSON.stringify({ id, method, params }));
     });
@@ -184,7 +202,7 @@ class Client {
   event(method) { return once(this.notifications, method).then(([data]) => data); }
 }
 
-async function fixture(t, { clash = null, workspaceStore = null, historyEnabled = false, defaultModel, defaultEffort } = {}) {
+async function fixture(t, { clash = null, workspaceStore = null, historyEnabled = false, defaultModel, defaultEffort, handoffRunner = null } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'codex-pocket-gateway-'));
   await mkdir(path.join(root, 'public'));
   await mkdir(path.join(root, '.data'));
@@ -199,7 +217,7 @@ async function fixture(t, { clash = null, workspaceStore = null, historyEnabled 
     backend.threads.set('desktop-1', { id: 'desktop-1', name: 'Desktop task', source: 'vscode', cwd: config.workspaces[0].path, updatedAt: 1000, historyMode: 'paginated', status: { type: 'notLoaded' }, turns: Array.from({ length: 7 }, (_, i) => ({ id: 'old-' + i, status: 'completed', items: [{ id: 'message-' + i, type: 'agentMessage', text: 'historical ' + i }] })) });
     history = new CodexHistory({ backend, dataDir: path.join(root, '.data') });
   }
-  const gateway = createGateway({ root, config, backend, clash, workspaceStore, history, generatedImagesRoot: path.join(root, 'generated_images'), password: 'correct-test-password' });
+  const gateway = createGateway({ root, config, backend, clash, workspaceStore, history, handoffRunner, generatedImagesRoot: path.join(root, 'generated_images'), password: 'correct-test-password' });
   const port = await gateway.listen();
   const origin = `http://127.0.0.1:${port}`;
   const clients = [];
@@ -1153,6 +1171,78 @@ test('archiving waits for an in-flight continuation to settle', async t => {
   }
   await continuation;
   assert.equal(f.backend.calls.some(call => call.method === 'thread/archive'), false);
+});
+
+test('ownership handoff keeps selected threads, releases unselected threads, and never forks', async t => {
+  const handoffCalls = [];
+  const f = await fixture(t, { historyEnabled: true, handoffRunner: fakeHandoffRunner(handoffCalls) });
+  const template = f.backend.threads.get('desktop-1');
+  for (const id of ['desktop-2', 'desktop-3']) {
+    f.backend.threads.set(id, { ...structuredClone(template), id, name: `Desktop ${id}`, turns: [] });
+  }
+  f.backend.threads.get('desktop-2').status = { type: 'active' };
+  const client = await f.connect(); await client.rpc('bootstrap');
+  await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
+  await client.rpc('thread/continue', { threadId: 'desktop-3', mode: 'resume', confirmDesktopIdle: true });
+  const result = await client.rpc('ownership/handoff', { selectedThreadIds: ['desktop-1', 'desktop-2'] }, 5000);
+  assert.equal(handoffCalls.length, 1);
+  assert.deepEqual(handoffCalls[0].selectedThreadIds, ['desktop-1', 'desktop-2']);
+  assert.deepEqual(result.selectedThreadIds, ['desktop-1', 'desktop-2']);
+  assert.deepEqual(result.releasedThreadIds, ['desktop-3']);
+  assert.ok(f.backend.calls.some(call => call.method === 'thread/resume' && call.params.threadId === 'desktop-2'));
+  assert.ok(f.backend.calls.some(call => call.method === 'thread/unsubscribe' && call.params.threadId === 'desktop-3'));
+  assert.equal(f.backend.calls.some(call => call.method === 'thread/fork'), false);
+  const metadata = new Map(result.threads.map(thread => [thread.id, thread]));
+  assert.equal(metadata.get('desktop-1').webHoldsThread, true);
+  assert.equal(metadata.get('desktop-2').webHoldsThread, true);
+  assert.equal(metadata.get('desktop-3').webHoldsThread, false);
+  assert.equal(metadata.get('desktop-3').released, true);
+  await client.rpc('turn/send', { threadId: 'desktop-2', text: 'continue after handoff', clientMessageId: 'after-handoff' });
+  assert.ok(f.backend.calls.some(call => call.method === 'turn/start' && call.params.threadId === 'desktop-2'));
+});
+
+test('ownership handoff aborts, restores Desktop, and never forks when a selected thread cannot resume', async t => {
+  let aborted = false;
+  const runner = ({ requestDir }) => {
+    const wait = (async () => {
+      await writeFile(path.join(requestDir, 'desktop-stopped.flag'), '{}');
+      for (let attempt = 0; attempt < 300; attempt++) {
+        if (existsSync(path.join(requestDir, 'pocket-ready.flag')) || existsSync(path.join(requestDir, 'abort.flag'))) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      aborted = existsSync(path.join(requestDir, 'abort.flag'));
+      await writeFile(path.join(requestDir, 'desktop-started.flag'), '{}');
+      return { code: 0 };
+    })();
+    return { wait: () => wait };
+  };
+  const f = await fixture(t, { historyEnabled: true, handoffRunner: runner });
+  const template = f.backend.threads.get('desktop-1');
+  f.backend.threads.set('desktop-2', { ...structuredClone(template), id: 'desktop-2', name: 'Desktop 2', turns: [] });
+  const client = await f.connect(); await client.rpc('bootstrap');
+  f.backend.resumeHook = async ({ threadId }) => {
+    if (threadId === 'desktop-2') throw new Error('fixture resume failure');
+    return { thread: f.backend.threads.get(threadId) };
+  };
+  await assert.rejects(client.rpc('ownership/handoff', { selectedThreadIds: ['desktop-2'] }, 5000), /fixture resume failure/);
+  assert.equal(aborted, true);
+  assert.equal(f.backend.calls.some(call => call.method === 'thread/fork'), false);
+  assert.equal(f.backend.calls.some(call => call.method === 'thread/resume' && call.params.threadId === 'desktop-2'), true);
+});
+
+test('ownership handoff refuses to release a running Pocket thread', async t => {
+  let started = 0;
+  const f = await fixture(t, { historyEnabled: true, handoffRunner: () => { started++; throw new Error('handoff should not start'); } });
+  const template = f.backend.threads.get('desktop-1');
+  f.backend.threads.set('desktop-2', { ...structuredClone(template), id: 'desktop-2', name: 'Desktop 2', turns: [] });
+  const client = await f.connect(); await client.rpc('bootstrap');
+  await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
+  await client.rpc('turn/send', { threadId: 'desktop-1', text: 'running', clientMessageId: 'handoff-active' });
+  await assert.rejects(
+    client.rpc('ownership/handoff', { selectedThreadIds: ['desktop-2'] }, 5000),
+    { code: 'TURN_ACTIVE' },
+  );
+  assert.equal(started, 0);
 });
 
 test('forked continuation preserves source history and defers automatic goal execution', async t => {

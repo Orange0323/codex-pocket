@@ -1829,3 +1829,82 @@ html body .slash-error { color: #8b241c; }
   }
   html body .slash-option-description { white-space: normal; }
 }
+
+html body .ownership-caption {
+  align-items: center;
+  gap: 6px;
+}
+html body .ownership-caption-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+html body .ownership-summary {
+  color: #555555;
+  font-size: 10px;
+  white-space: nowrap;
+}
+html body .ownership-caption-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+html body .ownership-switch-button {
+  border: 1px solid #d4d4d4;
+  border-radius: 8px;
+  padding: 3px 7px;
+  background: #ffffff;
+  color: #1a1a1a;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+html body .ownership-switch-button:hover:not(:disabled) { background: #f4f4f4; }
+html body .ownership-switch-button:disabled {
+  color: #777777;
+  background: #f3f3f3;
+}
+html body .ownership-toggle {
+  flex: 0 0 auto;
+  width: 32px;
+  min-width: 32px;
+  border: 0;
+  padding: 0 2px;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+html body .ownership-track {
+  position: relative;
+  display: block;
+  width: 28px;
+  height: 16px;
+  border-radius: 999px;
+  background: #cfcfcf;
+  transition: background .15s;
+}
+html body .ownership-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .25);
+  transition: transform .15s;
+}
+html body .ownership-toggle.held .ownership-track { background: #12805c; }
+html body .ownership-toggle.pending .ownership-track { background: #2563eb; }
+html body .ownership-toggle.held .ownership-thumb,
+html body .ownership-toggle.pending .ownership-thumb { transform: translateX(12px); }
+html body .ownership-toggle:disabled { opacity: .5; cursor: not-allowed; }
+html body .thread-lock.pending {
+  color: #1d4ed8;
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+html body .thread-lock.pending[aria-checked=true] .thread-lock-track { background: #2563eb; }

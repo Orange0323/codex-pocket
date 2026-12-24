@@ -56,7 +56,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     workspaceCreatePending: readPendingWorkspace(), workspacesReturnToNew: false,
     attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
     previewSequence: 0, previewFile: null,
-    threadLockBusy: false, renamingThreadId: null,
+    threadLockBusy: false, renamingThreadId: null, ownershipPending: new Set(), ownershipBusy: false,
     history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false, autoContinuing: false,
   };
   const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -366,21 +366,23 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   }
   function updateComposer() {
     const compacting = Boolean(state.selectedId && state.compacting.has(state.selectedId));
-    const busy = Boolean(state.activeTurnId) || state.sending || compacting || state.goalBusy || state.permissionSaving || state.autoContinuing;
+    const busy = Boolean(state.activeTurnId) || state.sending || compacting || state.goalBusy || state.permissionSaving || state.autoContinuing || state.ownershipBusy;
     const chat = state.viewKind === 'chat';
     const archived = Boolean(state.selectedId && state.meta?.archived);
     const steering = Boolean(state.activeTurnId && !state.needsHandoff && !archived);
     const releasableThread = Boolean(state.selectedId && !chat && state.meta && (state.meta.source === 'desktop' || state.meta.source === 'web'));
     const webHoldsThread = Boolean(releasableThread && state.meta.webHoldsThread);
+    const pendingThread = Boolean(releasableThread && !webHoldsThread && state.ownershipPending.has(state.selectedId));
     const toggle = $('thread-lock-toggle');
     toggle.hidden = !releasableThread;
-    toggle.setAttribute('aria-checked', String(webHoldsThread));
-    toggle.setAttribute('aria-label', webHoldsThread ? 'Pocket 占用当前线程，点击释放' : 'Pocket 未占用当前线程，点击接管');
-    $('thread-lock-text').textContent = webHoldsThread ? 'Pocket 占用中' : '已让给本机';
-    toggle.title = webHoldsThread ? '点击释放 Pocket 占用，让本机 Codex 接管此线程' : '点击让 Pocket 接管，需要确认本机已停止该会话';
+    toggle.classList.toggle('pending', pendingThread);
+    toggle.setAttribute('aria-checked', String(webHoldsThread || pendingThread));
+    toggle.setAttribute('aria-label', webHoldsThread ? 'Pocket 占用当前线程，点击释放' : pendingThread ? '当前线程已选中，点击取消' : 'Pocket 未占用当前线程，点击加入待切换');
+    $('thread-lock-text').textContent = webHoldsThread ? 'Pocket 占用中' : pendingThread ? '待切换' : '已让给本机';
+    toggle.title = webHoldsThread ? '点击释放 Pocket 占用，让本机 Codex 接管此线程' : pendingThread ? '已加入本次强制切换，点击取消' : '点击加入待切换，再点击左侧“强制切换”统一接管';
     toggle.disabled = !canWork() || busy || state.threadLockBusy || state.continuing || archived;
-    $('new-thread').disabled = !canWork() || state.autoContinuing || state.creating;
-    for (const kind of ['codex', 'chat']) $(`${kind}-view-mode`).disabled = !canWork() || state.autoContinuing;
+    $('new-thread').disabled = !canWork() || state.autoContinuing || state.ownershipBusy || state.creating;
+    for (const kind of ['codex', 'chat']) $(`${kind}-view-mode`).disabled = !canWork() || state.autoContinuing || state.ownershipBusy;
     const access = state.meta?.permission || (!state.selectedId && state.permissionChoice) || state.defaultPermission;
     $('permission-select').value = access;
     $('permission-select').disabled = !canWork() || busy || state.permissionSaving || state.needsHandoff || archived;
@@ -388,9 +390,9 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('permission-label').textContent = !state.ready ? '正在连接工作台' : chat ? '聊天 · 附件随会话保存' : access === 'danger-full-access' ? '完全访问 · 操作无需逐项审批' : access === 'workspace-write' ? '工作区访问 · 按需审批' : '只读工作区';
     $('permission-control').title = '完全访问允许操作家里电脑上的文件、命令和网络；任务运行期间无法切换。';
     $('goal-button').hidden = chat;
-    $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy || archived;
+    $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy || archived || state.ownershipBusy;
     renderGoal();
-    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || state.autoContinuing || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
+    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || state.autoContinuing || state.ownershipBusy || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
     $('send-button').setAttribute('aria-label', steering ? '引导当前任务' : '发送消息');
     $('send-button').title = steering ? '发送以引导当前任务' : '发送消息';
     $('message-input').placeholder = steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
@@ -400,7 +402,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('effort-select').disabled = busy;
     $('fast-mode').disabled = busy || !canWork();
     $('mode-select').disabled = busy;
-    $('attach-button').disabled = !canWork() || state.autoContinuing || state.uploading || compacting || state.goalBusy || state.permissionSaving;
+    $('attach-button').disabled = !canWork() || state.autoContinuing || state.ownershipBusy || state.uploading || compacting || state.goalBusy || state.permissionSaving;
     $('handoff-banner').hidden = !state.needsHandoff;
     $('release-banner').hidden = true;
     $('release-desktop').disabled = !canWork() || busy || state.continuing;
@@ -410,7 +412,10 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     renderAttachments();
     $('activity').hidden = !busy;
     const guidance = $('composer-guidance');
-    if (state.autoContinuing) {
+    if (state.ownershipBusy) {
+      guidance.replaceChildren(el('span', '', '正在接管所选会话并重启 Codex Desktop…'));
+      guidance.hidden = false;
+    } else if (state.autoContinuing) {
       guidance.replaceChildren(el('span', '', '正在继续原会话，完成后即可直接发送…'));
       guidance.hidden = false;
     } else if (compacting) {
@@ -429,8 +434,9 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       guidance.replaceChildren(); guidance.hidden = true;
     }
     const waiting = [...state.requests.values()].some((r) => r.params?.threadId === state.selectedId);
-    $('activity-text').textContent = waiting ? '等待你确认…' : compacting ? '正在整理上下文…' : state.sending ? '正在发送…' : '正在处理…';
+    $('activity-text').textContent = waiting ? '等待你确认…' : compacting ? '正在整理上下文…' : state.ownershipBusy ? '正在切换会话…' : state.sending ? '正在发送…' : '正在处理…';
     if ($('network-dialog').open) updateClashControls();
+    renderOwnershipControls();
     renderSlashMenu();
   }
   function slashQueryText(value = $('message-input').value) {
@@ -984,6 +990,10 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     rememberSelectedThread(null);
   }
   function blockWhileAutoContinuing() {
+    if (state.ownershipBusy) {
+      toast('正在切换会话并重启 Desktop，请稍候。');
+      return true;
+    }
     if (!state.autoContinuing) return false;
     toast('正在继续当前会话，请稍候。');
     return true;
@@ -1008,6 +1018,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     if (!mobileLayout.matches) $('message-input').focus();
   }
   function renderThreads() {
+    pruneOwnershipPending();
     const chat = state.viewKind === 'chat';
     const query = $('thread-search').value.trim().toLocaleLowerCase();
     const list = $('thread-list');
@@ -1027,6 +1038,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       (chat ? !thread.archived : (filter === 'archived' ? thread.archived : !thread.archived) &&
         (filter !== 'desktop' || thread.source === 'desktop') && (filter !== 'web' || thread.source !== 'desktop') &&
         (!options.value || thread.workspaceId === options.value)));
+    renderOwnershipControls();
     $('thread-count').textContent = threads.length;
     if (!threads.length) list.append(el('p', 'thread-empty', query ? '没有找到匹配的会话。' : '这里会留下你的想法。\n开始第一段会话吧。'));
     for (const thread of threads) {
@@ -1036,7 +1048,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       }
       const button = el('button', `thread-button${thread.id === state.selectedId ? ' active' : ''}`);
       button.type = 'button';
-      button.disabled = state.autoContinuing;
+      button.disabled = state.autoContinuing || state.ownershipBusy;
       button.setAttribute('aria-current', thread.id === state.selectedId ? 'page' : 'false');
       const body = el('span', 'thread-button-body');
       body.append(el('span', 'thread-name', thread.title || '新会话'));
@@ -1050,7 +1062,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       const row = el('div', 'thread-row');
       const rename = el('button', 'thread-action thread-rename', '改名');
       rename.type = 'button';
-      rename.disabled = state.autoContinuing;
+      rename.disabled = state.autoContinuing || state.ownershipBusy;
       rename.title = `重命名 ${thread.title || '新会话'}`;
       rename.setAttribute('aria-label', rename.title);
       rename.addEventListener('click', event => {
@@ -1066,18 +1078,142 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       if (!chat) {
         const archive = el('button', 'thread-action thread-archive', thread.archived ? '还原' : '归档');
         archive.type = 'button';
-        archive.disabled = state.autoContinuing;
+        archive.disabled = state.autoContinuing || state.ownershipBusy;
         archive.title = thread.archived ? `取消归档 ${thread.title || '新会话'}` : `归档 ${thread.title || '新会话'}`;
         archive.setAttribute('aria-label', archive.title);
         archive.addEventListener('click', async event => {
           event.stopPropagation();
           await toggleArchive(thread);
         });
-        row.append(button, rename, archive);
+        const ownership = el('button', `ownership-toggle ${threadOwnershipState(thread)}`);
+        ownership.type = 'button';
+        ownership.setAttribute('role', 'switch');
+        ownership.setAttribute('aria-checked', String(threadOwnershipState(thread) !== 'off'));
+        ownership.setAttribute('aria-label', `${thread.title || '新会话'} 的 Pocket 占用开关`);
+        ownership.title = threadOwnershipState(thread) === 'held' ? 'Pocket 占用中，点击释放给本机'
+          : threadOwnershipState(thread) === 'pending' ? '已选中，等待强制切换接管'
+            : '未占用；点击加入本次强制切换';
+        ownership.disabled = state.autoContinuing || state.ownershipBusy || thread.archived;
+        const ownershipTrack = el('span', 'ownership-track');
+        ownershipTrack.append(el('span', 'ownership-thumb'));
+        ownership.append(ownershipTrack);
+        ownership.addEventListener('click', event => {
+          event.stopPropagation();
+          toggleThreadOwnership(thread);
+        });
+        row.append(button, ownership, rename, archive);
       } else {
         row.append(button, rename);
       }
       list.append(row);
+    }
+  }
+  function threadIsHeld(thread) {
+    if (!thread) return false;
+    if (state.selectedId === thread.id && state.meta?.id === thread.id) return Boolean(state.meta.webHoldsThread);
+    return Boolean(thread.webHoldsThread);
+  }
+  function threadOwnershipState(thread) {
+    if (threadIsHeld(thread)) return 'held';
+    if (state.ownershipPending.has(thread.id)) return 'pending';
+    return 'off';
+  }
+  function pruneOwnershipPending() {
+    for (const id of [...state.ownershipPending]) {
+      const thread = state.threads.find(item => item.id === id);
+      if (!thread || thread.kind === 'chat' || thread.archived || threadIsHeld(thread)) state.ownershipPending.delete(id);
+    }
+  }
+  function renderOwnershipControls() {
+    const chat = state.viewKind === 'chat';
+    $('ownership-summary').hidden = chat;
+    const button = $('ownership-switch-button');
+    button.hidden = chat;
+    if (chat) return;
+    const held = state.threads.filter(thread => thread.kind !== 'chat' && !thread.archived && threadIsHeld(thread)).length;
+    const pending = state.ownershipPending.size;
+    $('ownership-summary').textContent = `Pocket ${held}`;
+    button.disabled = !canWork() || state.autoContinuing || state.ownershipBusy || (!held && !pending);
+    if (state.ownershipBusy) {
+      button.textContent = '正在切换…';
+      button.title = '正在接管所选会话并重启 Codex Desktop';
+    } else if (pending) {
+      button.textContent = `强制切换（接管 ${pending} 个）`;
+      button.title = `将接管 ${pending} 个待切换会话并保留 ${held} 个已占用会话，然后重启 Desktop`;
+    } else if (held) {
+      button.textContent = `重启 Desktop（保留 ${held} 个）`;
+      button.title = `保留 ${held} 个 Pocket 占用会话并重启 Desktop`;
+    } else {
+      button.textContent = '强制切换';
+      button.title = '先在会话行打开 Pocket 占用开关';
+    }
+  }
+  async function releaseOwnedThread(threadId) {
+    if (state.threadLockBusy) return false;
+    state.threadLockBusy = true;
+    renderThreads(); updateComposer();
+    try {
+      await rpc('thread/release', { threadId });
+      const meta = state.threads.find(thread => thread.id === threadId);
+      if (meta) { meta.released = true; meta.webHoldsThread = false; }
+      if (state.meta?.id === threadId) {
+        state.meta = { ...state.meta, released: true, webHoldsThread: false };
+        state.needsHandoff = true;
+        state.activeTurnId = null;
+      }
+      state.ownershipPending.delete(threadId);
+      toast('已释放 Pocket 占用，本机 Codex 可以接管此线程。');
+      return true;
+    } catch (error) {
+      toast(errorMessage(error), true);
+      return false;
+    } finally {
+      state.threadLockBusy = false;
+      renderThreads(); updateComposer();
+    }
+  }
+  async function toggleThreadOwnership(thread) {
+    if (state.autoContinuing || state.ownershipBusy || !canWork()) {
+      toast(state.ownershipBusy ? '正在切换会话并重启 Desktop，请稍候。' : '工作台尚未就绪，请稍候。');
+      return;
+    }
+    if (!thread || thread.kind === 'chat') return;
+    if (thread.archived) { toast('已归档会话不能切换 Pocket 占用。', true); return; }
+    if (threadIsHeld(thread)) {
+      await releaseOwnedThread(thread.id);
+      return;
+    }
+    if (state.ownershipPending.has(thread.id)) {
+      state.ownershipPending.delete(thread.id);
+    } else {
+      state.ownershipPending.add(thread.id);
+      toast('已加入待切换；点击左侧“强制切换”后统一接管。');
+    }
+    renderThreads(); updateComposer();
+  }
+  async function runOwnershipHandoff() {
+    if (state.ownershipBusy || state.autoContinuing || !canWork()) return;
+    pruneOwnershipPending();
+    const held = state.threads.filter(thread => thread.kind !== 'chat' && !thread.archived && threadIsHeld(thread)).map(thread => thread.id);
+    const selectedThreadIds = [...new Set([...held, ...state.ownershipPending])];
+    if (!selectedThreadIds.length) { toast('请先打开至少一个会话的 Pocket 占用开关。'); return; }
+    state.ownershipBusy = true;
+    renderThreads(); updateComposer();
+    try {
+      const result = await rpc('ownership/handoff', { selectedThreadIds }, 180000);
+      state.ownershipPending.clear();
+      if (Array.isArray(result.threads)) state.threads = result.threads;
+      if (state.selectedId) state.meta = state.threads.find(thread => thread.id === state.selectedId) || state.meta;
+      if (state.meta?.kind !== 'chat') {
+        state.needsHandoff = !threadIsHeld(state.meta);
+        if (state.needsHandoff) state.activeTurnId = null;
+      }
+      toast(`已保留 ${result.selectedThreadIds.length} 个 Pocket 会话，并重启 Codex Desktop。`);
+    } catch (error) {
+      toast(errorMessage(error), true);
+    } finally {
+      state.ownershipBusy = false;
+      renderThreads(); updateComposer();
     }
   }
   function threadRenameRow(thread) {
@@ -1969,33 +2105,13 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   });
   $('release-desktop').addEventListener('click', async () => {
     const threadId = state.selectedId;
-    try {
-      await rpc('thread/release', { threadId });
-      if (state.selectedId === threadId) { state.needsHandoff = true; updateComposer(); }
-      toast('已结束 Pocket 接管。回到桌面时请退出并重新启动 Codex，再打开这段会话。');
-    } catch (error) { toast(errorMessage(error), true); }
+    if (threadId) await releaseOwnedThread(threadId);
   });
   $('thread-lock-toggle').addEventListener('click', async () => {
-    const threadId = state.selectedId;
-    if (!threadId || state.threadLockBusy) return;
-    const active = $('thread-lock-toggle').getAttribute('aria-checked') === 'true';
-    if (active) {
-      state.threadLockBusy = true; updateComposer();
-      try {
-        await rpc('thread/release', { threadId });
-        const meta = state.threads.find(t => t.id === threadId);
-        if (meta) { meta.released = true; meta.webHoldsThread = false; }
-        if (state.meta?.id === threadId) state.meta = { ...state.meta, released: true, webHoldsThread: false };
-        state.needsHandoff = true; state.activeTurnId = null;
-        toast('已释放 Pocket 占用，本机 Codex 可以接管此线程。');
-      } catch (error) { toast(errorMessage(error), true); }
-      finally { state.threadLockBusy = false; updateComposer(); }
-    } else {
-      state.needsHandoff = true;
-      updateComposer();
-      showContinueDialog();
-    }
+    const thread = state.threads.find(item => item.id === state.selectedId) || state.meta;
+    if (thread) await toggleThreadOwnership(thread);
   });
+  $('ownership-switch-button').addEventListener('click', runOwnershipHandoff);
   $('close-continue').addEventListener('click', () => $('continue-dialog').close());
   $('desktop-idle').addEventListener('change', () => { $('resume-desktop').disabled = !$('desktop-idle').checked || state.continuing; });
   $('resume-desktop').addEventListener('click', () => continueDesktop('resume'));

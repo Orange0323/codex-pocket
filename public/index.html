@@ -11,8 +11,8 @@
   <title>Pocket · 你的远程工作台</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/pocket-icon-180.png">
-  <link rel="stylesheet" href="/styles.css?v=chatgpt-light-20261223-5">
-  <script src="/app.js?v=chatgpt-parity-20261224-2" type="module"></script>
+  <link rel="stylesheet" href="/styles.css?v=chatgpt-light-20261224-6">
+  <script src="/app.js?v=chatgpt-parity-20261224-3" type="module"></script>
 </head>
 <body>
   <section id="login-view" class="login-view" hidden>
@@ -38,7 +38,10 @@
       <button id="new-thread" class="button new-thread"><span aria-hidden="true">＋</span> <span id="new-thread-label">新建会话</span> <span class="shortcut" aria-hidden="true">N</span></button>
       <label class="search-wrap"><span class="sr-only">搜索会话</span><span aria-hidden="true">⌕</span><input id="thread-search" type="search" placeholder="搜索会话" autocomplete="off"></label>
       <div class="history-filters"><select id="history-filter" aria-label="会话来源"><option value="all">全部会话</option><option value="desktop">桌面历史</option><option value="web">网页会话</option><option value="archived">已归档</option></select><button id="sync-history" class="text-button" type="button" title="立即重新读取本机 Codex 保存的会话目录">刷新本机历史</button></div><select id="history-workspace" class="history-workspace" aria-label="筛选会话工作区"><option value="">所有工作区</option></select><p id="history-status" class="history-status" role="status"></p>
-      <div class="section-caption"><span>你的会话</span><span id="thread-count">0</span></div>
+      <div class="section-caption ownership-caption">
+        <span class="ownership-caption-title">你的会话 <span id="ownership-summary" class="ownership-summary">Pocket 0</span></span>
+        <span class="ownership-caption-actions"><span id="thread-count">0</span><button id="ownership-switch-button" class="ownership-switch-button" type="button" disabled title="灰色=未占用，蓝色=待切换，绿色=Pocket 占用中">强制切换</button></span>
+      </div>
       <nav id="thread-list" class="thread-list" aria-label="会话列表"></nav>
       <button id="workspaces-button" class="network-button workspaces-button" type="button"><span class="network-icon" aria-hidden="true">▱</span><span class="network-button-copy"><strong>工作区</strong><small id="workspaces-sidebar-status">家里电脑上的项目</small></span><span id="workspaces-count" class="workspace-count-badge">0</span></button>
       <button id="network-button" class="network-button" type="button"><span class="network-icon" aria-hidden="true">◎</span><span class="network-button-copy"><strong>网络与节点</strong><small id="network-sidebar-status">模型请求出口</small></span><span class="network-chevron" aria-hidden="true">›</span></button>

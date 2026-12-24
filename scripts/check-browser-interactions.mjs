@@ -1,6 +1,7 @@
 // Runs against an isolated gateway and browser profile; never touches live chats.
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -73,7 +74,9 @@ class Backend extends EventEmitter {
     if (method === 'thread/fork') return { thread: { ...this.thread, id: 'unexpected-fork', turns: [] } };
     if (method === 'thread/turns/list') return { data: [], nextCursor: null };
     if (method === 'thread/items/list') return { data: [], nextCursor: null };
-    if (['thread/start', 'thread/resume', 'thread/read'].includes(method)) return { thread: this.thread };
+    if (['thread/start', 'thread/resume', 'thread/read'].includes(method)) {
+      return { thread: { ...this.thread, ...(params.threadId ? { id: params.threadId } : {}) } };
+    }
     if (method === 'thread/goal/get') return { goal: this.goal };
     if (method === 'thread/goal/set') { this.goal = { ...this.goal, ...params, status: params.status || 'active', tokensUsed: 0, timeUsedSeconds: 0 }; return { goal: this.goal }; }
     if (method === 'thread/goal/clear') { this.goal = null; return {}; }
@@ -128,7 +131,21 @@ if (!performanceCheck) backend.thread.turns = [{ id: 'preview-link-turn', status
 }] }];
 const dataDir = path.join(scratch, 'data');
 const history = new CodexHistory({ backend, dataDir });
-const gateway = createGateway({ root, dataDir, history, password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', defaultModel: 'new-model', defaultEffort: 'ultra', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
+const handoffCalls = [];
+function fakeHandoffRunner({ manifestPath, requestDir }) {
+  const wait = (async () => {
+    handoffCalls.push(JSON.parse(await readFile(manifestPath, 'utf8')));
+    await writeFile(path.join(requestDir, 'desktop-stopped.flag'), '{}');
+    await until(() => existsSync(path.join(requestDir, 'pocket-ready.flag')) || existsSync(path.join(requestDir, 'abort.flag')));
+    await writeFile(path.join(requestDir, 'desktop-started.flag'), '{}');
+    if (existsSync(path.join(requestDir, 'abort.flag'))) {
+      throw new Error('fixture handoff aborted');
+    }
+    return { code: 0 };
+  })();
+  return { wait: () => wait };
+}
+const gateway = createGateway({ root, dataDir, history, handoffRunner: fakeHandoffRunner, password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', defaultModel: 'new-model', defaultEffort: 'ultra', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
 let edge, socket;
 try {
   const port = await gateway.listen(), origin = `http://127.0.0.1:${port}`;
@@ -554,6 +571,10 @@ try {
   assert.equal(await evaluate(`document.getElementById('thread-lock-text').textContent`), '已让给本机');
   console.log(JSON.stringify({ phase: 'thread-lock-release', mobile, released: true, backendUnsubscribed: true }));
   await click('#thread-lock-toggle');
+  await until(() => evaluate(`document.getElementById('thread-lock-toggle').classList.contains('pending') && document.getElementById('thread-lock-text').textContent==='待切换'`));
+  await click('#thread-lock-toggle');
+  await until(() => evaluate(`!document.getElementById('thread-lock-toggle').classList.contains('pending')`));
+  await click('#continue-desktop');
   await until(() => evaluate(`document.getElementById('continue-dialog').open`));
   assert.equal(await evaluate(`document.getElementById('force-takeover').textContent`), '强制切到 Pocket');
   assert.equal(await evaluate(`document.querySelector('#continue-dialog').innerText.includes('绝不自动创建分支')`), true);
@@ -567,6 +588,33 @@ try {
   await evaluate(`(()=>{const select=document.getElementById('history-filter');select.value='all';select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
   await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(button=>button.textContent.includes('交互验证'))`));
   console.log(JSON.stringify({ phase: 'archive-ui', mobile, archived: true, restored: true }));
+  if (mobile && await evaluate(`!document.body.classList.contains('sidebar-open')`)) {
+    await click('#menu-toggle');
+    await pause(350);
+  }
+  const ownershipToggle = label => `Array.from(document.querySelectorAll('.thread-row')).find(row=>row.textContent.includes(${JSON.stringify(label)})).querySelector('.ownership-toggle')`;
+  await until(() => evaluate(`${ownershipToggle('第二个会话')}.classList.contains('held')`));
+  await evaluate(`${ownershipToggle('桌面续聊验证')}.click()`);
+  await until(() => evaluate(`${ownershipToggle('桌面续聊验证')}.classList.contains('pending') && document.getElementById('ownership-switch-button').textContent.includes('接管 1 个')`));
+  await click('#ownership-switch-button');
+  await until(async () => handoffCalls.length === 1 && await evaluate(`${ownershipToggle('桌面续聊验证')}.classList.contains('held') && ${ownershipToggle('第二个会话')}.classList.contains('held')`));
+  assert.deepEqual([...handoffCalls[0].selectedThreadIds].sort(), ['desktop-1', 'second-thread']);
+  assert.equal(backend.calls.filter(call => call.method === 'thread/fork').length, 0);
+  assert.equal(await evaluate(`document.getElementById('ownership-summary').textContent`), 'Pocket 2');
+  await until(() => evaluate(`!document.getElementById('ownership-switch-button').disabled && document.getElementById('ownership-switch-button').textContent.includes('重启 Desktop（保留 2 个）')`));
+  await evaluate(`${ownershipToggle('交互验证')}.click()`);
+  await until(() => evaluate(`${ownershipToggle('交互验证')}.classList.contains('pending') && document.getElementById('ownership-switch-button').textContent.includes('接管 1 个')`));
+  await click('#ownership-switch-button');
+  await until(async () => handoffCalls.length === 2 && await evaluate(`${ownershipToggle('桌面续聊验证')}.classList.contains('held') && ${ownershipToggle('第二个会话')}.classList.contains('held') && ${ownershipToggle('交互验证')}.classList.contains('held')`));
+  assert.deepEqual([...handoffCalls[1].selectedThreadIds].sort(), ['browser-fixture', 'desktop-1', 'second-thread']);
+  assert.equal(await evaluate(`document.getElementById('ownership-summary').textContent`), 'Pocket 3');
+  assert.equal(backend.calls.filter(call => call.method === 'thread/fork').length, 0);
+  await until(() => evaluate(`!document.getElementById('ownership-switch-button').disabled && document.getElementById('ownership-switch-button').textContent.includes('重启 Desktop（保留 3 个）')`));
+  await evaluate(`${ownershipToggle('第二个会话')}.click()`);
+  await until(() => evaluate(`${ownershipToggle('第二个会话')}.classList.contains('off') && document.getElementById('ownership-summary').textContent==='Pocket 2'`));
+  assert.ok(backend.calls.some(call => call.method === 'thread/unsubscribe' && call.params.threadId === 'second-thread'));
+  await assertReadable('ownership controls');
+  console.log(JSON.stringify({ phase: 'multi-thread-handoff', mobile, held: 3, released: 1, forked: false }));
   console.log(JSON.stringify({ phase: 'submitted', mobile, errors: errors.map(e => e.text) }));
   assert.equal(errors.length, 0);
   }
