@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { WebSocket } from 'ws';
 import { createGateway } from '../lib/gateway.mjs';
+import { CodexHistory } from '../lib/history.mjs';
 const root = path.resolve(import.meta.dirname, '..');
 const scratch = await mkdtemp(path.join(tmpdir(), 'pocket-browser-check-'));
 const pause = ms => new Promise(r => setTimeout(r, ms));
@@ -45,7 +46,7 @@ function contrastAuditInPage() {
 }
 class Backend extends EventEmitter {
   connected = true; calls = []; answers = []; goal = null; desktopThread = null;
-  compactError = '';
+  compactError = ''; resumeDelay = 0;
   skills = [
     { name: 'summarize', path: 'C:\\fixture-skills\\summarize\\SKILL.md', enabled: true, scope: 'user', description: '整理并提炼资料', interface: { displayName: '资料整理' } },
     { name: 'disabled-skill', path: 'C:\\fixture-skills\\disabled\\SKILL.md', enabled: false, scope: 'user', description: '不应出现' },
@@ -62,7 +63,10 @@ class Backend extends EventEmitter {
     if (method === 'account/rateLimits/read') return this.rateLimits;
     if (method === 'thread/list') return { data: this.desktopThread && !params.archived ? [{ ...this.desktopThread, turns: [] }] : [], nextCursor: null };
     if (method === 'thread/read' && params.threadId === 'desktop-1') return { thread: this.desktopThread };
-    if (method === 'thread/resume' && params.threadId === 'desktop-1') return { thread: this.desktopThread };
+    if (method === 'thread/resume' && params.threadId === 'desktop-1') {
+      if (this.resumeDelay) await pause(this.resumeDelay);
+      return { thread: this.desktopThread };
+    }
     if (method === 'thread/archive' || method === 'thread/unarchive') return {};
     if (method === 'thread/name/set') return {};
     if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
@@ -122,7 +126,9 @@ await writeFile(path.join(scratch, 'preview', 'pixel.png'), Buffer.from('89504e4
 if (!performanceCheck) backend.thread.turns = [{ id: 'preview-link-turn', status: 'completed', items: [{
   id: 'preview-link-reply', type: 'agentMessage', text: `查看 \`${path.join(scratch, 'preview', '说明.md')}\` 和 [TODO.md](<${path.join(scratch, 'preview', 'TODO.md')}:6>)，以及 [外链](https://example.com/file)。`,
 }] }];
-const gateway = createGateway({ root, dataDir: path.join(scratch, 'data'), password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', defaultModel: 'new-model', defaultEffort: 'ultra', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
+const dataDir = path.join(scratch, 'data');
+const history = new CodexHistory({ backend, dataDir });
+const gateway = createGateway({ root, dataDir, history, password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', defaultModel: 'new-model', defaultEffort: 'ultra', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
 let edge, socket;
 try {
   const port = await gateway.listen(), origin = `http://127.0.0.1:${port}`;
@@ -172,6 +178,34 @@ try {
   await evaluate(`(()=>{const s=document.getElementById('model-select');s.value='new-model';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
   await until(() => evaluate(`document.getElementById('model-select').value==='new-model' && document.getElementById('effort-select').value==='ultra'`));
   console.log(JSON.stringify({ phase: 'per-thread-model-preferences', mobile, isolated: true }));
+  const desktopResumesBefore = backend.calls.filter(call => call.method === 'thread/resume' && call.params.threadId === 'desktop-1').length;
+  backend.resumeDelay = 300;
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('桌面续聊验证')).click()`);
+  await until(() => backend.calls.filter(call => call.method === 'thread/resume' && call.params.threadId === 'desktop-1').length === desktopResumesBefore + 1);
+  assert.equal(await evaluate(`document.getElementById('chat-view-mode').disabled`), true);
+  assert.equal(await evaluate(`document.getElementById('new-thread').disabled`), true);
+  assert.equal(await evaluate(`document.getElementById('model-select').disabled`), true);
+  assert.match(await evaluate(`document.getElementById('composer-guidance').textContent`), /正在继续原会话/);
+  await evaluate(`document.getElementById('chat-view-mode').click(); document.getElementById('new-thread').click()`);
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
+  await pause(50);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent==='桌面续聊验证' && document.getElementById('handoff-banner').hidden && document.getElementById('thread-lock-toggle').getAttribute('aria-checked')==='true'`));
+  backend.resumeDelay = 0;
+  assert.equal(backend.calls.filter(call => call.method === 'thread/resume' && call.params.threadId === 'desktop-1').length, desktopResumesBefore + 1);
+  assert.equal(backend.calls.filter(call => call.method === 'thread/fork').length, 0);
+  assert.equal(await evaluate(`document.getElementById('thread-lock-toggle').getAttribute('aria-checked')`), 'true');
+  console.log(JSON.stringify({ phase: 'auto-continue-on-open', mobile, resumedOriginal: true, forked: false }));
+  await click('#thread-lock-toggle');
+  await until(() => evaluate(`!document.getElementById('handoff-banner').hidden && document.getElementById('release-banner').hidden`));
+  const releasedResumes = backend.calls.filter(call => call.method === 'thread/resume' && call.params.threadId === 'desktop-1').length;
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent==='交互验证'`));
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('桌面续聊验证')).click()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent==='桌面续聊验证' && !document.getElementById('handoff-banner').hidden`));
+  assert.equal(backend.calls.filter(call => call.method === 'thread/resume' && call.params.threadId === 'desktop-1').length, releasedResumes);
+  console.log(JSON.stringify({ phase: 'released-thread-stays-readonly', mobile, autoReacquired: false }));
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent==='交互验证'`));
   await assertReadable('main workspace');
   if (mobile) {
     await click('#menu-toggle'); await pause(350);
@@ -328,6 +362,7 @@ try {
   assert.ok(palette.some(item => item.id === 'skill:summarize' && item.text.includes('资料整理')));
   assert.equal(palette.some(item => item.id === 'skill:disabled-skill'), false);
   assert.equal(palette.some(item => item.text.includes('fixture-skills')), false);
+  await pause(300);
   await assertReadable('slash command palette');
   await pressKey('ArrowDown');
   assert.equal(await evaluate(`document.querySelector('#slash-menu .slash-option.active')?.dataset.slashId`), 'goal');

@@ -57,7 +57,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
     previewSequence: 0, previewFile: null,
     threadLockBusy: false, renamingThreadId: null,
-    history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false,
+    history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false, autoContinuing: false,
   };
   const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const quotaPercent = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -366,7 +366,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   }
   function updateComposer() {
     const compacting = Boolean(state.selectedId && state.compacting.has(state.selectedId));
-    const busy = Boolean(state.activeTurnId) || state.sending || compacting || state.goalBusy || state.permissionSaving;
+    const busy = Boolean(state.activeTurnId) || state.sending || compacting || state.goalBusy || state.permissionSaving || state.autoContinuing;
     const chat = state.viewKind === 'chat';
     const archived = Boolean(state.selectedId && state.meta?.archived);
     const steering = Boolean(state.activeTurnId && !state.needsHandoff && !archived);
@@ -379,6 +379,8 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('thread-lock-text').textContent = webHoldsThread ? 'Pocket 占用中' : '已让给本机';
     toggle.title = webHoldsThread ? '点击释放 Pocket 占用，让本机 Codex 接管此线程' : '点击让 Pocket 接管，需要确认本机已停止该会话';
     toggle.disabled = !canWork() || busy || state.threadLockBusy || state.continuing || archived;
+    $('new-thread').disabled = !canWork() || state.autoContinuing || state.creating;
+    for (const kind of ['codex', 'chat']) $(`${kind}-view-mode`).disabled = !canWork() || state.autoContinuing;
     const access = state.meta?.permission || (!state.selectedId && state.permissionChoice) || state.defaultPermission;
     $('permission-select').value = access;
     $('permission-select').disabled = !canWork() || busy || state.permissionSaving || state.needsHandoff || archived;
@@ -388,7 +390,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('goal-button').hidden = chat;
     $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy || archived;
     renderGoal();
-    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
+    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || state.autoContinuing || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
     $('send-button').setAttribute('aria-label', steering ? '引导当前任务' : '发送消息');
     $('send-button').title = steering ? '发送以引导当前任务' : '发送消息';
     $('message-input').placeholder = steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
@@ -398,7 +400,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('effort-select').disabled = busy;
     $('fast-mode').disabled = busy || !canWork();
     $('mode-select').disabled = busy;
-    $('attach-button').disabled = !canWork() || state.uploading || compacting || state.goalBusy || state.permissionSaving;
+    $('attach-button').disabled = !canWork() || state.autoContinuing || state.uploading || compacting || state.goalBusy || state.permissionSaving;
     $('handoff-banner').hidden = !state.needsHandoff;
     $('release-banner').hidden = true;
     $('release-desktop').disabled = !canWork() || busy || state.continuing;
@@ -408,7 +410,10 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     renderAttachments();
     $('activity').hidden = !busy;
     const guidance = $('composer-guidance');
-    if (compacting) {
+    if (state.autoContinuing) {
+      guidance.replaceChildren(el('span', '', '正在继续原会话，完成后即可直接发送…'));
+      guidance.hidden = false;
+    } else if (compacting) {
       guidance.replaceChildren(el('span', '', '正在整理上下文，完成后可继续发送；不会启动新的模型回合。'));
       guidance.hidden = false;
     } else if (state.activeTurnId || state.sending) {
@@ -978,7 +983,18 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     state.nodes.clear();
     rememberSelectedThread(null);
   }
+  function blockWhileAutoContinuing() {
+    if (!state.autoContinuing) return false;
+    toast('正在继续当前会话，请稍候。');
+    return true;
+  }
+  function setAutoContinuing(active) {
+    state.autoContinuing = active;
+    renderThreads();
+    updateComposer();
+  }
   function showEmptyConversation(kind, newChat = false) {
+    if (blockWhileAutoContinuing()) return;
     state.drafts.set(state.selectedId || `draft:${state.viewKind}`, $('message-input').value);
     resetSelection();
     state.viewKind = kind;
@@ -1020,6 +1036,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       }
       const button = el('button', `thread-button${thread.id === state.selectedId ? ' active' : ''}`);
       button.type = 'button';
+      button.disabled = state.autoContinuing;
       button.setAttribute('aria-current', thread.id === state.selectedId ? 'page' : 'false');
       const body = el('span', 'thread-button-body');
       body.append(el('span', 'thread-name', thread.title || '新会话'));
@@ -1033,6 +1050,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       const row = el('div', 'thread-row');
       const rename = el('button', 'thread-action thread-rename', '改名');
       rename.type = 'button';
+      rename.disabled = state.autoContinuing;
       rename.title = `重命名 ${thread.title || '新会话'}`;
       rename.setAttribute('aria-label', rename.title);
       rename.addEventListener('click', event => {
@@ -1048,6 +1066,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       if (!chat) {
         const archive = el('button', 'thread-action thread-archive', thread.archived ? '还原' : '归档');
         archive.type = 'button';
+        archive.disabled = state.autoContinuing;
         archive.title = thread.archived ? `取消归档 ${thread.title || '新会话'}` : `归档 ${thread.title || '新会话'}`;
         archive.setAttribute('aria-label', archive.title);
         archive.addEventListener('click', async event => {
@@ -1195,10 +1214,47 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   }
   async function openThread(threadId, { reconnect = false } = {}) {
     if (!canWork()) { if (!reconnect) toast('工作台尚未连接，请稍等。', true); return false; }
+    if (blockWhileAutoContinuing()) return false;
     const sequence = ++state.openSequence;
     if (state.selectedId) state.drafts.set(state.selectedId, $('message-input').value);
     try {
-      const result = await rpc('thread/open', { threadId });
+      let result = await rpc('thread/open', { threadId });
+      if (sequence !== state.openSequence) return false;
+      let autoContinueError = '';
+      if (result.needsHandoff && !result.meta?.archived && result.meta?.released !== true) {
+        setAutoContinuing(true);
+        try {
+          let continued = null;
+          try {
+            continued = await rpc('thread/continue', { threadId, mode: 'resume', confirmDesktopIdle: true }, 90000);
+          } catch (error) {
+            if (sequence !== state.openSequence) return false;
+            autoContinueError = errorMessage(error);
+          }
+          if (continued) {
+            if (sequence !== state.openSequence) return false;
+            if (!state.threads.some(thread => thread.id === continued.meta.id)) state.threads.unshift(continued.meta);
+            try {
+              result = await rpc('thread/open', { threadId: continued.thread.id });
+            } catch (error) {
+              if (sequence !== state.openSequence) return false;
+              try {
+                result = await rpc('thread/open', { threadId: continued.thread.id });
+              } catch (retryError) {
+                if (sequence !== state.openSequence) return false;
+                autoContinueError = `会话已恢复，但重新读取失败：${errorMessage(retryError)}`;
+              }
+            }
+          } else {
+            try {
+              result = await rpc('thread/open', { threadId });
+              if (sequence !== state.openSequence) return false;
+            } catch { /* Keep the already loaded read-only snapshot. */ }
+          }
+        } finally {
+          setAutoContinuing(false);
+        }
+      }
       if (sequence !== state.openSequence) return false;
       const sameThread = state.selectedId === threadId;
       state.selectedId = threadId;
@@ -1236,6 +1292,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       updateTitle(); renderThreads(); renderMessages(true); renderRequests(); updateComposer(); resizeInput(); closeSidebar();
       if (!state.needsHandoff && state.meta?.kind !== 'chat') loadGoal(threadId);
       if (!state.needsHandoff && state.meta?.kind !== 'chat' && !state.meta?.archived) loadSkills(threadId);
+      if (autoContinueError) toast(`未能自动继续原会话：${autoContinueError}。可点击“接着聊”手动接管。`, true);
       if (!reconnect && !mobileLayout.matches) $('message-input').focus();
       return true;
     } catch (error) {
@@ -1244,6 +1301,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     }
   }
   function showNewThreadDialog() {
+    if (blockWhileAutoContinuing()) return;
     if (!canWork()) { toast('请等待工作台连接后再创建会话。', true); return; }
     renderWorkspaceSelect();
     $('create-error').hidden = true;
@@ -1251,6 +1309,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('new-thread-dialog').showModal();
   }
   async function createThread(kind = 'codex') {
+    if (blockWhileAutoContinuing()) return false;
     const chat = kind === 'chat';
     const workspaceId = $('workspace-select').value;
     if ((!chat && !workspaceId) || state.creating || !canWork()) return false;
@@ -1764,6 +1823,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     }
   }
   async function sendMessage() {
+    if (blockWhileAutoContinuing()) return;
     let text = $('message-input').value.trim();
     const attachments = [...currentAttachments()];
     let selectedSkill = null;

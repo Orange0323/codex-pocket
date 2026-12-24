@@ -1124,6 +1124,37 @@ test('forced takeover reports an active writer instead of silently forking', asy
   assert.equal([...f.backend.threads.keys()].filter(id => id.startsWith('fork-')).length, 0);
 });
 
+test('automatic continuation reports an active writer without forking', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  f.backend.resumeHook = async ({ threadId }) => {
+    if (threadId === 'desktop-1') throw new Error('thread desktop-1 already has an active writer');
+  };
+  await assert.rejects(
+    client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true }),
+    { code: 'ACTIVE_WRITER_CONFLICT' },
+  );
+  assert.equal(f.backend.calls.some(call => call.method === 'thread/fork'), false);
+  assert.equal([...f.backend.threads.keys()].filter(id => id.startsWith('fork-')).length, 0);
+});
+
+test('archiving waits for an in-flight continuation to settle', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  const entered = deferred(), release = deferred();
+  f.backend.resumeHook = async ({ threadId }) => {
+    if (threadId === 'desktop-1') { entered.resolve(); await release.promise; }
+    return { thread: f.backend.threads.get(threadId) };
+  };
+  const continuation = client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
+  await entered.promise;
+  try {
+    await assert.rejects(client.rpc('thread/archive', { threadId: 'desktop-1' }), { code: 'TURN_ACTIVE' });
+  } finally {
+    release.resolve();
+  }
+  await continuation;
+  assert.equal(f.backend.calls.some(call => call.method === 'thread/archive'), false);
+});
+
 test('forked continuation preserves source history and defers automatic goal execution', async t => {
   const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
   const source = structuredClone(f.backend.threads.get('desktop-1'));
@@ -1180,6 +1211,54 @@ test('an unsynced web fork opens with summary history and can page and expand it
   assert.equal(forkReads.some(c => c.method === 'thread/read' && c.params.includeTurns), false);
   assert.equal(forkReads.filter(c => c.method === 'thread/turns/list' && c.params.itemsView === 'summary').length, 2);
   await assert.rejects(client.rpc('thread/details', { threadId: 'not-discovered', turnId: 'old-0' }), { code: 'NOT_FOUND' });
+});
+
+test('an unsynced private fork can resume without its history index entry', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  const { thread: fork } = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'fork' });
+  f.history.entries.delete(fork.id);
+  const auth = await f.login(); const cookie = auth.headers.get('set-cookie').split(';')[0];
+  await f.gateway.close(); f.gateway.close = async () => {};
+  const next = createGateway({ root: f.root, config: f.config, backend: f.backend, history: f.history, generatedImagesRoot: path.join(f.root, 'generated_images'), password: 'correct-test-password' });
+  const port = await next.listen();
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Origin: `http://127.0.0.1:${port}`, Cookie: cookie } });
+  await once(socket, 'open');
+  try {
+    const reopened = new Client(socket);
+    assert.equal((await reopened.rpc('thread/open', { threadId: fork.id })).needsHandoff, true);
+    const resumed = await reopened.rpc('thread/continue', { threadId: fork.id, mode: 'resume', confirmDesktopIdle: true });
+    assert.equal(resumed.thread.id, fork.id);
+    assert.equal(resumed.meta.source, 'web');
+    assert.equal(resumed.meta.continuedFrom, 'desktop-1');
+    assert.equal((await reopened.rpc('thread/open', { threadId: fork.id })).needsHandoff, false);
+  } finally {
+    socket.terminate();
+    await next.close();
+  }
+});
+
+test('an indexed private fork keeps branch ownership when resumed after restart', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  const { thread: fork } = await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'fork' });
+  await client.rpc('history/sync');
+  assert.ok(f.history.entries.has(fork.id));
+  const auth = await f.login(); const cookie = auth.headers.get('set-cookie').split(';')[0];
+  await f.gateway.close(); f.gateway.close = async () => {};
+  const next = createGateway({ root: f.root, config: f.config, backend: f.backend, history: f.history, generatedImagesRoot: path.join(f.root, 'generated_images'), password: 'correct-test-password' });
+  const port = await next.listen();
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Origin: `http://127.0.0.1:${port}`, Cookie: cookie } });
+  await once(socket, 'open');
+  try {
+    const reopened = new Client(socket);
+    assert.equal((await reopened.rpc('thread/open', { threadId: fork.id })).needsHandoff, true);
+    const resumed = await reopened.rpc('thread/continue', { threadId: fork.id, mode: 'resume', confirmDesktopIdle: true });
+    assert.equal(resumed.thread.id, fork.id);
+    assert.equal(resumed.meta.source, 'web');
+    assert.equal(resumed.meta.continuedFrom, 'desktop-1');
+  } finally {
+    socket.terminate();
+    await next.close();
+  }
 });
 
 test('archived history is visible but cannot be resumed in place', async t => {
