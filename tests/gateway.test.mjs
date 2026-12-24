@@ -1305,6 +1305,28 @@ test('ownership handoff refuses to release a running Pocket thread', async t => 
   assert.equal(started, 0);
 });
 
+test('ownership handoff accepts PowerShell UTF-8 BOM handshake flags', async t => {
+  const runner = ({ requestDir }) => {
+    const wait = (async () => {
+      await writeFile(path.join(requestDir, 'desktop-stopped.flag'), '\uFEFF{"ok":true}');
+      for (let attempt = 0; attempt < 300; attempt++) {
+        if (existsSync(path.join(requestDir, 'pocket-ready.flag'))) break;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await writeFile(path.join(requestDir, 'desktop-started.flag'), '\uFEFF{"ok":true}');
+      return { code: 0 };
+    })();
+    return { wait: () => wait };
+  };
+  const f = await fixture(t, { historyEnabled: true, handoffRunner: runner });
+  const client = await f.connect(); await client.rpc('bootstrap');
+  const result = await client.rpc('ownership/handoff', {
+    mode: 'restart', selectedThreadIds: ['desktop-1'], confirmDesktopRestart: true,
+  }, 5000);
+  assert.deepEqual(result.selectedThreadIds, ['desktop-1']);
+  assert.equal(result.restartedDesktop, true);
+});
+
 test('forked continuation preserves source history and defers automatic goal execution', async t => {
   const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
   const source = structuredClone(f.backend.threads.get('desktop-1'));
