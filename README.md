@@ -1,26 +1,54 @@
-# Codex Pocket (Orange0323 Fork)
+# Codex Pocket（共享后端增强版 / Orange0323 Fork）
 
-> 本仓库是 [chenhongbo311/codex-pocket](https://github.com/chenhongbo311/codex-pocket) 的个人贡献分支（Fork），包含独立的界面、文件预览、模型同步与「Desktop / 手机 / 网页同会话共享后端」等增强功能。
-> 感谢原作者 [chenhongbo311](https://github.com/chenhongbo311) 的原始 Codex Pocket 项目。
-> 共享 Desktop 后端的透明 stdio ↔ WebSocket 桥接设计参考了开源项目 [WGooold/Orbis](https://github.com/WGooold/Orbis)（MIT License）的 `codex-desktop-bridge` 思路，代码为本仓库独立实现。
+面向 **OpenAI Codex** 的自托管 Web 工作台，支持通过公网隧道将家庭 / 办公主机上的 Codex 能力安全开放到任意设备的浏览器，并实现 **Codex Desktop、移动端 ChatGPT（Remote Control）与浏览器 Web 端对同一会话的并发访问与状态同步**。
 
----
+> **项目来源与许可说明**
+> - 本仓库基于 [chenhongbo311/codex-pocket](https://github.com/chenhongbo311/codex-pocket) 二次开发，上游仓库版权归原作者所有。
+> - 桌面端透明桥接的设计参考了 [WGooold/Orbis](https://github.com/WGooold/Orbis)（MIT License）`codex-desktop-bridge` 的 stdio ↔ WebSocket 转发模型；本仓库中的桥接器与原生启动器为独立实现。
+> - 本仓库以 [MIT License](./LICENSE) 开源。
 
-# Codex Pocket
+## 核心问题与设计
 
-Codex Pocket 把本机的 Codex app-server 接到浏览器。可以在手机或电脑上继续已有任务、创建工作区、处理审批、查看流式回复、上传文件和下载生成的图片。也可以切到聊天模式，直接提问。
+Codex 桌面客户端与第三方 Web 网关默认各自拉起独立的 `codex app-server` 进程。由于线程写锁（writer lock）和会话订阅状态绑定在单个后端进程内，多个进程操作同一 `threadId` 时会产生写锁竞争（`already has an active writer`）或要求用户在两端之间手动切换会话归属。
+
+本项目通过在 `app-server` 启动链中引入一层**透明 stdio ↔ WebSocket 桥接器（Transparent Bridge）**，使桌面 GUI 与 Pocket 网关连接到**同一个后端进程实例**，从根源上消除跨进程写锁冲突：
+
+1. **进程与传输拓扑**：通过用户级环境变量 `CODEX_CLI_PATH` 指定原生 PE 启动器（`bridge/bin/codex-pocket-launcher.exe`，无控制台窗口、逐字保留命令行参数）。启动器拉起桥接脚本 `bridge/desktop-bridge.mjs`；对于交互式 `app-server` 请求，桥接器以 `ws://127.0.0.1:<动态端口>` 启动官方 Codex 后端，将桌面 GUI 的标准输入输出（stdio）帧透明转发至该 WebSocket，并向文件系统原子写入连接端点（`~/.codex/pocket-shared-bridge/bridge-endpoint.json`）。
+2. **多客户端并发与事件一致性**：Pocket 网关作为附加客户端通过本地 WebSocket 接入同一 `app-server` 实例并执行 `thread/resume` 订阅。同一实例内的多个连接共享线程运行时状态：模型配置变更通过 `thread/settings/updated` 广播同步，回合执行事件（`turn/*`、`item/*`）实时推送给已订阅连接。移动端 ChatGPT Codex 仍经官方 Remote Control 通道接入同一后端实例，三者互不抢占写锁。若一端在回合运行中发送消息，网关自动将请求转换为 `turn/steer` 注入当前活动回合，避免并发 `turn/start`。
+3. **运行时参数兼容性**：针对 Codex Desktop 在检测到 `CODEX_CLI_PATH`（`source="override"`）时会省略部分插件启动参数的行为，桥接器在启动真实后端前自动补全 `unified-computer-use`（computer-use）、`node_repl`、`artifact_session` 等 `--plugin-mcp-launch-cwd` 参数及 `CODEX_APP_RUNTIME_CLI_PATH` / `CODEX_MCP_NODE_PATH`，确保桌面端插件与 MCP 运行时行为与原生启动完全一致。
+4. **降级与高可用**：Desktop 未运行或桥接端点不可达时，Pocket 自动回退至自有 stdio 子进程，保证 Web 端独立可用；内置 5 秒状态巡检，在桥接端点恢复时先停止本地私有后端再平滑接入共享后端，避免双进程持有写锁。桥接器与桌面 GUI 的 stdio 断开时自动回收后端子进程，不遗留孤儿进程。
+5. **安全与审批隔离**：后端服务发起的审批 / 交互请求按连接定向路由至对应客户端。Pocket 不会代替桌面端或移动端回合应答或拒绝审批；仅处理当前网页会话实际发起或明确归属的请求。公网暴露建议叠加 Cloudflare Access 前置身份认证与 Pocket 自身密码校验。
+
+## 架构拓扑
 
 ```text
-任意设备浏览器（手机 / 平板 / 公司电脑）                     手机 ChatGPT / Codex Desktop
-        │  HTTPS + WebSocket（Cloudflare Tunnel）                │        │
-        ▼                                                      ▼        ▼
-   Node.js 网关（Pocket，端口 8787） ════ 同一个 Codex app-server 进程（共享后端桥）
-        │                                                      ▲
-        ├── 本机工作区、文件预览与审批                            │
-        └── Desktop 未运行时自动回退独立 stdio app-server ◄───────┘
+任意设备浏览器（手机 / 平板 / PC，经 HTTPS + WebSocket）
+        │
+        ▼
+Cloudflare Tunnel / Access（可选，公网接入与身份认证）
+        │
+        ▼
+Pocket Web 网关（Node.js，127.0.0.1:8787）
+        │ 本地 WebSocket（JSON-RPC）
+        ▼
+Codex app-server 共享后端进程（ws://127.0.0.1:<动态端口>）
+        ▲                                  ▲
+        │ stdio ↔ WS 透明桥                 │ 官方 Remote Control（云端中继）
+Codex Desktop GUI                    移动端 ChatGPT / Codex
+
+（Desktop 未运行时：Pocket 网关自动回退到自有 stdio 子进程）
 ```
 
-项目面向个人自托管，主要开发和测试环境为 Windows 11。每位开发者在自己的电脑上运行一份，使用自己的 Codex 登录和工作台密码。克隆仓库不会同步原部署的项目、聊天、账号、隧道或代理设置。
+## 主要特性
+
+- **多终端共享同一会话**：浏览器端直接打开桌面端会话继续对话，无需接管确认、不创建分支（Fork）、不触发 `unsubscribe` 踢出桌面端；模型与推理强度双向实时同步。
+- **公网远程访问（自带完整部署指南）**：支持 Cloudflare Tunnel 将本机服务安全映射到公网，支持免费域名 DPDNS + Cloudflare Access 的零成本方案，也支持自有域名或 VPS 自建方案（见下文「公网远程访问方案推荐」）。
+- **内联文件与代码预览**：会话回复中的工作区路径、显式 Markdown 链接（含 Windows 盘符、反斜杠及 `:行号` 后缀）可直接打开只读内联预览；支持文本、Markdown、代码、图片和 PDF，Markdown 内相对链接可连续跳转。
+- **斜杠命令与技能面板（`/`）**：输入 `/` 弹出命令与技能候选菜单（支持键盘导航与过滤）。`/compact` 直接调用 app-server 原生协议 `thread/compact/start`（不作为普通文本发给模型，不会误消耗大上下文 token），严格限制空闲且输入框无附加文本时使用；技能通过 `skills/list` 读取并在服务端解析真实路径后传递结构化 `SkillUserInput`。
+- **交互体验对齐主流客户端**：支持运行中发送引导消息（Steer）、双击 `Esc` 停止当前任务、内联对话重命名、归档 / 取消归档、问题卡片（Questions）交互、Claude 风格浅色 / 深色高对比度主题、按会话持久化模型选择、5 小时与本周双额度窗口及重置时间显示。
+- **ChatGPT 网页会话桥接（可选）**：「聊天」页可通过本地远程 Chromium 的 CDP 桥接读取和回复 `chatgpt.com` 真实网页会话，与 Codex 编码会话列表相互隔离。
+
+项目面向个人自托管，主要开发与验证环境为 Windows 11（Windows Store 版 Codex Desktop）。每位部署者在本机使用自己的 Codex 登录凭据和工作台访问密码，仓库不包含任何个人配置、会话数据或隧道凭据。
 
 ## 本机快速启动
 
@@ -65,7 +93,6 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 | `host`、`port` | 默认 `127.0.0.1` 和 `8787`，端口也可用 `PORT` 设置 |
 | `codexBin` | 留空时 Windows 查找默认 npm 全局目录，其他平台使用 PATH 中的 `codex`。Windows 桌面运行时目录缺少 `codex-code-mode-host.exe` 时，会自动改用同级 `bin` 下最新且同时包含两类可执行文件的完整运行时 |
 | `defaultModel` | 覆盖模型目录自带的默认项；填写 `model/list` 返回的 `model` 或 `id` |
-| `defaultEffort` | 默认模型首次打开时的思考强度，例如 `ultra`；仅在默认模型声明支持该项时生效 || `defaultModel` | 模型目录自带的默认项；填写 `model/list` 返回的 `model` 或 `id` |
 | `defaultEffort` | 默认模型首次打开时的思考强度（例如 `ultra`），仅当默认模型声明支持该值时生效 |
 | `publicOrigin` | 本机开发留空，远程使用时填写准确的 HTTPS 站点源，例如 `https://pocket.example.com`。可用 `POCKET_PUBLIC_ORIGIN` 覆盖 |
 | `proxyUrl` | 指定 Codex 子进程的代理，留空时保留进程原有环境。可用 `POCKET_PROXY_URL` 覆盖 |
@@ -89,7 +116,8 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 - **命令与技能**：在输入框键入 `/` 可筛选 `Compact`、`/goal` 和 App Server 返回的已启用技能。`/compact` 只在会话空闲且输入框没有附加文字或附件时调用原生 `thread/compact/start`；运行中、失败或未知命令会明确报错，不会降级成普通模型消息。技能由网关按当前工作区解析，浏览器不会取得本机技能路径。
 - **线程占用（仅在未启用共享后端时显示）**：未连接桌面共享桥时，顶栏显示“Pocket 占用中”或“已让给本机”，可通过释放 / 接管切换写入者。共享后端连接正常时占用开关和接管弹窗会自动隐藏。
 - **文件**从工作区上传时保存到 `.pocket-uploads/<随机目录>/`。常规文件接口单文件上传上限 25 MiB，下载上限 250 MiB；桌面端文件面板停靠在右侧并让会话区缩窄，可只读预览文本、Markdown、常见图片和 PDF；Markdown 内的相对链接可继续打开，回复中的工作区行内路径及 Markdown 显式链接都会打开只读预览，Windows 路径可用正斜杠或反斜杠，末尾 `:行号` 会在打开预览时移除。生成的图片有独立的预览和原图下载接口。
-- **额度**顶栏同时显示 5 小时与本周剩余百分比及各自重置时间；完整窗口信息可在额度面板查看。- **本地数据**包含 `.data/` 中的登录信息、会话元数据、诊断记录和附件。完整对话由本机 Codex 管理。`config.json`、`.data/`、`.tools/`、`workspaces/`、截图和本机密钥文件均应留在本地。
+- **额度**：顶栏同时显示 5 小时与本周剩余百分比及各自重置时间；完整窗口信息可在额度面板查看。
+- **本地数据**包含 `.data/` 中的登录信息、会话元数据、诊断记录和附件。完整对话由本机 Codex 管理。`config.json`、`.data/`、`.tools/`、`workspaces/`、截图和本机密钥文件均应留在本地。
 
 ## 二次开发
 
@@ -134,7 +162,7 @@ Pocket 是把家里的 Codex 开放给公网浏览器使用的入口，**强烈�
 
 #### 方案一：0 成本免费方案（推荐个人自用）—— Cloudflare Tunnel + Cloudflare Access + 免费域名（DPDNS）
 
-适合不想花钱买域名、又想随时用手机或公司电脑浏览器安全连回家的人，整套 0 元：
+适用于希望以零授权成本实现公网安全访问的场景：域名注册、隧道转发与 Access 认证均可使用免费额度。
 
 1. **免费域名（DPDNS）**：
    - 到 [DigitalPlat FreeDomain（DPDNS）](https://dash.domain.digitalplat.org/) 注册一个免费的 `xxx.dpdns.org` 二级域名。
@@ -156,7 +184,7 @@ Pocket 是把家里的 Codex 开放给公网浏览器使用的入口，**强烈�
    - 打开 Cloudflare **Zero Trust → Access → Applications → Add an application → Self-hosted**。
    - Application domain 填你的 Pocket 域名（如 `pocket.yourname.dpdns.org`）。
    - 新建 Policy：Action 选 `Allow`，Include 选 **Emails** 填你自己的邮箱，登录方式用 **One-time PIN（邮箱一次性验证码）** 或 Google / GitHub 登录。
-   - 效果：外人打开你的域名连 Pocket 登录页都看不到，必须先通过你的邮箱验证码；你自己登录后正常进入 Pocket，再输一次 Pocket 密码，相当于双重认证。Cloudflare 免费版 Zero Trust（50 用户内）对个人完全免费。
+   - 效果：未授权用户在到达 Pocket 应用登录页之前即被 Access 拦截，需先完成邮箱一次性验证码验证；验证通过后再输入 Pocket 自身工作台密码，构成双层身份认证。Cloudflare Zero Trust 免费版支持最多 50 个用户，对个人自托管场景免费。
 4. **同步 Pocket 的 `config.json`**：
 
    ```json
