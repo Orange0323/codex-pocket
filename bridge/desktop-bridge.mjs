@@ -134,6 +134,35 @@ export function publishEndpoint(stateDir, record) {
   writeFileSync(path.join(stateDir, 'bridge-url.txt'), record.url + '\n', 'utf8');
 }
 
+export function ensureEndpointPublished(stateDir, record) {
+  try {
+    const file = path.join(stateDir, ENDPOINT_FILE_NAME);
+    if (existsSync(file)) {
+      try {
+        const current = JSON.parse(readFileSync(file, 'utf8'));
+        if (current?.url !== record.url) return false;
+        const urlFile = path.join(stateDir, 'bridge-url.txt');
+        if (!existsSync(urlFile) || readFileSync(urlFile, 'utf8').trim() !== record.url) {
+          writeFileSync(urlFile, record.url + '\n', 'utf8');
+        }
+        return true;
+      } catch {
+        // A torn or malformed record is replaced by the live bridge below.
+      }
+    }
+    publishEndpoint(stateDir, record);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function startEndpointHeartbeat(stateDir, record, intervalMs = 5000) {
+  const timer = setInterval(() => ensureEndpointPublished(stateDir, record), intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 export function withdrawEndpoint(stateDir, url) {
   try {
     const file = path.join(stateDir, ENDPOINT_FILE_NAME);
@@ -205,9 +234,12 @@ async function runBridge(argv, stateDir) {
   });
   child.on('error', () => {});
 
+  let stopEndpointHeartbeat = () => {};
   const stopBackend = async () => {
     if (stopping) return;
     stopping = true;
+    stopEndpointHeartbeat();
+    stopEndpointHeartbeat = () => {};
     withdrawEndpoint(stateDir, url);
     if (childClosed) return;
     try { child.kill('SIGKILL'); } catch {}
@@ -235,13 +267,15 @@ async function runBridge(argv, stateDir) {
     return await runPassthrough(realCli, argv);
   }
 
-  publishEndpoint(stateDir, {
+  const endpointRecord = {
     url,
     port,
     pid: child.pid,
     bridgePid: process.pid,
     startedAt: new Date().toISOString(),
-  });
+  };
+  publishEndpoint(stateDir, endpointRecord);
+  stopEndpointHeartbeat = startEndpointHeartbeat(stateDir, endpointRecord);
 
   let stdinEnded = false;
   let writeChain = Promise.resolve();

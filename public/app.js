@@ -442,8 +442,10 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
   }
   function updateComposer() {
     const compacting = Boolean(state.selectedId && state.compacting.has(state.selectedId));
-    const busy = Boolean(state.activeTurnId) || state.sending || compacting || state.goalBusy || state.permissionSaving || state.autoContinuing || state.ownershipBusy;
+    const activeTurn = Boolean(state.activeTurnId);
+    const busy = activeTurn || state.sending || compacting || state.goalBusy || state.permissionSaving || state.autoContinuing || state.ownershipBusy;
     const chat = state.viewKind === 'chat';
+    const modelBusy = state.sending || compacting || state.goalBusy || state.permissionSaving || state.autoContinuing || state.ownershipBusy || state.creating || state.uploading || state.needsHandoff || (chat && activeTurn);
     const archived = Boolean(state.selectedId && state.meta?.archived);
     const steering = Boolean(state.activeTurnId && !state.needsHandoff && !archived);
     const releasableThread = Boolean(state.selectedId && !chat && state.meta && (state.meta.source === 'desktop' || state.meta.source === 'web'));
@@ -478,9 +480,9 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
     $('message-input').placeholder = chat ? (state.activeTurnId ? 'ChatGPT 正在回答，可点「停止」结束后再发…' : '给 ChatGPT 发消息…') : steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
     $('stop-button').hidden = !state.activeTurnId;
     $('stop-button').disabled = !canWork() || state.stopBusy;
-    $('model-select').disabled = busy;
-    $('effort-select').disabled = busy;
-    $('fast-mode').disabled = busy || !canWork();
+    $('model-select').disabled = !canWork() || modelBusy;
+    $('effort-select').disabled = !canWork() || modelBusy;
+    $('fast-mode').disabled = !canWork() || modelBusy;
     $('mode-select').disabled = busy;
     $('attach-button').disabled = !canWork() || state.autoContinuing || state.ownershipBusy || state.uploading || compacting || state.goalBusy || state.permissionSaving;
     if (state.sharedBackend) state.needsHandoff = false;
@@ -1513,6 +1515,7 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
   async function saveThreadPreferences() {
     const threadId = state.selectedId;
     const model = $('model-select').value;
+    const wasRunning = Boolean(state.activeTurnId);
     if (!canWork()) return;
     if (state.viewKind === 'chat' || state.meta?.kind === 'chat') {
       state.draftModelChoice = model || 'auto';
@@ -1537,6 +1540,7 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
       state.meta = { ...state.meta, ...result };
       const meta = state.threads.find((thread) => thread.id === threadId);
       if (meta) Object.assign(meta, result);
+      if (wasRunning) toast('模型设置已保存，将从下一回合生效。');
     } catch (error) {
       toast(errorMessage(error), true);
     }

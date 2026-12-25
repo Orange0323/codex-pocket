@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { AppServer, readBridgeUrl } from '../lib/appserver.mjs';
-import { buildBackendLaunch } from '../bridge/desktop-bridge.mjs';
+import { buildBackendLaunch, ensureEndpointPublished, startEndpointHeartbeat } from '../bridge/desktop-bridge.mjs';
 import { createGateway } from '../lib/gateway.mjs';
 import { CodexHistory } from '../lib/history.mjs';
 
@@ -29,6 +29,31 @@ test('readBridgeUrl ignores stale or non-loopback bridge records', async t => {
   assert.equal(readBridgeUrl(dir), null);
   await writeFile(path.join(dir, 'bridge-endpoint.json'), JSON.stringify({ url: 'ws://127.0.0.1:5555', pid: process.pid }));
   assert.equal(readBridgeUrl(dir), 'ws://127.0.0.1:5555');
+});
+
+test('bridge endpoint heartbeat repairs a missing record without overriding another live bridge', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pocket-bridge-heartbeat-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const record = { url: 'ws://127.0.0.1:45678', port: 45678, pid: process.pid, bridgePid: process.pid, startedAt: new Date().toISOString() };
+  assert.equal(ensureEndpointPublished(dir, record), true);
+  assert.equal(JSON.parse(await readFile(path.join(dir, 'bridge-endpoint.json'), 'utf8')).url, record.url);
+
+  await rm(path.join(dir, 'bridge-endpoint.json'), { force: true });
+  const stop = startEndpointHeartbeat(dir, record, 20);
+  try {
+    for (let i = 0; i < 50 && !existsSync(path.join(dir, 'bridge-endpoint.json')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(existsSync(path.join(dir, 'bridge-endpoint.json')), true);
+    assert.equal(await readFile(path.join(dir, 'bridge-url.txt'), 'utf8'), record.url + '\n');
+
+    const other = { ...record, url: 'ws://127.0.0.1:45679', port: 45679 };
+    await writeFile(path.join(dir, 'bridge-endpoint.json'), JSON.stringify(other));
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(JSON.parse(await readFile(path.join(dir, 'bridge-endpoint.json'), 'utf8')).url, other.url);
+  } finally {
+    stop();
+  }
 });
 
 test('bridge script and native launcher pass through non-app-server CLI arguments verbatim', async t => {
@@ -97,6 +122,35 @@ test('AppServer connects to shared bridge WebSocket and falls back cleanly when 
   assert.equal(status.connected, false);
 });
 
+test('AppServer keeps a healthy shared connection when the endpoint file disappears', async t => {
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(r => wss.on('listening', r));
+  const port = wss.address().port;
+  const dir = await mkdtemp(path.join(tmpdir(), 'pocket-appserver-missing-endpoint-'));
+  let connections = 0;
+  wss.on('connection', socket => {
+    connections++;
+    socket.on('message', raw => {
+      const msg = JSON.parse(raw.toString());
+      if (msg.method === 'initialize') socket.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+  await writeFile(path.join(dir, 'bridge-endpoint.json'), JSON.stringify({ url: `ws://127.0.0.1:${port}`, pid: process.pid }));
+  const backend = new AppServer({ cwd: dir, bridgeStateDir: dir, preferBridge: true, startupTimeoutMs: 5000 });
+  t.after(async () => {
+    await backend.close();
+    await new Promise(r => wss.close(r));
+    await rm(dir, { recursive: true, force: true });
+  });
+  await backend.start();
+  assert.equal(backend.shared, true);
+  await rm(path.join(dir, 'bridge-endpoint.json'), { force: true });
+  await backend._tickBridgeMonitor();
+  assert.equal(backend.shared, true);
+  assert.equal(connections, 1);
+  assert.equal(backend.mode, 'shared');
+});
+
 class SharedFakeBackend extends EventEmitter {
   connected = true;
   lastError = '';
@@ -107,6 +161,7 @@ class SharedFakeBackend extends EventEmitter {
   errors = [];
   threads = new Map();
   sequence = 0;
+  steerError = null;
   constructor() {
     super();
     const t = {
@@ -145,7 +200,10 @@ class SharedFakeBackend extends EventEmitter {
       this.threads.get(params.threadId).turns.push(turn);
       return { turn };
     }
-    if (method === 'turn/steer') return { turnId: params.expectedTurnId };
+    if (method === 'turn/steer') {
+      if (this.steerError) throw new Error(this.steerError);
+      return { turnId: params.expectedTurnId };
+    }
     if (method === 'thread/compact/start') return {};
     return {};
   }
@@ -393,4 +451,36 @@ test('shared mode steer with stale active turn falls back to normal turn/start i
   assert.equal(res.steered, undefined);
   assert.ok(backend.calls.some(c => c.method === 'turn/start' && c.params.threadId === 'desktop-shared-1'));
   assert.equal(backend.calls.some(c => c.method === 'turn/steer'), false);
+});
+
+test('shared mode stale steer race releases the send lock and falls back to turn/start', async t => {
+  const { rpc, backend } = await makeSharedGateway(t);
+  await rpc('thread/open', { threadId: 'desktop-shared-1' });
+  const thread = backend.threads.get('desktop-shared-1');
+  thread.turns.push({ id: 'turn-race', status: 'inProgress', items: [] });
+  backend.emit('notification', { method: 'turn/started', params: { threadId: thread.id, turn: { id: 'turn-race', status: 'inProgress', items: [] } } });
+  backend.steerError = 'no active turn to steer';
+
+  const res = await rpc('turn/steer', {
+    threadId: thread.id,
+    text: '掉线后继续发送',
+    expectedTurnId: 'turn-race',
+    clientMessageId: 'stale-steer-race',
+  });
+  assert.equal(res.steered, false);
+  assert.equal(res.turn?.id, 'turn-p-1');
+  assert.ok(backend.calls.some(call => call.method === 'turn/start' && call.params.threadId === thread.id));
+});
+
+test('shared mode accepts model changes while a turn is running', async t => {
+  const { rpc, backend } = await makeSharedGateway(t);
+  await rpc('thread/open', { threadId: 'desktop-shared-1' });
+  const thread = backend.threads.get('desktop-shared-1');
+  thread.turns.push({ id: 'turn-model-live', status: 'inProgress', items: [] });
+  backend.emit('notification', { method: 'turn/started', params: { threadId: thread.id, turn: { id: 'turn-model-live', status: 'inProgress', items: [] } } });
+
+  const values = await rpc('thread/preferences', { threadId: thread.id, model: 'model-pocket', effort: 'ultra', fast: false });
+  assert.deepEqual(values, { model: 'model-pocket', effort: 'ultra', fast: false });
+  assert.equal(thread.model, 'model-pocket');
+  assert.equal(thread.reasoningEffort, 'ultra');
 });

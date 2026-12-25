@@ -635,6 +635,17 @@ try {
   const activeTurn = { id: 'browser-steer-turn', status: 'inProgress', items: [] };
   backend.emit('notification', { method: 'turn/started', params: { threadId: backend.thread.id, turn: activeTurn } });
   await until(() => evaluate(`!document.getElementById('composer-guidance').hidden && !document.getElementById('stop-button').hidden`));
+  assert.equal(await evaluate(`document.getElementById('model-select').disabled`), false);
+  const activeModelBefore = await evaluate(`document.getElementById('model-select').value`);
+  const activeModelNext = await evaluate(`Array.from(document.getElementById('model-select').options).find(o => o.value !== document.getElementById('model-select').value)?.value`);
+  const settingsBefore = backend.calls.filter(call => call.method === 'thread/settings/update').length;
+  await evaluate(`(()=>{const s=document.getElementById('model-select');s.value=${JSON.stringify(activeModelNext)};s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await until(() => backend.calls.filter(call => call.method === 'thread/settings/update').length > settingsBefore);
+  assert.equal(backend.calls.filter(call => call.method === 'thread/settings/update').at(-1).params.model, activeModelNext);
+  await until(() => evaluate(`document.getElementById('toast').textContent.includes('下一回合生效')`));
+  const settingsBeforeRestore = backend.calls.filter(call => call.method === 'thread/settings/update').length;
+  await evaluate(`(()=>{const s=document.getElementById('model-select');s.value=${JSON.stringify(activeModelBefore)};s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await until(() => backend.calls.filter(call => call.method === 'thread/settings/update').length > settingsBeforeRestore);
   await setComposer('/');
   await until(() => evaluate(`!document.getElementById('slash-menu').hidden`));
   const activeCompact = await evaluate(`(()=>{const option=document.querySelector('[data-slash-id="compact"]');return {disabled:option.disabled,text:option.textContent};})()`);
