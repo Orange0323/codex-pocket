@@ -107,21 +107,80 @@ test('slugFromModelLabel converts visible model labels to stable slugs', () => {
   assert.equal(slugFromModelLabel('Default'), 'default');
 });
 
-test('getModels whitespace regex survives page-script string compilation and keeps GPT-6.3 Astra intact', async () => {
-  const b = new ChatGptBridge();
-  const rawLabels = ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna'];
-  b.cdpClickElementByJs = async () => true;
+function makeModelMenuBridge({ expanded = false, labels = ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna'] } = {}) {
+  let isOpen = expanded;
+  let triggerClicks = 0;
+  let itemClicks = 0;
+  const button = {
+    innerText: 'Select model',
+    textContent: 'Select model',
+    getBoundingClientRect: () => ({ width: 200 }),
+    getAttribute: (name) => name === 'aria-expanded' ? String(isOpen) : null,
+  };
+  const items = labels.map((label) => ({
+    innerText: label,
+    textContent: label,
+    getBoundingClientRect: () => ({ width: 200 }),
+    getAttribute: () => null,
+  }));
   const fakeDocument = {
-    querySelectorAll: () => rawLabels.map(label => ({ getBoundingClientRect: () => ({ width: 200 }), innerText: label })),
+    querySelector: () => null,
+    querySelectorAll: (selector) => {
+      if (selector.includes('Select ChatGPT model')) return [button];
+      if (selector.includes('menuitemradio')) return isOpen ? items : [];
+      return [];
+    },
+  };
+  const b = new ChatGptBridge();
+  b.cdpClickElementByJs = async (expression) => {
+    if (expression.includes('Select ChatGPT model')) {
+      triggerClicks++;
+      isOpen = !isOpen;
+      return true;
+    }
+    if (expression.includes('menuitemradio')) {
+      itemClicks++;
+      isOpen = false;
+      return true;
+    }
+    return false;
   };
   b.ensurePage = async () => ({
     evaluate: async (expression) => await new Function('document', 'return ' + expression)(fakeDocument),
   });
-  const models = await b.getModels();
+  return {
+    b,
+    get isOpen() { return isOpen; },
+    get triggerClicks() { return triggerClicks; },
+    get itemClicks() { return itemClicks; },
+  };
+}
+
+test('getModels whitespace regex survives page-script string compilation and keeps GPT-6.3 Astra intact', async () => {
+  const menu = makeModelMenuBridge();
+  const models = await menu.b.getModels();
   assert.deepEqual(models.map(item => item.menuLabel), ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna']);
   assert.equal(models[1].model, 'gpt-6.3-astra');
   assert.ok(models.every(item => !item.menuLabel.includes('  ')));
   assert.equal(models.some(item => item.displayName.includes('A tra')), false);
+  assert.equal(menu.triggerClicks, 2);
+  assert.equal(menu.isOpen, false);
+});
+
+test('getModels reads an already-open menu without toggling it closed', async () => {
+  const menu = makeModelMenuBridge({ expanded: true });
+  const models = await menu.b.getModels();
+  assert.deepEqual(models.map(item => item.menuLabel), ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna']);
+  assert.equal(menu.triggerClicks, 0);
+  assert.equal(menu.isOpen, true);
+});
+
+test('selectChatModel does not reopen the menu after the item click auto-closes it', async () => {
+  const menu = makeModelMenuBridge();
+  assert.equal(await menu.b.selectChatModel('auto'), true);
+  assert.equal(menu.triggerClicks, 1);
+  assert.equal(menu.itemClicks, 1);
+  assert.equal(menu.isOpen, false);
 });
 
 test('draft turn emits real conversation id on every stream/completion event and never on draft id', async () => {
