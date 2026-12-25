@@ -129,3 +129,17 @@ npm.cmd test
 | 登录提示来源未授权 | 用 `http://127.0.0.1:8787/` 进行本机测试。远程访问核对浏览器的 HTTPS 域名、`publicOrigin` 以及代理转发的 Host |
 | 页面打开后无法收发消息 | 确认代理支持 `/ws` 的 WebSocket 升级，并检查本机 `/health` 和服务日志 |
 | 无法创建工作区 | 检查创建开关、目标根目录和文件系统权限。桌面注册结果和本机目录创建结果可以分别查看 |
+
+
+## 共享 Desktop 后端模式（Desktop / 手机 / Pocket 同会话免接管）
+
+启用后，Codex Desktop、手机 ChatGPT Codex 和 Pocket 连到**同一个 `app-server` 进程**，不再各起一个后端互抢写锁：
+
+- Desktop 通过 `HKCU\Environment\CODEX_CLI_PATH` 指向 `bridge/bin/codex-pocket-launcher.exe`（原生 PE 启动器，隐藏窗口调用 `bridge/desktop-bridge.mjs`）。
+- 非交互 `app-server`（如 `--print-startup-config`）原样透传 stdio；交互 `app-server` 由桥启动真实的 `codex.exe app-server --listen ws://127.0.0.1:<动态端口>`，桥在 Desktop stdio 与后端 WS 之间双向转发，并把端点写入 `~/.codex/pocket-shared-bridge/bridge-endpoint.json`。
+- 桥补齐 `CODEX_CLI_PATH` 模式下被 Desktop 跳过的 `--plugin-mcp-launch-cwd` / `--mcp-launch-cwd`（computer-use、node_repl）参数和 `CODEX_APP_RUNTIME_CLI_PATH`，保证插件和运行时与原生一致。
+- Pocket 优先连接 `bridge-endpoint.json` 中的 WS（`sharedBackend: true`）：打开桌面会话无需接管、不 fork、释放不 `thread/unsubscribe`；一端改模型另一端通过 `thread/settings/updated` 实时同步；一端正在跑回合时另一端发消息自动走 `turn/steer` 引导而不是开并发回合。
+- Desktop 未运行或桥断开时，Pocket 自动回退到自有 stdio `app-server`（5 秒巡检，桥恢复后先停私有子进程再切回共享，避免双进程同时持锁）。桥退出时自动杀掉后端并清除端点文件，不留孤儿进程。
+- 统一入口仍是 `C:\Users\ChenLong\.codex\remote-watchdog\restart-codex.ps1`：
+  - 开启并重启 Desktop + Pocket：加 `-Scope All`（脚本会自动写入 `CODEX_CLI_PATH` / `POCKET_BRIDGE_REAL_CLI` 并触发系统环境广播）。
+  - 一键回退原生 Desktop：加 `-Scope Desktop -DisableDesktopBridge`（恢复原始 `CODEX_CLI_PATH`，Pocket 5 秒内自动回退独立后端）。

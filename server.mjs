@@ -33,7 +33,7 @@ for (const workspace of config.workspaces) {
   mkdirSync(workspace.path, { recursive: true });
 }
 if (!config.workspaces.length) throw new Error('至少配置一个工作区');
-const backend = new AppServer({ codexBin: config.codexBin || '', cwd: config.workspaces[0].path, proxyUrl: config.proxyUrl });
+const backend = new AppServer({ codexBin: config.codexBin || '', cwd: config.workspaces[0].path, proxyUrl: config.proxyUrl, preferBridge: config.preferSharedBridge !== false });
 const clash = new ClashClient(config.clash || {});
 const projects = new CodexProjects(backend);
 const workspaceStore = new WorkspaceStore({

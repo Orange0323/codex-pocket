@@ -80,7 +80,9 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
     attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
     previewSequence: 0, previewFile: null,
     threadLockBusy: false, renamingThreadId: null, ownershipPending: new Set(), ownershipBusy: false, theme: 'light',
-    history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false, autoContinuing: false,  };
+    history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false, autoContinuing: false,
+    sharedBackend: false,
+  };
   const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const quotaPercent = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
   let toastTimer;
@@ -191,6 +193,7 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
         state.defaultPermission = data.defaultPermission || (state.readOnly ? 'read-only' : 'workspace-write');
         state.messageQuestions = data.messageQuestions === true;
         state.filePreview = data.filePreview === true;
+        state.sharedBackend = data.sharedBackend === true;
         state.requests = new Map((data.pendingRequests || []).map((r) => [String(r.id), r]));
         state.ready = true;
         state.reconnectAttempt = 0;
@@ -243,7 +246,14 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
         renderRequests(); renderThreads(); updateComposer();
       } else if (message.method === 'gateway/status') {
         const wasConnected = state.backend.connected;
+        const prevShared = state.sharedBackend;
         state.backend = message.params || { connected: false };
+        if (typeof message.params?.sharedBackend === 'boolean') {
+          state.sharedBackend = message.params.sharedBackend;
+          if (state.sharedBackend && state.needsHandoff) state.needsHandoff = false;
+          renderThreads(); updateComposer();
+          if (state.sharedBackend !== prevShared && state.selectedId && state.viewKind !== 'chat') openThread(state.selectedId, { reconnect: true });
+        }
         if (!state.backend.connected) { state.compacting.clear(); state.requests.clear(); state.requestDrafts.clear(); renderRequests(); renderThreads(); }
         updateStatus();
         if (!wasConnected && state.backend.connected && state.ready) refreshState();
@@ -270,6 +280,7 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
         }
         renderThreads(); updateTitle(); updateComposer();
       } else if (message.method === 'thread/released') {
+        if (state.sharedBackend) return;
         const meta = state.threads.find(t => t.id === message.params?.threadId);
         if (meta) { meta.released = true; meta.webHoldsThread = false; }
         if (state.meta?.id === message.params?.threadId) state.meta = { ...state.meta, released: true, webHoldsThread: false };
@@ -318,6 +329,7 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
       state.defaultPermission = data.defaultPermission || state.defaultPermission;
       state.messageQuestions = data.messageQuestions === true;
       state.filePreview = data.filePreview === true;
+      state.sharedBackend = data.sharedBackend === true;
       state.requests = new Map((data.pendingRequests || []).map((r) => [String(r.id), r]));
       renderModels(); renderThreads(); renderRequests(); updateStatus();
       loadWeeklyUsage();
@@ -424,7 +436,11 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
     const webHoldsThread = Boolean(releasableThread && state.meta.webHoldsThread);
     const restartThread = Boolean(releasableThread && !webHoldsThread && state.ownershipPending.has(state.selectedId));
     const toggle = $('thread-lock-toggle');
-    toggle.hidden = !releasableThread;
+    toggle.hidden = state.sharedBackend || !releasableThread;
+    if (state.sharedBackend) {
+      $('thread-lock-text').textContent = '与桌面共享';
+      toggle.title = '已与桌面和手机共享同一后端，无需切换占用';
+    }
     toggle.classList.toggle('pending', restartThread);
     toggle.setAttribute('aria-checked', String(webHoldsThread || restartThread));
     toggle.setAttribute('aria-label', webHoldsThread ? 'Pocket 占用当前线程，点击释放' : restartThread ? '直接接管失败，需要重启 Desktop，点击取消' : '点击尝试直接接管当前线程');
@@ -453,7 +469,8 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
     $('fast-mode').disabled = busy || !canWork();
     $('mode-select').disabled = busy;
     $('attach-button').disabled = !canWork() || state.autoContinuing || state.ownershipBusy || state.uploading || compacting || state.goalBusy || state.permissionSaving;
-    $('handoff-banner').hidden = !state.needsHandoff;
+    if (state.sharedBackend) state.needsHandoff = false;
+    $('handoff-banner').hidden = state.sharedBackend || !state.needsHandoff;
     $('release-banner').hidden = true;
     $('release-desktop').disabled = !canWork() || busy || state.continuing;
     $('continue-desktop').disabled = !canWork() || state.continuing;
@@ -1199,6 +1216,7 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
           event.stopPropagation();
           toggleThreadOwnership(thread);
         });
+        ownership.hidden = state.sharedBackend;
         row.append(button, ownership, rename, archive);
       } else {
         const archive = el('button', 'thread-action thread-archive', thread.archived ? '还原' : '归档');
@@ -1230,8 +1248,13 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
   }
   function renderOwnershipControls() {
     const chat = state.viewKind === 'chat';
-    $('ownership-summary').hidden = chat;
     const button = $('ownership-switch-button');
+    if (state.sharedBackend) {
+      $('ownership-summary').hidden = true;
+      button.hidden = true;
+      return;
+    }
+    $('ownership-summary').hidden = chat;
     const held = state.threads.filter(thread => thread.kind !== 'chat' && !thread.archived && threadIsHeld(thread)).length;
     const pending = state.ownershipPending.size;
     $('ownership-summary').textContent = `Pocket ${held}`;
@@ -1552,7 +1575,7 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
       let result = await rpc('thread/open', { threadId });
       if (sequence !== state.openSequence) return false;
       let autoContinueError = '';
-      if (result.needsHandoff && !result.meta?.archived && result.meta?.released !== true) {
+      if (result.needsHandoff && !state.sharedBackend && !result.meta?.archived && result.meta?.released !== true) {
         setAutoContinuing(true);
         try {
           let continued = null;
@@ -1592,7 +1615,7 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
       rememberSelectedThread(threadId);
       state.thread = result.thread;
       state.thread.generatedImages = result.images || [];
-      state.needsHandoff = result.needsHandoff === true;
+      state.needsHandoff = !state.sharedBackend && result.needsHandoff === true;
       state.nextHistoryCursor = result.nextCursor || null;
       state.meta = result.meta || state.threads.find((t) => t.id === threadId);
       state.viewKind = state.meta?.kind === 'chat' ? 'chat' : 'codex';
@@ -2462,7 +2485,7 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
     finally { state.historySyncing = false; renderThreads(); }
   }
   function showContinueDialog() {
-    if (!state.needsHandoff) return;
+    if (!state.needsHandoff || state.sharedBackend) return;
     $('desktop-idle').checked = false; $('resume-desktop').disabled = true;
     $('continue-error').hidden = true; $('continue-dialog').showModal();
   }
