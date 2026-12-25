@@ -19,6 +19,26 @@ Codex 桌面客户端与第三方 Web 网关默认各自拉起独立的 `codex a
 4. **降级与高可用**：Desktop 未运行或桥接端点不可达时，Pocket 自动回退至自有 stdio 子进程，保证 Web 端独立可用；内置 5 秒状态巡检，在桥接端点恢复时先停止本地私有后端再平滑接入共享后端，避免双进程持有写锁。桥接器与桌面 GUI 的 stdio 断开时自动回收后端子进程，不遗留孤儿进程。
 5. **安全与审批隔离**：后端服务发起的审批 / 交互请求按连接定向路由至对应客户端。Pocket 不会代替桌面端或移动端回合应答或拒绝审批；仅处理当前网页会话实际发起或明确归属的请求。公网暴露建议叠加 Cloudflare Access 前置身份认证与 Pocket 自身密码校验。
 
+## 调研结论与产品定位（精简版）
+
+> 完整论文（含 15 个开源项目源码对比、官方写锁与 Remote Control 协议核验、真机踩坑证据、候选模块体积与安全评估）见 **[《面向公网浏览器的 Codex 平行镜像访问：透明桥共享后端的设计、竞品调研与实证》](docs/remote-codex-access-research.md)**；可认领的后续模块见 [TODO.md](TODO.md)。
+
+本项目调研了 GitHub 上 15 个远程 Codex / Agent 访问相关仓库，并核对了 OpenAI 官方 `openai/codex` 源码。核心事实与选型结论如下：
+
+- **为什么别的网页入口会和桌面端“抢会话”**：官方 `app-server` 的线程写锁（`$CODEX_HOME/thread-writer-locks/<id>.lock`）是**跨进程 OS 排他文件锁**；同一后端进程内的多个客户端连接共享写者，而两个独立 `app-server` 进程 `resume` 同一线程必然冲突（`already has an active writer`）。另外，`thread/unsubscribe` 后默认还要等待 60 秒空闲卸载才真正释放锁。
+- **为什么 Pocket 不直接走官方 Remote Control**：官方 Remote Control 走 `chatgpt.com` 云端中继与私有 WS v3 配对协议。对第三方网页而言，重实现它不仅维护成本高，在国内无代理网络下还会把公网链路绑回境外云端。Pocket 让手机继续走官方 Remote Control 接入共享后端，浏览器走你自己的公网域名接入**同一个后端进程**，两条链路在后端内汇合。
+
+| 方案 | 它主要解决什么问题 | 与 Pocket 的关键差异 |
+| --- | --- | --- |
+| [WGooold/Orbis](https://github.com/WGooold/Orbis)（MIT，63★） | 用手机原生 App 遥控电脑上的 Codex/Claude 等 Agent；其 ADR-0022 提出了 `CODEX_CLI_PATH` 透明桥思路 | 远程端依赖已配对的 iOS/Android App；Pocket 借鉴透明桥思路独立实现，**远程端只需普通浏览器** |
+| [try2love/codex-mobile-bridge](https://github.com/try2love/codex-mobile-bridge)（AGPL-3.0，278★） | 用一个统一网关和 App/Web 管理 Codex、Claude、DSH 等多种 Agent 及多机环境 | 自管进程/IPC 多路接入，部分 Desktop 持有会话仍无法释放写锁；**AGPL 许可与较重体系不适合直接并入 Pocket** |
+| [Emanuele-web04/remodex](https://github.com/Emanuele-web04/remodex)（Apache-2.0，3,357★） | 用 iOS App 通过 E2EE 与 Relay 远程操控 Mac 上的 Codex | 仅 iOS 前端，写锁靠 owner/follower 显式交接而非无感平行共享 |
+| [morewebs/RMA](https://github.com/morewebs/RMA)（MPL-2.0，40★） | 多 Agent 跨设备 E2EE 工作台与二维码临时访客配对 | 二维码访客**只能发纯文本、不能审批/看文件**；Pocket 后续借鉴其 fragment 密钥设计但保留完整会话能力 |
+| [yunhaoli24/codex-gateway](https://github.com/yunhaoli24/codex-gateway)（MIT，41★） | 浏览器经 SSH 管理多台 Linux/macOS 服务器上的 Codex 会话 | 撞写锁时降级只读，不共享本机 Windows Desktop；Pocket 借鉴其冲突降级与状态重同步思路 |
+| [0xcaff/codex-web](https://github.com/0xcaff/codex-web)（无 LICENSE 文件，363★） | 在浏览器里运行解包打补丁后的官方桌面客户端界面 | 每次桌面端升级需重打 19 个补丁；无认证且暴露文件根目录，不适合公网 |
+
+**定位结论**：Orbis 是「用手机 App 遥控电脑 Agent」，Mobile Bridge 是「用一个统一 App/网关管所有 AI 编程工具」；**Codex Pocket 是「让浏览器成为官方 Codex Desktop 的平行镜像入口」——挂到公网后，任何设备打开浏览器就能接着桌面端的同一个会话干活，互不抢锁、模型同步，不用在电脑上装两套体系，也不用掏手机 App 账号。** 面向国内用户，公网段支持 Cloudflare Tunnel + Access + 免费域名 DPDNS（0 成本）或自有域名/VPS（付费更稳），不依赖境外 Agent 中继。
+
 ## 架构拓扑
 
 ```text
@@ -112,7 +132,7 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 - **工作区模式**支持普通对话、计划、持续目标 `/goal`、工具审批和选择题。可用模型、思考强度和 Fast 选项随本机 Codex 版本和账号权限变化。
 - **聊天模式（ChatGPT 桥接）**：切到「聊天」页可直接查看、流式收发本机已登录的 `chatgpt.com` 真实网页会话（通过本地远程 Chromium 的 CDP 桥接访问后端接口，不在前端暴露 Cookie；需先在远程 Chromium 登录 ChatGPT，可设可选环境变量 `POCKET_CHATGPT_LOGIN_URL` 作为登录入口提示）。聊天会话与 Codex 编码会话完全隔离，每个会话有自己的附件目录 `.data/chat-files/`。
 - **桌面历史与共享后端**：默认开启共享 Desktop 后端模式。桥接启用时 Pocket 与 Codex Desktop、手机 ChatGPT Codex 连入同一个后端进程，点开桌面历史会话即可直接继续，无需接管、不会 fork 分支，模型双向同步；一端在跑任务时另一端发送消息会自动以 `turn/steer` 引导进当前回合。Desktop 未开启时自动回退独立后端。
-- **运行中引导**：任务运行时仍可输入、粘贴附件并发送消息，网关会通过 Codex `turn/steer` 把内容送入当前回合；连按 `Esc` 两次停止当前任务。模型和权限等回合级设置仍锁定到任务结束。
+- **运行中引导与模型切换**：任务运行时仍可输入、粘贴附件并发送消息，网关会通过 Codex `turn/steer` 把内容送入当前回合；若目标回合恰好结束，会自动清理状态并作为新回合发出而不丢消息。连按 `Esc` 两次停止当前任务。Codex 会话运行中也可切换模型/推理强度/Fast，设置写入后从下一回合生效；访问权限档位仍在任务结束后调整。
 - **命令与技能**：在输入框键入 `/` 可筛选 `Compact`、`/goal` 和 App Server 返回的已启用技能。`/compact` 只在会话空闲且输入框没有附加文字或附件时调用原生 `thread/compact/start`；运行中、失败或未知命令会明确报错，不会降级成普通模型消息。技能由网关按当前工作区解析，浏览器不会取得本机技能路径。
 - **线程占用（仅在未启用共享后端时显示）**：未连接桌面共享桥时，顶栏显示“Pocket 占用中”或“已让给本机”，可通过释放 / 接管切换写入者。共享后端连接正常时占用开关和接管弹窗会自动隐藏。
 - **文件**从工作区上传时保存到 `.pocket-uploads/<随机目录>/`。常规文件接口单文件上传上限 25 MiB，下载上限 250 MiB；桌面端文件面板停靠在右侧并让会话区缩窄，可只读预览文本、Markdown、常见图片和 PDF；Markdown 内的相对链接可继续打开，回复中的工作区行内路径及 Markdown 显式链接都会打开只读预览，Windows 路径可用正斜杠或反斜杠，末尾 `:行号` 会在打开预览时移除。生成的图片有独立的预览和原图下载接口。
