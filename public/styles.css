@@ -2379,3 +2379,28 @@ html[data-theme="dark"] body :is(button, input, textarea, select, a, .thread-loc
   transition: none !important;
 }
 html body :is(button, .button, input, textarea, select) { transition: transform .2s ease, box-shadow .2s ease !important; }
+
+/* Keep choices scrollable and the submit action visible above the composer. */
+.requests { max-height: min(54dvh, 560px); overscroll-behavior: contain; }
+.question-card { display: flex; flex-direction: column; gap: 8px; max-height: min(52dvh, 540px); overflow: hidden; }
+.question-card h3 { font-size: 12px; color: var(--muted, #4A4543); margin: 0; }
+.question-fields { min-height: 0; overflow-y: auto; scrollbar-width: thin; padding: 0 4px; }
+.question-field { margin: 0 0 16px; }
+.question-field:last-child { margin-bottom: 0; }
+.question-field legend { font-weight: 600; color: var(--ink, #1A1A1A); overflow-wrap: anywhere; white-space: pre-wrap; }
+.answer-option { touch-action: manipulation; user-select: none; color: var(--ink, #1A1A1A); align-items: center; }
+.answer-option input { margin: 0; cursor: pointer; }
+.answer-option small { margin-top: 2px; line-height: 1.5; }
+.answer-option:has(input:checked) { box-shadow: inset 0 0 0 1px rgba(217, 119, 87, .55); background: rgba(217, 119, 87, .10); color: var(--ink, #1A1A1A); }
+.question-card .request-actions { margin: 0; flex-wrap: nowrap; justify-content: space-between; align-items: center; }
+.question-card .request-actions .button { flex: none; min-height: 40px; padding: 8px 18px; }
+.question-card .question-note { margin: 0; font-size: 12px; }
+.question-card[aria-busy="true"] { opacity: .72; }
+@media (max-width: 680px) {
+  .requests { max-height: min(56dvh, max(180px, calc(var(--mobile-height) - 245px))); }
+  .question-card { max-height: min(54dvh, max(180px, calc(var(--mobile-height) - 245px))); padding: 10px 12px; }
+  .question-card .request-actions .button { min-height: 44px; }
+  .answer-option { font-size: 15px; }
+  .mobile-keyboard .bottom-area:has(.question-fields input:focus) :is(#composer, .composer-footnote) { display: none; }
+  .mobile-keyboard .requests:has(.question-fields input:focus), .mobile-keyboard .question-card:focus-within { max-height: calc(var(--mobile-height) - 116px); }
+}

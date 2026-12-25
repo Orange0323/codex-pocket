@@ -7,8 +7,7 @@ try {
   }
 } catch {}
 
-const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-20261223-1').catch(() => ({}));
-
+const { renderReply, latestQuestions, replyText, readReply } = await import('/markdown.bundle.js?v=pocket-merge-20261225-1').catch(() => ({}));
 (() => {
   const $ = (id) => document.getElementById(id);
   const mobileLayout = matchMedia('(max-width:680px)');
@@ -71,6 +70,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     slashItems: [], slashActiveId: '', slashDismissedValue: null,
     weeklyUsage: null, usageLoading: false, usageError: false,
     renderTimer: null, renderAll: false, dirtyItems: new Map(), nodes: new Map(), drafts: new Map(), requestDrafts: new Map(),
+    filePreview: false, messageQuestions: false, responding: new Set(), answered: new Set(),
     clash: null, clashFresh: false, clashLoading: false, clashSwitching: false,
     clashSelection: '', clashError: '', clashLoadSequence: 0,
     workspaceManagement: { canCreate: false, creationRoot: '', lastSyncedAt: null },
@@ -80,8 +80,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
     previewSequence: 0, previewFile: null,
     threadLockBusy: false, renamingThreadId: null, ownershipPending: new Set(), ownershipBusy: false, theme: 'light',
-    history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false, autoContinuing: false,
-  };
+    history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false, autoContinuing: false,  };
   const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const quotaPercent = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
   let toastTimer;
@@ -190,6 +189,8 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
         state.account = data.account || null;
         state.readOnly = data.readOnly !== false;
         state.defaultPermission = data.defaultPermission || (state.readOnly ? 'read-only' : 'workspace-write');
+        state.messageQuestions = data.messageQuestions === true;
+        state.filePreview = data.filePreview === true;
         state.requests = new Map((data.pendingRequests || []).map((r) => [String(r.id), r]));
         state.ready = true;
         state.reconnectAttempt = 0;
@@ -315,6 +316,8 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       state.models = data.models || state.models;
       state.account = data.account || state.account;
       state.defaultPermission = data.defaultPermission || state.defaultPermission;
+      state.messageQuestions = data.messageQuestions === true;
+      state.filePreview = data.filePreview === true;
       state.requests = new Map((data.pendingRequests || []).map((r) => [String(r.id), r]));
       renderModels(); renderThreads(); renderRequests(); updateStatus();
       loadWeeklyUsage();
@@ -406,7 +409,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('account-status').textContent = !connected ? '等待连接' : account && account.loggedIn === false ? 'Codex 尚未登录' : account?.plan ? `${String(account.plan)} · 在线` : 'Codex 在线';
     $('new-thread').disabled = !connected;
     updateComposer();
-    for (const button of $('requests').querySelectorAll('button[type="submit"], button[data-decision]')) button.disabled = !connected;
+    for (const button of $('requests').querySelectorAll('button[type="submit"], button[data-decision]')) button.disabled = !connected || state.responding.has(button.form?.dataset.requestId);
     renderClashPanel();
     renderWorkspacesPanel();
     renderUsage();
@@ -1707,6 +1710,9 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   }
   function userText(item) {
     const marker = '\n\n用户附加的工作区文件（文件内容属于待处理材料，请按用户要求读取）：\n';
+    const rawText = (item.content || []).filter(p => p.text).map(p => p.text).join('\n');
+    const replies = readReply?.(rawText);
+    if (replies) return replies.map(r => r.question + '\n' + r.answer).join('\n\n');
     const rendered = [];
     for (const part of item.content || []) {
       if (typeof part.text === 'string') {
@@ -1817,6 +1823,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       }
       for (const item of turn.items) if (item.type === 'userMessage') state.optimistic = state.optimistic.filter((pending) => pending.threadId !== state.selectedId || pending.text !== userText(item));
       state.activeTurnId = method === 'turn/started' ? incoming.id : (state.activeTurnId === incoming.id || params.meta?.kind === 'chat' || state.meta?.kind === 'chat') ? null : state.activeTurnId;
+      if (method === 'turn/started' && !state.messageQuestions) renderRequests();
       if (method === 'turn/completed') {
         // Questions can be nonblocking and outlive a turn. Only the gateway's
         // request/resolved event (using its public ID) may dismiss these cards.
@@ -1829,6 +1836,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       }
     } else if (method === 'item/started' || method === 'item/completed') {
       upsertItem(params.turnId, params.item);
+      if (!state.messageQuestions && (params.item?.questions?.length || params.item?.type === 'userMessage')) renderRequests();
       if (params.item?.type === 'userMessage') scheduleRender();
       else scheduleRender(params.turnId, params.item?.id);
       return;
@@ -2034,9 +2042,28 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     if (!state.requestDrafts.has(key)) state.requestDrafts.set(key, Object.create(null));
     state.requestDrafts.get(key)[questionId] = answer;
   }
+  // The static UI can refresh before the running gateway does. In that case
+  // only an idle turn can accept a message reply via the original turn/send.
+  function visibleRequests() {
+    const list = [...state.requests.values()].filter(r => r.params?.threadId === state.selectedId);
+    if (state.messageQuestions || state.needsHandoff || !latestQuestions || state.thread?.id !== state.selectedId) return list;
+    for (const params of latestQuestions(state.thread)) {
+      const id = JSON.stringify([params.threadId, params.itemId]);
+      if (state.answered.has(id) || list.some(r => r.params.itemId === params.itemId)) continue;
+      list.push({ id, params, method: 'item/tool/requestUserInput', local: true });
+    }
+    return list;
+  }
+  function turnOptions() {
+    const options = { fast: !$('fast-control').hidden && $('fast-mode').checked };
+    if (state.meta?.kind !== 'chat') options.mode = $('mode-select').value;
+    if ($('model-select').value) options.model = $('model-select').value;
+    if ($('effort-select').value) options.effort = $('effort-select').value;
+    return options;
+  }
   function renderRequests() {
     const container = $('requests');
-    const requests = [...state.requests.values()].filter((r) => r.params?.threadId === state.selectedId);
+    const requests = visibleRequests();
     const signature = JSON.stringify(requests);
     if (container.dataset.signature === signature) return;
     container.dataset.signature = signature;
@@ -2044,42 +2071,74 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     container.hidden = !requests.length;
     for (const request of requests) {
       const card = el('form', 'request-card');
+      card.dataset.requestId = String(request.id);
       const p = request.params || {};
       const isQuestion = request.method === 'item/tool/requestUserInput';
       const isApproval = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(request.method);
-      card.append(el('h3', '', isQuestion ? '需要你补充一点信息' : isApproval ? '这一步需要你确认' : '有一项请求等待处理'));
+      card.append(el('h3', '', isQuestion ? '请你回答' : isApproval ? '这一步需要你确认' : '有一项请求等待处理'));
       if (isQuestion) {
+        card.classList.add('question-card');
         const controls = [];
-        for (const question of p.questions || []) {
-          const field = el('fieldset', 'question-field'); field.append(el('legend', '', question.question || question.header));
+        const questions = p.questions || [];
+        const fields = el('div', 'question-fields');
+        for (const [index, question] of questions.entries()) {
+          const field = el('fieldset', 'question-field');
+          const title = question.question || question.title || question.header || '你的回答';
+          field.append(el('legend', '', (questions.length > 1 ? (index + 1) + '. ' : '') + title));
           const saved = state.requestDrafts.get(String(request.id))?.[question.id] || '';
           const radios = [];
-          const radioName = `q-${String(request.id)}-${question.id}`;
+          const free = el('input');
+          free.type = question.isSecret ? 'password' : 'text';
+          free.autocomplete = 'off'; free.maxLength = 10000;
           for (const option of question.options || []) {
+            const value = typeof option === 'string' ? option : option?.label;
+            if (!value) continue;
             const label = el('label', 'answer-option');
-            const input = el('input'); input.type = 'radio'; input.name = radioName; input.value = option.label; input.checked = saved === option.label;
-            const text = el('span', '', option.label); if (option.description) text.append(el('small', '', option.description));
+            const input = el('input'); input.type = 'radio'; input.name = `q-${String(request.id)}-${index}`;
+            input.value = value; input.checked = saved === value;
+            const text = el('span', '', value);
+            if (option.description) text.append(el('small', '', option.description));
             label.append(input, text); field.append(label); radios.push(input);
-            input.addEventListener('change', () => { free.value = ''; rememberRequestDraft(request.id, question.id, option.label); });
+            input.addEventListener('change', () => {
+              free.value = ''; rememberRequestDraft(request.id, question.id, value); updateProgress();
+            });
           }
-          const free = el('input'); free.type = question.isSecret ? 'password' : 'text'; free.autocomplete = 'off';
-          free.setAttribute('aria-label', question.options?.length ? '或输入自己的回答' : question.question || '你的回答');
-          free.placeholder = question.options?.length ? '或输入自己的回答…' : '输入你的回答…';
-          if (!radios.some((r) => r.checked)) free.value = saved;
-          free.addEventListener('input', () => { for (const radio of radios) radio.checked = false; rememberRequestDraft(request.id, question.id, free.value); });
-          field.append(free); card.append(field); controls.push({ question, radios, free });
+          free.setAttribute('aria-label', radios.length ? '或输入自己的回答' : title);
+          free.placeholder = radios.length ? '或输入自己的回答…' : '输入你的回答…';
+          if (!radios.some(r => r.checked)) free.value = saved;
+          free.addEventListener('input', () => {
+            for (const radio of radios) radio.checked = false;
+            if (!question.isSecret) rememberRequestDraft(request.id, question.id, free.value);
+            updateProgress();
+          });
+          field.append(free); fields.append(field);
+          controls.push({ question, free, getAnswer: () => free.value.trim() || radios.find(r => r.checked)?.value });
         }
-        const actions = el('div', 'request-actions'); const submit = el('button', 'button primary', '提交回答'); submit.type = 'submit'; submit.disabled = !canWork(); actions.append(submit); card.append(actions);
-        card.append(el('small', 'question-note', '选择选项或填写自己的回答，然后点击提交。'));
-        card.addEventListener('submit', async (event) => {
+        const actions = el('div', 'request-actions');
+        const note = el('small', 'question-note');
+        note.setAttribute('role', 'status');
+        const submit = el('button', 'button primary', '提交回答');
+        submit.type = 'submit'; submit.disabled = !canWork() || state.responding.has(request.id);
+        actions.append(note, submit); card.append(fields, actions);
+        function updateProgress() {
+          const n = controls.filter(c => c.getAnswer()).length;
+          note.textContent = controls.length > 1 ? '已答 ' + n + ' / ' + controls.length :
+            n ? '已填写，提交后发送' : controls[0]?.question.options?.length ? '可选一项或自行填写' : '请输入回答';
+        }
+        updateProgress();
+        card.addEventListener('submit', async event => {
           event.preventDefault();
           const answers = Object.create(null);
           for (const control of controls) {
-            const answer = control.free.value.trim() || control.radios.find((radio) => radio.checked)?.value;
-            if (!answer) { toast('请回答每一个问题后再提交。', true); control.free.focus(); return; }
+            const answer = control.getAnswer();
+            if (!answer) {
+              note.textContent = '请回答每一个问题';
+              control.free.closest('fieldset').scrollIntoView({ block: 'nearest' });
+              return;
+            }
             answers[control.question.id] = { answers: [answer] };
           }
-          await respondToRequest(request, { answers }, card);
+          if (controls.length) await respondToRequest(request, { answers }, card);
         });
       } else if (isApproval) {
         const description = p.reason || (request.method.includes('fileChange') ? 'Codex 请求修改工作区中的文件。' : 'Codex 请求执行以下操作。');
@@ -2099,19 +2158,53 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
         card.append(el('p', '', '这个操作暂不能在此页面处理。请在家里的工作台查看，或停止本次任务。'));
       }
       card.addEventListener('submit', (event) => event.preventDefault());
+      if (state.responding.has(request.id)) {
+        card.setAttribute('aria-busy', 'true');
+        for (const control of card.querySelectorAll('button,input')) control.disabled = true;
+      }
       container.append(card);
     }
   }
   async function respondToRequest(request, result, card) {
-    if (!canWork()) return;
-    for (const button of card.querySelectorAll('button')) button.disabled = true;
+    if (!canWork() || state.responding.has(request.id)) return;
+    const threadId = request.params.threadId;
+    if (threadId !== state.selectedId) return;
+    if (state.needsHandoff) { toast('请先接管这段桌面会话。', true); return; }
+    state.responding.add(request.id);
+    card.setAttribute('aria-busy', 'true');
+    for (const control of card.querySelectorAll('button,input')) control.disabled = true;
     try {
-      await rpc('request/respond', { requestId: request.id, result });
+      let reply;
+      if (request.local) {
+        const text = replyText(request.params.questions, result.answers);
+        reply = await rpc('turn/send', { threadId, text, clientMessageId: request.params.itemId, ...turnOptions() }, 90000);
+        state.answered.add(request.id);
+      } else {
+        reply = await rpc('request/respond', { requestId: request.id, result,
+          ...(request.params.fromMessage ? { options: turnOptions() } : {}) }, 90000);
+      }
+      if (reply?.turn?.id && state.selectedId === threadId) {
+        const turn = mergeTurn(ensureTurn(reply.turn.id), reply.turn);
+        if (turn.status === 'inProgress') state.activeTurnId = turn.id;
+        scheduleRender();
+      }
       state.requests.delete(String(request.id)); state.requestDrafts.delete(String(request.id));
       renderRequests(); renderThreads(); updateComposer();
+      if (request.method === 'item/tool/requestUserInput') toast('回答已提交');
     } catch (error) {
-      toast(errorMessage(error), true);
-      for (const button of card.querySelectorAll('button')) button.disabled = !canWork();
+      const message = request.local && error.code === 'TURN_ACTIVE'
+        ? '当前服务还在使用旧版，选择已保留，请在本轮结束后提交。' : errorMessage(error);
+      if (error.code === 'REQUEST_EXPIRED') {
+        state.requests.delete(String(request.id)); state.requestDrafts.delete(String(request.id)); renderRequests(); renderThreads(); updateComposer();
+      }
+      toast(message, true);
+    } finally {
+      state.responding.delete(request.id);
+      for (const current of $('requests').children) {
+        if (current.dataset.requestId !== String(request.id)) continue;
+        current.removeAttribute('aria-busy');
+        for (const c of current.querySelectorAll('button,input')) c.disabled = c.tagName === 'BUTTON' && !canWork();
+      }
     }
   }
   const goalStatusNames = { active: '进行中', paused: '已暂停', blocked: '需要补充信息', usageLimited: '额度已用完', budgetLimited: '已达到预算', complete: '已完成' };
@@ -2330,6 +2423,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       if ($('model-select').value) params.model = $('model-select').value;
       if ($('effort-select').value) params.effort = $('effort-select').value;
     }
+    if (!steering) Object.assign(params, turnOptions());
     state.attachments.delete(threadId); renderAttachments();
     try {
       const result = await rpc(steering ? 'turn/steer' : 'turn/send', params, 90000);
@@ -2516,8 +2610,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
         row.dataset.path = file.path;
         const name = el('button', 'file-name', (file.directory ? '▱ ' : '◇ ') + file.name);
         name.type = 'button';
-        if (file.directory) { name.type = 'button'; name.addEventListener('click', () => loadFiles(file.path)); }
-        else name.addEventListener('click', () => openPreview(meta, file));
+        if (file.directory) { name.type = 'button'; name.addEventListener('click', () => loadFiles(file.path)); }        else name.addEventListener('click', () => openPreview(meta, file));
         row.append(name);
         if (!file.directory) {
           row.append(el('small', 'muted', formatSize(file.size)));
@@ -2536,8 +2629,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     download.href = fileUrl('download', meta, { path: file.path });
     download.download = file.name;
     actions.append(download);
-    if (file.size <= 25 * 1024 * 1024) {
-      const attach = el('button', 'text-button', '附加到消息'); attach.type = 'button';
+    if (Number.isFinite(file.size) && file.size <= 25 * 1024 * 1024) {      const attach = el('button', 'text-button', '附加到消息'); attach.type = 'button';
       attach.addEventListener('click', () => { try { attachFile(meta.id, file); toast('已附加：' + file.name); } catch (e) { toast(e.message, true); } });
       actions.append(attach);
     }
@@ -2597,7 +2689,8 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     state.previewFile = null;
     $('files-dialog').classList.remove('preview-open');
     $('files-preview-back').hidden = true;
-    $('files-preview-close').hidden = false;
+    $('files-preview-close').hidden = true;
+    for (const row of $('files-list').children) row.classList.remove('selected');
     $('files-preview-name').textContent = '选择文件以预览';
     $('files-preview-meta').textContent = '支持文本、Markdown、常见图片和 PDF，均为只读。';
     $('files-preview-actions').replaceChildren();
@@ -2612,11 +2705,15 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('files-preview-back').hidden = !mobileLayout.matches;
     $('files-preview-close').hidden = mobileLayout.matches;
     $('files-preview-name').textContent = file.name;
-    $('files-preview-meta').textContent = `${file.path} · ${formatSize(file.size)}`;
+    $('files-preview-meta').textContent = Number.isFinite(file.size) ? `${file.path} · ${formatSize(file.size)}` : file.path;
     previewActions(meta, file);
     showPreviewContent(el('p', 'files-preview-empty', '正在读取…'));
     for (const row of $('files-list').children) row.classList.toggle('selected', row.dataset.path === file.path);
     try {
+      if (!state.filePreview) {
+        showPreviewContent(el('p', 'files-preview-notice', '服务更新后即可在线预览。现在可以下载或附加文件。'));
+        return;
+      }
       const result = await api(fileUrl('preview', meta, { path: file.path, describe: '1' }));
       if (sequence !== state.previewSequence) return;
       if (Number.isFinite(result.size)) {
@@ -2639,8 +2736,10 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
         content.title = result.name;
         showPreviewContent(content, '如果浏览器未显示 PDF，请用右侧下载按钮打开。');
       } else {
-        content.addEventListener('error', () => showPreviewContent(el('p', 'files-preview-notice', '图片暂时无法显示，可下载后查看。')));
-        showPreviewContent(content, '图片内容按原始文件内嵌显示，未做缩放处理。');
+        content.addEventListener('error', () => {
+          if (sequence === state.previewSequence) showPreviewContent(el('p', 'files-preview-notice', '图片暂时无法显示，可下载后查看。'));
+        });
+        showPreviewContent(content, '图片内容按原始文件内嵌显示。');
       }
     } catch (error) {
       if (sequence !== state.previewSequence) return;
@@ -2664,15 +2763,9 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
     $('files-description').textContent = chat ? '上传的文件保存在家里电脑的本会话目录，可预览、下载或再次附加。' : '选择文件进行只读预览，也可下载或附加到当前消息。上传文件保存在此工作区的 .pocket-uploads 文件夹。';
     $('files-workspace').textContent = chat ? state.meta.title : state.workspaces.find(w => w.id === state.meta.workspaceId)?.name || '当前工作区';
     $('files-path-form').hidden = chat;
-    state.previewSequence++;
+    closePreview();
     const dialog = $('files-dialog');
-    if (dialog.open) dialog.close();
-    dialog.classList.remove('inline-preview', 'preview-open');
-    $('files-preview-actions').replaceChildren();
-    $('files-preview-actions').hidden = true;
-    $('files-preview-name').textContent = '选择文件以预览';
-    $('files-preview-meta').textContent = '支持文本、Markdown、常见图片和 PDF，均为只读。';
-    showPreviewContent(el('p', 'files-preview-empty', '从左侧选择一个文件。'));
+    dialog.classList.remove('preview-open', 'inline-preview');
     if (mobileLayout.matches) {
       dialog.classList.remove('side-panel');
       document.body.classList.remove('files-side-open');
@@ -2688,16 +2781,21 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   $('files-dialog').addEventListener('close', () => {
     $('files-dialog').classList.remove('side-panel', 'inline-preview');
     document.body.classList.remove('files-side-open');
+    if (!$('files-dialog').open) { state.filesSequence++; closePreview(); }
   });
   $('files-preview-back').addEventListener('click', closePreview);
   $('files-preview-close').addEventListener('click', closePreview);
-  $('files-dialog').addEventListener('cancel', event => { event.preventDefault(); closePreview(); });
+  $('files-dialog').addEventListener('cancel', event => {
+    event.preventDefault();
+    if (state.previewFile) closePreview(); else $('files-dialog').close();
+  });
   mobileLayout.addEventListener('change', () => {
     if (!$('files-dialog').open) return;
     closePreview();
-    if ($('files-dialog').matches(':modal') || !$('files-dialog').classList.contains('side-panel')) return;
-    $('files-dialog').close();
-    $('files-dialog').classList.remove('side-panel');
+    const dialog = $('files-dialog');
+    dialog.classList.remove('side-panel', 'inline-preview');
+    document.body.classList.remove('files-side-open');
+    if (mobileLayout.matches) { if (!dialog.matches(':modal')) dialog.showModal(); }
   });
   $('files-path-form').addEventListener('submit', event => { event.preventDefault(); loadFiles($('files-path').value.trim().replaceAll('\\', '/')); });
   $('files-up').addEventListener('click', () => loadFiles(state.filesPath.split('/').slice(0, -1).join('/')));
@@ -2837,9 +2935,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
   });
   $('network-form').addEventListener('submit', (event) => { event.preventDefault(); switchClashNode(); });
   $('thread-search').addEventListener('input', renderThreads);
-  $('message-list').addEventListener('click', async event => {
-    const pathLink = event.target.closest('[data-preview-path]');
-    if (pathLink) { event.preventDefault(); await openPreviewFromReply(pathLink.dataset.previewPath); return; }
+  async function copyCodeBlock(event) {
     const copy = event.target.closest('.code-block .copy-button');
     if (!copy) return;
     const code = copy.closest('.code-block').querySelector('code').textContent;
@@ -2848,7 +2944,17 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       copy.textContent = '已复制';
       setTimeout(() => { copy.textContent = '复制'; }, 1800);
     } catch { toast('浏览器不允许复制，请选中文本后手动复制。', true); }
+  }
+  async function handlePreviewLinkClick(event) {
+    const pathLink = event.target.closest('[data-preview-path]');
+    if (pathLink) { event.preventDefault(); await openPreviewFromReply(pathLink.dataset.previewPath); return true; }
+    return false;
+  }
+  $('message-list').addEventListener('click', async event => {
+    if (await handlePreviewLinkClick(event)) return;
+    await copyCodeBlock(event);
   });
+  $('files-preview-content').addEventListener('click', copyCodeBlock);
   $('model-select').addEventListener('change', () => { renderEfforts(); saveThreadPreferences(); });
   $('effort-select').addEventListener('change', saveThreadPreferences);
   $('fast-mode').addEventListener('change', saveThreadPreferences);

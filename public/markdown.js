@@ -1,7 +1,7 @@
+export { latestQuestions, readReply, replyText } from './questions.js';
 import MarkdownIt from 'markdown-it';
 import cjkFriendly from 'markdown-it-cjk-friendly';
 import { previewLinkHref, workspaceFilePath, workspaceLinkHref } from './file-preview.js';
-
 const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true }).use(cjkFriendly);
 const escapeHtml = markdown.utils.escapeHtml;
 

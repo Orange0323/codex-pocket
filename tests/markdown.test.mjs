@@ -53,4 +53,11 @@ test('explicit Markdown links open Windows and relative workspace paths as inlin
   assert.doesNotMatch(html, /download=""/);
   assert.match(html, /<a href="https:\/\/example\.com\/file" target="_blank" rel="noopener noreferrer">外链<\/a>/);
   assert.doesNotMatch(html, /href="[^"]*(?:Brain2|TODO\.md:secret)/);
+
+});
+test('relative Markdown images and document links stay in the file preview', () => {
+  const html = renderReply('[Notes](../README.md) ![Plot](assets/a%23b.png) ![External](https://example.org/image.png)', { previewPath: 'docs/index.md' });
+  assert.match(html, /data-preview-path="README.md"/);
+  assert.match(html, /data-preview-path="docs\/assets\/a#b.png"/);
+  assert.doesNotMatch(html, /target="_blank"|<img|href="(?!#")/);
 });

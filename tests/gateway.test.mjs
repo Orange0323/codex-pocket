@@ -87,6 +87,7 @@ class FakeBackend extends EventEmitter {
     }
     if (method === 'thread/resume' && this.resumeHook) return await this.resumeHook(params);
     if (method === 'thread/read' || method === 'thread/resume') return { thread: this.threads.get(params.threadId) };
+    if (method === 'turn/steer') return { turnId: params.expectedTurnId };
     if (method === 'turn/start') return this.turnHook ? await this.turnHook(params) : { turn: { id: `turn-${++this.sequence}`, status: 'inProgress', items: [] } };
     if (method === 'turn/steer') return { turnId: params.expectedTurnId };
     if (method === 'turn/interrupt') return {};
@@ -1025,6 +1026,7 @@ test('file previews require login and same-origin access, return bounded text an
   assert.equal(pdf.status, 200);
   assert.equal(pdf.headers.get('content-type'), 'application/pdf');
   assert.doesNotMatch(pdf.headers.get('content-security-policy'), /sandbox/);
+  await pdf.arrayBuffer();
   const escaping = f.origin + '/api/files/preview?' + new URLSearchParams({ workspaceId: 'default', path: '../config.json' });
   assert.equal((await fetch(escaping, { headers: { Cookie: cookie } })).status, 400);
 });
@@ -2078,4 +2080,102 @@ test('ChatGPT draft handoff only removes the matching draft and never returns nu
     client.rpc('turn/send', { threadId: dC.thread.id, chatSource: 'chatgpt', text: 'FAIL_NO_ID', clientMessageId: 'mFail' }),
     /未返回会话编号|NO_CONVERSATION|ChatGPT/,
   );
+});
+
+function questionMessage(id = 'call_1') {
+  return {
+    id, type: 'agentMessage', text: '选择格式\n- 表格\n- 摘要', phase: 'final_answer',
+    questions: [{ title: '选择格式', options: ['表格', '摘要'] }, { title: '补充要求', options: null }],
+  };
+}
+function answerGroup(request) {
+  return { requestId: request.id, result: { answers: Object.fromEntries(
+    request.params.questions.map((q, i) => [q.id, { answers: [i ? '保留中文' : '摘要'] }])) } };
+}
+
+test('message questions are not plain text: active answers steer the exact turn once and do not call respond', async t => {
+  const f = await fixture(t), client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const turn = { id: 'turn-now', status: 'inProgress', items: [] }, item = questionMessage();
+  const send = (method, params) => f.backend.emit('notification', { method, params: { threadId: thread.id, ...params } });
+  send('turn/started', { turn });
+  send('item/started', { turnId: turn.id, item });
+  send('item/completed', { turnId: turn.id, item });
+  const { pendingRequests } = await client.rpc('bootstrap');
+  assert.equal(pendingRequests.length, 1);
+  const [question] = pendingRequests;
+  assert.deepEqual(question.params.questions[0].options.map(o => o.label), ['表格', '摘要']);
+  assert.equal(question.params.questions[1].id, JSON.stringify(['request_user_input_async', item.id, 1]));
+  const params = answerGroup(question);
+  await assert.rejects(client.rpc('request/respond', { requestId: question.id, result: { answers: {} } }), /请回答/);
+  await client.rpc('request/respond', params);
+  await assert.rejects(client.rpc('request/respond', params), { code: 'REQUEST_EXPIRED' });
+  assert.equal(f.backend.answers.length, 0);
+  const steers = f.backend.calls.filter(c => c.method === 'turn/steer');
+  assert.equal(steers.length, 1);
+  const p = steers[0].params;
+  assert.equal(p.expectedTurnId, turn.id);
+  assert.equal(p.threadId, thread.id);
+  assert.deepEqual(JSON.parse(p.input[0].text.split('\n')[1]), [
+    { questionItemId: JSON.stringify(['request_user_input_async', item.id, 0]), question: '选择格式', answer: '摘要' },
+    { questionItemId: JSON.stringify(['request_user_input_async', item.id, 1]), question: '补充要求', answer: '保留中文' },
+  ]);
+  send('turn/completed', { turn: { ...turn, status: 'completed', items: [item] } });
+  assert.deepEqual((await client.rpc('bootstrap')).pendingRequests, []);
+  assert.equal(f.backend.calls.filter(c => c.method === 'turn/start').length, 0);
+});
+
+test('message questions restore on reopen and answer a completed turn with a single normal follow-up', async t => {
+  const f = await fixture(t), client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const turn = { id: 'finished', status: 'completed', items: [questionMessage()] };
+  f.backend.threads.get(thread.id).turns = [turn];
+  const { pendingRequests } = await client.rpc('thread/open', { threadId: thread.id });
+  assert.equal(pendingRequests.length, 1);
+  const peer = await f.connect();
+  assert.equal((await peer.rpc('thread/open', { threadId: thread.id })).pendingRequests[0].id, pendingRequests[0].id);
+  const params = answerGroup(pendingRequests[0]);
+  const result = await peer.rpc('request/respond', { ...params, options: { model: 'new-model', effort: 'medium', fast: true, mode: 'plan' } });
+  assert.ok(result.turn.id);
+  await assert.rejects(client.rpc('request/respond', params), { code: 'REQUEST_EXPIRED' });
+  const starts = f.backend.calls.filter(c => c.method === 'turn/start');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].params.model, 'new-model');
+  assert.equal(starts[0].params.serviceTierForTurn, 'priority');
+  assert.equal(starts[0].params.collaborationMode.mode, 'plan');
+  assert.match(starts[0].params.input[0].text, /^<send_user_message_question_reply>\n.*摘要.*\n<\/send_user_message_question_reply>$/);
+  assert.deepEqual((await client.rpc('thread/open', { threadId: thread.id })).pendingRequests, []);
+});
+
+test('chat answers use backend IDs and an interrupted question never opens a new turn', async t => {
+  const f = await fixture(t), client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { kind: 'chat' });
+  const { turn } = await client.rpc('turn/send', { threadId: thread.id, text: 'hello', clientMessageId: 'chat-question' });
+  const id = f.backend.calls.find(c => c.method === 'turn/start').params.threadId;
+  const emit = (method, data) => f.backend.emit('notification', { method, params: { threadId: id, ...data } });
+  emit('item/completed', { turnId: turn.id, item: questionMessage() });
+  const [q] = (await client.rpc('bootstrap')).pendingRequests;
+  assert.equal(q.params.threadId, thread.id);
+  await client.rpc('request/respond', answerGroup(q));
+  assert.equal(f.backend.calls.find(c => c.method === 'turn/steer').params.threadId, id);
+  emit('item/completed', { turnId: turn.id, item: questionMessage('call_2') });
+  const [q2] = (await client.rpc('bootstrap')).pendingRequests;
+  emit('turn/completed', { turn: { ...turn, status: 'interrupted' } });
+  await assert.rejects(client.rpc('request/respond', answerGroup(q2)), { code: 'REQUEST_EXPIRED' });
+  assert.equal(f.backend.calls.filter(c => c.method === 'turn/start').length, 1);
+});
+
+test('an RPC question takes priority over an agent message for the same item', async t => {
+  const f = await fixture(t), client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const item = questionMessage(), threadId = thread.id, turnId = 'mixed';
+  f.backend.emit('notification', { method: 'item/completed', params: { threadId, turnId, item } });
+  f.backend.emit('request', { id: 424, method: 'item/tool/requestUserInput', params: {
+    threadId, turnId, itemId: item.id, isBlocking: true, questions: [{ id: 'rpc', question: '选择格式', options: [{ label: '表格' }] }],
+  } });
+  const { pendingRequests } = await client.rpc('bootstrap');
+  assert.equal(pendingRequests.length, 1);
+  await client.rpc('request/respond', { requestId: pendingRequests[0].id, result: { answers: { rpc: { answers: ['表格'] } } } });
+  assert.equal(f.backend.answers.at(-1).id, 424);
+  assert.ok(!f.backend.calls.some(c => c.method === 'turn/steer' || c.method === 'turn/start'));
 });

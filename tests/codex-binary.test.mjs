@@ -27,9 +27,9 @@ function memoryFs(entries, mtimes) {
     existsSync: filePath => files.has(filePath),
     readdirSync: directory => {
       assert.equal(directory, root);
-      return Object.keys(entries);
+      return Object.keys(entries).map(name => ({ name, isDirectory: () => !entries[name].link }));
     },
-    statSync: filePath => ({ mtimeMs: mtimes[filePath] ?? 0 }),
+    statSync: filePath => ({ isFile: () => files.has(filePath), mtimeMs: mtimes[filePath] ?? 0 }),
   };
 }
 
@@ -75,6 +75,17 @@ test('falls back to a complete sibling when the configured executable is already
     { [available.codex]: 20, [available.host]: 30 },
   );
   assert.equal(resolveCodexBinary(missing.codex, options), available.codex);
+});
+
+test('a leftover host without codex.exe is incomplete and directory links are skipped', () => {
+  const broken = runtime('broken');
+  const available = runtime('available');
+  const linked = runtime('linked');
+  const options = memoryFs(
+    { broken: { host: true }, available: { codex: true, host: true }, linked: { codex: true, host: true, link: true } },
+    { [available.codex]: 10, [linked.codex]: 30 },
+  );
+  assert.equal(resolveCodexBinary(broken.codex, options), available.codex);
 });
 
 test('keeps the configured path when no complete sibling exists', () => {

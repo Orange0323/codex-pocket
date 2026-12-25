@@ -124,7 +124,7 @@ await writeFile(path.join(scratch, 'data', 'history.json'), JSON.stringify({
 }));
 backend.desktopThread = { id: 'desktop-1', name: '桌面续聊验证', source: 'vscode', cwd: scratch, updatedAt: 1000, historyMode: 'paginated', status: { type: 'notLoaded' }, turns: [] };
 await mkdir(path.join(scratch, 'preview'));
-await writeFile(path.join(scratch, 'preview', '说明.md'), '# 文件预览\n\n这一行来自本机测试文件。');
+await writeFile(path.join(scratch, 'preview', '说明.md'), '# 文件预览\n\n这一行来自本机测试文件。\n\n![图片](pixel.png)');
 await writeFile(path.join(scratch, 'preview', 'TODO.md'), '# TODO 预览\n\n第六行：TODO.md 显式链接预览成功。\n');
 await writeFile(path.join(scratch, 'preview', 'source.js'), 'const answer = 42;\n');
 await writeFile(path.join(scratch, 'preview', 'pixel.png'), Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c6300010000050001', 'hex'));
@@ -550,6 +550,11 @@ try {
   await until(() => evaluate(`document.querySelector('#files-preview-content .files-preview-markdown')?.textContent.includes('这一行来自本机测试文件')`));
   assert.equal(await evaluate(`document.getElementById('files-preview-content').textContent.includes('<')`), false);
   if (mobile) assert.equal(await evaluate(`document.getElementById('files-dialog').classList.contains('preview-open')`), true);
+  if (await evaluate(`!!document.querySelector('#files-preview-content a[data-preview-path]')`)) {
+    await click('#files-preview-content a[data-preview-path]');
+    await until(() => evaluate(`document.querySelector('#files-preview-content img')?.naturalWidth > 0 || document.querySelector('#files-preview-content img')?.getAttribute('src')?.includes('/api/files/preview')`));
+    if (mobile) await click('#files-preview-back');
+  }
   await evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).find(e=>e.textContent.includes('source.js')).click()`);
   await until(() => evaluate(`document.querySelector('#files-preview-content pre')?.textContent.includes('const answer = 42')`));
   assert.equal(await evaluate(`document.getElementById('files-preview-actions').querySelector('a').getAttribute('download')`), 'source.js');
@@ -580,6 +585,39 @@ try {
   }
   await assertReadable('inline file preview');
   console.log(JSON.stringify({ phase: 'chat-code-path-preview', mobile, clickable: true, inline: true, explicitMarkdownLink: true, lineSuffixStripped: true }));
+  if (await evaluate(`document.getElementById('files-dialog').open`)) await click('#close-files');
+  await until(() => evaluate(`!document.getElementById('files-dialog').open`));
+
+  // Real non-blocking Codex questions arrive as agent messages with string
+  // options, without an item/tool/requestUserInput JSON-RPC request.
+  const message = { id: 'call_async', type: 'agentMessage', text: '用哪种格式？\n- 文字\n- 表格', questions: [
+    { title: '用哪种格式？', options: ['文字', '表格'] }, { title: '还有什么要求？', options: null },
+  ] };
+  const asyncTurn = { id: 'turn-message', status: 'inProgress', items: [message] };
+  const emit = (method, params) => backend.emit('notification', { method, params: { threadId: backend.thread.id, ...params } });
+  backend.thread.turns.push(asyncTurn);
+  emit('turn/started', { turn: { ...asyncTurn, items: [] } });
+  emit('item/completed', { turnId: asyncTurn.id, item: message });
+  await until(() => evaluate(`document.querySelectorAll('#requests .question-field').length===2`));
+  const turnStartsBeforeAsyncQ = backend.calls.filter(c => c.method==='turn/start').length;
+  await click('.answer-option:nth-of-type(2) span');
+  asyncTurn.status = 'completed';
+  emit('turn/completed', { turn: asyncTurn });
+  await until(() => evaluate(`document.getElementById('stop-button').hidden`));
+  assert.equal(await evaluate(`document.querySelector('#requests input:checked')?.value`), '表格');
+  await evaluate(`(()=>{const el = document.querySelector('.question-field:last-child input[type=text]');el.value='补充文字';el.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await click('#requests button[type=submit]');
+  await until(() => backend.calls.filter(c => c.method==='turn/start').length > turnStartsBeforeAsyncQ);
+  const followups = backend.calls.filter(c => c.method==='turn/start').slice(turnStartsBeforeAsyncQ);
+  assert.equal(followups.length, 1);
+  const reply = followups[0].params.input[0].text;
+  assert.deepEqual(JSON.parse(reply.split('\n')[1]).map(row => row.answer), ['表格', '补充文字']);
+  await until(() => evaluate(`document.getElementById('requests').hidden`));
+  emit('item/completed', { turnId: 'test-turn', item: { id: 'answer', type: 'userMessage', content: [{ type: 'text', text: reply }] } });
+  await until(() => evaluate(`document.getElementById('message-list').textContent.includes('补充文字')`));
+  assert.equal(await evaluate(`document.getElementById('message-list').textContent.includes('send_user_message_question_reply')`), false);
+  console.log(JSON.stringify({ phase: 'async-questions', mobile, selectionSurvivedCompletion: true, followups: followups.length }));
+
   await click('#close-files');
   const pasteResult = await evaluate(`(()=>{
     const bytes = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/iQAAAAASUVORK5CYII='), c => c.charCodeAt(0));

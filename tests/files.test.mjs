@@ -92,11 +92,21 @@ test('previews text with a bounded read and streams verified binary types', asyn
   const image = await f.files.preview('w', 'image.png');
   assert.equal(image.kind, 'image/png');
   assert.equal(image.size, 8);
-  assert.deepEqual(await image.handle.readFile(), Buffer.from('89504e470d0a1a0a', 'hex'));
+  try { assert.deepEqual(await image.handle.readFile(), Buffer.from('89504e470d0a1a0a', 'hex')); }
+  finally { await image.handle.close(); }
 
   await writeFile(join(f.workspace, 'fake.png'), '<script>alert(1)</script>');
   await assert.rejects(f.files.preview('w', 'fake.png'), /暂不支持预览/);
   await writeFile(join(f.workspace, 'binary.log'), Buffer.from([0, 1, 2, 3]));
   await assert.rejects(f.files.preview('w', 'binary.log'), /不是可预览文本/);
   await assert.rejects(f.files.preview('w', '../config.json'));
+});
+
+test('preview leaves a split UTF-8 character out of a truncated Chinese document', async t => {
+  const f = await fixture(t);
+  const start = 'a'.repeat(512 * 1024 - 1);
+  await writeFile(join(f.workspace, 'sample.md'), start + '中文');
+  const result = await f.files.preview('w', 'sample.md');
+  assert.ok(result.truncated);
+  assert.equal(result.text, start);
 });
