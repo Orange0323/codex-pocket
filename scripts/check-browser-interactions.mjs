@@ -234,7 +234,8 @@ try {
   const mobile = process.argv.includes('--mobile');
   await cdp('Emulation.setDeviceMetricsOverride', { width: mobile ? 390 : 1280, height: mobile ? 844 : 900, deviceScaleFactor: 1, mobile });
   await cdp('Page.navigate', { url: origin });
-  await until(() => evaluate(`!document.getElementById('login-view').hidden`));
+  await until(() => evaluate(`document.getElementById('login-view')?.hidden === false`));
+  assert.deepEqual(await evaluate(`[document.documentElement.dataset.uiStyle, document.documentElement.dataset.theme]`), ['codex', 'light']);
   await evaluate(`document.getElementById('password').value='browser-fixture-password'`);
   await click('#login-submit');
   await until(() => evaluate(`document.getElementById('connection-text').textContent==='已连接'`));
@@ -760,6 +761,15 @@ try {
   // Verify Claude skill tokens and avatar rendering (terracotta disc + native light icon, not a black square).
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证'))?.click()`);
   await until(() => evaluate(`document.getElementById('thread-title').textContent.includes('交互验证') && document.querySelector('.message:not(.user) .message-avatar')`));
+  assert.equal(await evaluate(`document.documentElement.dataset.uiStyle`), 'codex');
+  assert.equal(await evaluate(`localStorage.getItem('codex-pocket:ui-style')`), null);
+  assert.equal(await evaluate(`getComputedStyle(document.querySelector('.message:not(.user) .message-avatar')).display`), 'none');
+  const setUiStyle = (style) => evaluate(`(() => {
+    const select = document.getElementById('ui-style-select');
+    select.value = ${JSON.stringify(style)};
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await setUiStyle('claude');
   const claudeStyle = await evaluate(`(()=>{
     const avatar = document.querySelector('.message:not(.user) .message-avatar');
     const mark = avatar.querySelector('.chatgpt-mark');
@@ -783,23 +793,30 @@ try {
   await assertReadable('ownership controls');
   console.log(JSON.stringify({ phase: 'direct-first-ownership-and-claude-style', mobile, directResumed: true, pendingRestartOnly: true, avatarVisible: true, forked: false }));
 
-  // Claude dark mode toggle + persistence + contrast audit.
   await evaluate(`document.getElementById('theme-toggle').blur(); localStorage.removeItem('codex-pocket:theme'); document.getElementById('theme-toggle').click()`);
   await pause(100);
   await until(() => evaluate(`document.documentElement.dataset.theme === 'dark' && document.getElementById('theme-toggle').textContent === '浅色'`));
   assert.equal(await evaluate(`localStorage.getItem('codex-pocket:theme')`), 'dark');
-  await assertReadable('dark mode main workspace');
+  await assertReadable('Claude dark workspace');
+  await setUiStyle('codex');
+  assert.deepEqual(await evaluate(`[document.documentElement.dataset.uiStyle, document.documentElement.dataset.theme, getComputedStyle(document.body).backgroundColor]`), ['codex', 'dark', 'rgb(25, 27, 34)']);
+  await assertReadable('Codex dark workspace');
   await setComposer('/');
   await until(() => evaluate(`!document.getElementById('slash-menu').hidden`));
-  await assertReadable('dark mode slash menu');
+  await assertReadable('Codex dark slash menu');
   await evaluate(`(()=>{const e=document.getElementById('message-input');e.value='';e.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await setUiStyle('claude');
   await cdp('Page.reload');
-  await until(() => evaluate(`document.getElementById('connection-text').textContent==='已连接' && document.documentElement.dataset.theme === 'dark'`));
-  await assertReadable('dark mode after reload');
+  await until(() => evaluate(`document.getElementById('connection-text')?.textContent==='已连接' && document.documentElement.dataset.theme === 'dark' && document.getElementById('ui-style-select')?.value === 'claude'`));
+  assert.equal(await evaluate(`localStorage.getItem('codex-pocket:ui-style')`), 'claude');
+  await assertReadable('Claude dark after reload');
   await evaluate(`document.getElementById('theme-toggle').click()`);
   await until(() => evaluate(`document.documentElement.dataset.theme === 'light' && localStorage.getItem('codex-pocket:theme') === 'light'`));
-  await assertReadable('light mode restored');
-  console.log(JSON.stringify({ phase: 'claude-dark-mode', mobile, toggled: true, persisted: true, contrastClean: true }));
+  assert.equal(await evaluate(`document.documentElement.dataset.uiStyle`), 'claude');
+  await assertReadable('Claude light restored');
+  await setUiStyle('codex');
+  await assertReadable('Codex light restored');
+  console.log(JSON.stringify({ phase: 'appearance-matrix', mobile, styles: ['codex', 'claude'], schemes: ['light', 'dark'], persisted: true, contrastClean: true }));
 
   // ChatGPT web history bridge regression (isolated bridge, never touches Codex backend for chat turns).
   const codexTurnStartBeforeChat = backend.calls.filter((c) => c.method === 'turn/start').length;

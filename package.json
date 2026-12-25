@@ -10,7 +10,7 @@
     "start": "node server.mjs",
     "build:markdown": "esbuild public/markdown.js --bundle --format=esm --minify --legal-comments=inline \"--external:/diff.bundle.js*\" \"--external:/highlight.bundle.js*\" --outfile=public/markdown.bundle.js && esbuild public/diff.js --bundle --format=esm --minify --legal-comments=none --outfile=public/diff.bundle.js && esbuild public/highlight.js --bundle --format=esm --minify --legal-comments=none --outfile=public/highlight.bundle.js && node -e \"require('fs').copyFileSync('node_modules/diff2html/bundles/css/diff2html.min.css','public/diff2html.min.css')\"",
     "test": "node --test tests/*.test.mjs",
-    "check": "node --check server.mjs && node --check lib/appserver.mjs && node --check lib/codex-binary.mjs && node --check lib/gateway.mjs && node --check lib/chatgpt-bridge.mjs && node --check lib/file-preview.mjs && node --check public/file-preview.js && node --check public/questions.js && node --check public/markdown.js && node --check public/diff.js && node --check public/highlight.js && node --check public/app.js && node --check bridge/desktop-bridge.mjs"
+    "check": "node --check server.mjs && node --check lib/appserver.mjs && node --check lib/codex-binary.mjs && node --check lib/gateway.mjs && node --check lib/chatgpt-bridge.mjs && node --check lib/file-preview.mjs && node --check public/file-preview.js && node --check public/questions.js && node --check public/markdown.js && node --check public/diff.js && node --check public/highlight.js && node --check public/appearance.js && node --check public/app.js && node --check bridge/desktop-bridge.mjs"
   },
   "dependencies": {
     "diff2html": "3.8.24",

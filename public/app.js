@@ -1,12 +1,5 @@
 'use strict';
 
-try {
-  if (localStorage.getItem('codex-pocket:theme') === 'dark') {
-    document.documentElement.dataset.theme = 'dark';
-    document.documentElement.style.colorScheme = 'dark';
-  }
-} catch {}
-
 const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, loadDiffRenderer, highlightCodeText } = await import('/markdown.bundle.js?v=diff-hl-20261225-1').catch(() => ({}));
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -15,19 +8,19 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   const automaticNode = 'CODEX-Pocket-Auto';
   const nodeLabel = name => name === automaticNode ? '自动优选' : name;
   const themeKey = 'codex-pocket:theme';
-  function applyTheme(theme) {
-    state.theme = theme === 'dark' ? 'dark' : 'light';
-    document.documentElement.dataset.theme = state.theme;
-    document.documentElement.style.colorScheme = state.theme === 'dark' ? 'dark' : 'light';
+  const uiStyleKey = 'codex-pocket:ui-style';
+  const appearance = document.documentElement.dataset;
+  function renderAppearance() {
+    const dark = appearance.theme === 'dark';
+    const claude = appearance.uiStyle === 'claude';
+    $('ui-style-select').value = appearance.uiStyle;
     const button = $('theme-toggle');
-    if (button) {
-      button.textContent = state.theme === 'dark' ? '浅色' : '深色';
-      button.setAttribute('aria-pressed', String(state.theme === 'dark'));
-      button.title = state.theme === 'dark' ? '切换到 Claude 浅色模式' : '切换到 Claude 深色模式';
-    }
-  }
-  function readTheme() {
-    try { return localStorage.getItem(themeKey) === 'dark' ? 'dark' : 'light'; } catch { return 'light'; }
+    button.textContent = dark ? '浅色' : '深色';
+    button.setAttribute('aria-pressed', String(dark));
+    button.title = dark ? '切换到浅色模式' : '切换到深色模式';
+    document.querySelector('meta[name="theme-color"]').content = dark
+      ? (claude ? '#1E1B18' : '#191B22')
+      : (claude ? '#FAF8F5' : '#F6F7FB');
   }
   const pendingWorkspaceKey = 'codex-pocket:pending-workspace';
   const postRequestHeaders = { 'X-Pocket-Request': '1' };
@@ -79,7 +72,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     workspaceCreatePending: readPendingWorkspace(), workspacesReturnToNew: false,
     attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
     previewSequence: 0, previewFile: null,
-    threadLockBusy: false, renamingThreadId: null, ownershipPending: new Set(), ownershipBusy: false, theme: 'light',
+    threadLockBusy: false, renamingThreadId: null, ownershipPending: new Set(), ownershipBusy: false,
     history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false, autoContinuing: false,
     sharedBackend: false,
   };
@@ -3060,10 +3053,17 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     renderUsage();
     if (Date.now() - (state.weeklyUsage?.fetchedAt || 0) > 15000 || state.usageError) loadWeeklyUsage();
   });
-  applyTheme(readTheme());
+  renderAppearance();
+  $('ui-style-select').addEventListener('change', (event) => {
+    const next = event.target.value === 'claude' ? 'claude' : 'codex';
+    appearance.uiStyle = next;
+    renderAppearance();
+    try { localStorage.setItem(uiStyleKey, next); } catch {}
+  });
   $('theme-toggle').addEventListener('click', () => {
-    const next = state.theme === 'dark' ? 'light' : 'dark';
-    applyTheme(next);
+    const next = appearance.theme === 'dark' ? 'light' : 'dark';
+    appearance.theme = next;
+    renderAppearance();
     try { localStorage.setItem(themeKey, next); } catch {}
   });
   $('guide-button').addEventListener('click', () => $('guide-dialog').showModal());

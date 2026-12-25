@@ -2487,3 +2487,218 @@ html[data-theme="dark"] body .code-block code .hljs-section, html[data-theme="da
   .diff-sections { padding: 8px; max-height: 54dvh; }
   .diff-html .d2h-code-line { font-size: 11.5px; }
 }
+
+html[data-theme="dark"] { color-scheme: dark; }
+
+.appearance-controls {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 4px 2px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.appearance-controls select, .appearance-controls button {
+  min-width: 0;
+  min-height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px 8px;
+  color: var(--ink);
+  background: var(--paper);
+  font: inherit;
+  white-space: nowrap;
+}
+
+html[data-ui-style="codex"] {
+  --bg: #F6F7FB;
+  --paper: #FFFFFF;
+  --sidebar: #EDF0F7;
+  --ink: #1B2436;
+  --muted: #4B566C;
+  --line: #DCE1EB;
+  --line-strong: #A8B3C8;
+  --focus: #365CC4;
+  --pocket-fill: #E2E8F4;
+  --pocket-bubble: #E4EBFA;
+  --pocket-link: #244FAD;
+  --pocket-action: #3156B5;
+  --pocket-action-hover: #23438F;
+  --pocket-error: #A42A24;
+  --pocket-shadow: 0 4px 20px #293C6312;
+  --font-display: var(--font-body);
+}
+html[data-ui-style="codex"][data-theme="dark"] {
+  --bg: #191B22;
+  --paper: #222630;
+  --sidebar: #20232E;
+  --ink: #F0F3FB;
+  --muted: #BAC3D6;
+  --line: #353D50;
+  --line-strong: #68748C;
+  --focus: #A0B7FF;
+  --pocket-fill: #303A50;
+  --pocket-bubble: #2C3A56;
+  --pocket-link: #AFC6FF;
+  --pocket-action: #3156B5;
+  --pocket-action-hover: #3B60C0;
+  --pocket-error: #FFACA5;
+  --pocket-shadow: 0 4px 20px #00000038;
+}
+
+html[data-ui-style="codex"],
+html[data-ui-style="codex"] body,
+html[data-ui-style="codex"] body :is(.boot-view, .app-shell, .main-panel, .topbar, .messages, .bottom-area) {
+  background: var(--bg) !important;
+  color: var(--ink) !important;
+}
+html[data-ui-style="codex"] body .app-shell { padding: 0; gap: 0; }
+html[data-ui-style="codex"] body .sidebar {
+  background: var(--sidebar) !important;
+  border: 0;
+  border-inline-end: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none !important;
+  padding: 10px 10px 8px;
+}
+html[data-ui-style="codex"] body .topbar { border-color: var(--line) !important; }
+html[data-ui-style="codex"] body .title-group h1 { font-size: 15px; font-weight: 650; letter-spacing: 0; }
+html[data-ui-style="codex"] body .wordmark { font-size: 17px; font-weight: 700; }
+html[data-ui-style="codex"] body .brand-mark.small { color: var(--pocket-link) !important; }
+html[data-ui-style="codex"] body :is(.brand-mark:not(.small), .welcome-symbol) {
+  background: var(--pocket-action) !important;
+  border-color: var(--pocket-action) !important;
+  color: #FFFFFF !important;
+  box-shadow: none !important;
+}
+html[data-ui-style="codex"] body :is(.wordmark-sub, .welcome .eyebrow) { display: none; }
+html[data-ui-style="codex"] body :is(.thread-button, .network-button, .text-button, .icon-button, .thread-action, .thread-modes button) {
+  color: var(--muted) !important;
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+html[data-ui-style="codex"] body :is(.thread-button, .network-button, .text-button, .icon-button, .thread-action):hover:not(:disabled),
+html[data-ui-style="codex"] body :is(.thread-button.active, .thread-modes button[aria-pressed="true"]) {
+  background: var(--pocket-fill) !important;
+  color: var(--ink) !important;
+}
+html[data-ui-style="codex"] body .thread-button.active::before { display: none; }
+html[data-ui-style="codex"] body .thread-button .thread-name { font-size: 13px; }
+
+html[data-ui-style="codex"] body :is(h1, h2, h3, .wordmark, .home-status strong, .network-button-copy strong, .usage-button strong,
+  .message-body, .message-body strong, .files-preview-name, .file-name, .slash-option-title, .question-field legend) { color: var(--ink) !important; }
+html[data-ui-style="codex"] body :is(.title-group p, .sidebar-footer small, .section-caption, .history-status, .ownership-summary,
+  .network-button-copy small, .usage-button small, .history-status, .muted, .keyboard-hint, .composer-footnote, .starter small,
+  .message-label, .tool-item summary, .copy-button, .files-preview-empty, .files-preview-notice, .files-preview-truncated,
+  .slash-menu-header, .slash-menu-header *, .slash-option-description, .slash-option-kind, .slash-empty, .question-note,
+  .guide-steps span, .login-copy, .login-footnote, .new-thread-dialog p) { color: var(--muted) !important; }
+html[data-ui-style="codex"] body :is(input, textarea)::placeholder { color: var(--muted) !important; }
+html[data-ui-style="codex"] body :is(button, input, textarea, select, a):focus-visible { outline-color: var(--focus) !important; }
+
+html[data-ui-style="codex"] body :is(.thread-modes, .search-wrap, .history-filters, .history-filters select, .history-workspace, #sync-history,
+  .button.secondary, .stop-button, .usage-button, .status-pill, .thread-lock, .ownership-switch-button,
+  .starter, .login-card, dialog, .composer, .file-row, .workspace-option, .node-option, .guide-steps li, .answer-option,
+  .goal-panel, .handoff-banner, .connection-banner, .usage-window, .requests, .slash-menu, .files-preview-pane,
+  .files-preview-content, .files-preview-text, .files-preview-markdown, .attachment-chip, .generated-image,
+  .files-path-form input, .login-card input, .goal-dialog input, .goal-dialog textarea, .question-field > input,
+  .question-field > textarea, .thread-rename-input, select option) {
+  color: var(--ink) !important;
+  background: var(--paper) !important;
+  border-color: var(--line) !important;
+}
+html[data-ui-style="codex"] body :is(.button.secondary, .starter, .file-row, .usage-button):hover:not(:disabled),
+html[data-ui-style="codex"] body :is(.file-row.selected, .workspace-option.selected, .answer-option:has(input:checked)) {
+  background: var(--pocket-fill) !important;
+  border-color: var(--line-strong) !important;
+}
+html[data-ui-style="codex"] body :is(#new-thread, #new-thread:hover:not(:disabled)) {
+  background: var(--pocket-fill) !important;
+  border-color: transparent !important;
+  color: var(--ink) !important;
+  box-shadow: none;
+}
+html[data-ui-style="codex"] body :is(.network-icon, .home-symbol, .workspace-count-badge, .shortcut, .slash-option-kind) {
+  background: var(--pocket-fill) !important;
+  border-color: var(--line) !important;
+  color: var(--muted) !important;
+}
+html[data-ui-style="codex"] body :is(.search-wrap input, .composer textarea, .composer select, .slash-option) {
+  background: transparent !important;
+  border-color: transparent !important;
+  color: var(--ink) !important;
+}
+html[data-ui-style="codex"] body .slash-option:is(:hover:not(:disabled), .active) {
+  background: var(--pocket-fill) !important;
+  border-color: var(--line-strong) !important;
+}
+html[data-ui-style="codex"] body :is(.button.primary, .send-button, .fast-control input:checked + span, .node-current-badge) {
+  background: var(--pocket-action) !important;
+  border-color: var(--pocket-action) !important;
+  color: #FFFFFF !important;
+  box-shadow: none !important;
+}
+html[data-ui-style="codex"] body :is(.button.primary, .send-button):hover:not(:disabled) {
+  background: var(--pocket-action-hover) !important;
+  border-color: var(--pocket-action-hover) !important;
+}
+html[data-ui-style="codex"] body :is(button, .button):disabled {
+  background: var(--pocket-fill) !important;
+  color: var(--muted) !important;
+  -webkit-text-fill-color: currentColor !important;
+  border-color: var(--line) !important;
+}
+html[data-ui-style="codex"] body :is(.inline-error, .slash-option-reason, .slash-error, .turn-note.error) { color: var(--pocket-error) !important; }
+
+html[data-ui-style="codex"] body .message-list { max-width: 762px; }
+html[data-ui-style="codex"] body .message:not(.user) .message-avatar { display: none; }
+html[data-ui-style="codex"] body .message.user .message-body {
+  background: var(--pocket-bubble) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 18px !important;
+}
+html[data-ui-style="codex"] body .message.user.pending-message .message-body {
+  border-style: dashed !important;
+  border-color: var(--focus) !important;
+}
+html[data-ui-style="codex"] body :is(.message-body a, .files-preview-markdown a, .starter > span, .slash-option-command) {
+  color: var(--pocket-link) !important;
+  text-decoration-color: currentColor;
+}
+html[data-ui-style="codex"] body :is(.message-body :not(pre) > code, .code-block figcaption, .slash-option-command, .activity, .turn-note,
+  .files-preview-markdown pre, .diff-file-head) { background: var(--pocket-fill) !important; color: var(--ink); border-color: var(--line) !important; }
+html[data-ui-style="codex"] body :is(.tool-item, .code-block, .code-block pre, .tool-item pre, .diff-file-block, .diff-note, .diff-loading) {
+  background: var(--paper) !important;
+  color: var(--ink) !important;
+  border-color: var(--line) !important;
+}
+html[data-ui-style="codex"] body .composer {
+  border-radius: 22px !important;
+  box-shadow: var(--pocket-shadow) !important;
+}
+html[data-ui-style="codex"] body .composer:focus-within { border-color: var(--line-strong) !important; }
+html[data-ui-style="codex"] body .files-preview-heading {
+  gap: 8px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: var(--pocket-fill);
+}
+
+@media (min-width: 681px) {
+  html[data-ui-style="codex"] body .app-shell { grid-template-columns: clamp(196px, 20vw, 254px) minmax(0, 1fr); }
+  html[data-ui-style="codex"] body .topbar { height: 56px; padding-inline: 16px; }
+  html[data-ui-style="codex"] body .messages { padding-inline: clamp(16px, 2.8vw, 40px); }
+  html[data-ui-style="codex"] body .bottom-area { padding-inline: max(16px, calc((100% - 790px) / 2)); }
+  html[data-ui-style="codex"] body .thread-button { min-height: 32px; padding-block: 4px; }
+  html[data-ui-style="codex"] body.files-side-open .files-dialog[open] { border-radius: 0 !important; box-shadow: none !important; }
+  html[data-ui-style="codex"] body.files-side-open .topbar { gap: 6px; padding-inline: 10px; }
+}
+@media (max-width: 680px) {
+  .appearance-controls select, .appearance-controls button { min-height: 44px; }
+  html[data-ui-style="codex"] body .sidebar {
+    padding: max(10px, env(safe-area-inset-top)) 10px max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+  }
+  html[data-ui-style="codex"] body .thread-button { min-height: 44px; }
+}
