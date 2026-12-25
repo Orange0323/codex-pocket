@@ -80,9 +80,7 @@ export function buildBackendLaunch(argv, env = process.env) {
     ];
     for (const [flag, scope, a1, a2] of pluginSpecs) {
       if (!hasArgPair(restored, flag, scope)) {
-        const insertAt = restored.findIndex((a, idx) => idx > appIdx && (a === '--listen' || a === '--analytics-default-enabled'));
-        const at = insertAt === -1 ? appIdx + 1 : insertAt;
-        restored.splice(at, 0, flag, scope, a1, a2);
+        restored.push(flag, scope, a1, a2);
       }
     }
   }
