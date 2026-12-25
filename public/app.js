@@ -2218,6 +2218,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
       if (state.meta?.archived) { toast('已归档的 ChatGPT 对话请先取消归档再发送。', true); return; }
       if (text.startsWith('/') && parseSlashText(text)) { toast('聊天页直接输入问题即可，不需要斜杠命令。', true); return; }
       const draftKey = state.selectedId || 'draft:chat';
+      let threadIdFallback = state.selectedId;
       state.sending = true;
       updateComposer();
       try {
@@ -2230,6 +2231,7 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
           }
         }
         const threadId = state.selectedId;
+        threadIdFallback = threadId;
         const clientMessageId = crypto.randomUUID();
         const pendingText = [text || '请查看附加文件。', attachments.length ? '附件：' + attachments.map((f) => f.name).join('、') : ''].filter(Boolean).join('\n');
         const pending = { id: `optimistic-${clientMessageId}`, threadId, steering: false, text: pendingText, knownTurnIds: (state.thread?.turns || []).map((t) => t.id) };
@@ -2264,12 +2266,13 @@ const { renderReply } = await import('/markdown.bundle.js?v=workspace-links-2026
         state.activeTurnId = result.turn?.status === 'inProgress' ? result.turn.id : null;
         updateTitle(); renderThreads(); renderMessages(true); updateComposer();
       } catch (error) {
+        state.optimistic = state.optimistic.filter((p) => p !== pending && p.threadId !== threadIdFallback);
+        state.activeTurnId = null;
         if (error.uncertain) toast('网络等待超时，请检查对话是否已开始回复（不会自动重发）。', true);
         else {
           toast(errorMessage(error), true);
-          if (!$('message-input').value) { $('message-input').value = text; state.attachments.set(state.selectedId, attachments); resizeInput(); renderAttachments(); }
+          if (!$('message-input').value) { $('message-input').value = text; if (state.selectedId) { state.drafts.set(state.selectedId, text); state.attachments.set(state.selectedId, attachments); } resizeInput(); renderAttachments(); }
         }
-        state.optimistic = state.optimistic.filter((p) => p.threadId !== state.selectedId);
       } finally { state.sending = false; renderMessages(); updateComposer(); }
       return;
     }
