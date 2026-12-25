@@ -1,9 +1,9 @@
-# Codex Pocket（共享后端增强版 / Orange0323 Fork）
+# Codex Pocket（共享后端增强版）
 
 面向 **OpenAI Codex** 的自托管 Web 工作台，支持通过公网隧道将家庭 / 办公主机上的 Codex 能力安全开放到任意设备的浏览器，并实现 **Codex Desktop、移动端 ChatGPT（Remote Control）与浏览器 Web 端对同一会话的并发访问与状态同步**。
 
 > **项目来源与许可说明**
-> - 本仓库基于 [chenhongbo311/codex-pocket](https://github.com/chenhongbo311/codex-pocket) 二次开发，上游仓库版权归原作者所有。
+> - 本仓库基于 [chenhongbo311/codex-pocket](https://github.com/chenhongbo311/codex-pocket) 二次开发（独立公开仓库，非 GitHub Fork 挂载状态），上游仓库版权归原作者所有。
 > - 桌面端透明桥接的设计参考了 [WGooold/Orbis](https://github.com/WGooold/Orbis)（MIT License）`codex-desktop-bridge` 的 stdio ↔ WebSocket 转发模型；本仓库中的桥接器与原生启动器为独立实现。
 > - 本仓库以 [MIT License](./LICENSE) 开源。
 

@@ -2179,3 +2179,40 @@ test('an RPC question takes priority over an agent message for the same item', a
   assert.equal(f.backend.answers.at(-1).id, 424);
   assert.ok(!f.backend.calls.some(c => c.method === 'turn/steer' || c.method === 'turn/start'));
 });
+
+test('history refresh replaces a stale Pocket title with the latest Codex thread name', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
+  f.backend.threads.get('desktop-1').name = 'Renamed desktop task';
+  f.backend.threads.get('desktop-1').updatedAt = 1002;
+  const synced = await client.rpc('history/sync');
+  assert.equal(synced.threads.find(thread => thread.id === 'desktop-1').title, 'Renamed desktop task');
+  assert.equal((await client.rpc('thread/open', { threadId: 'desktop-1' })).meta.title, 'Renamed desktop task');
+});
+
+test('thread name notifications update Pocket metadata and persisted titles', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const changed = client.event('threads/changed');
+  f.backend.emit('notification', { method: 'thread/name/updated', params: { threadId: thread.id, threadName: 'Generated title' } });
+  assert.equal((await changed).threads.find(item => item.id === thread.id).title, 'Generated title');
+  assert.equal((await client.rpc('thread/open', { threadId: thread.id })).meta.title, 'Generated title');
+  const saved = JSON.parse(await readFile(path.join(f.root, '.data', 'threads.json'), 'utf8'));
+  assert.equal(saved.find(item => item.id === thread.id).title, 'Generated title');
+});
+
+test('thread/open and history metadata prefer live Codex thread name over stale threads.json title', async t => {
+  const f = await fixture(t, { historyEnabled: true }); const client = await f.connect();
+  await client.rpc('history/sync');
+  await client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume', confirmDesktopIdle: true });
+  await client.rpc('thread/rename', { threadId: 'desktop-1', name: 'Old cached title' });
+  // Simulate external rename on Desktop without thread/name/updated reaching an older session cache
+  f.backend.threads.get('desktop-1').name = 'External new title';
+  f.backend.threads.get('desktop-1').updatedAt = 1005;
+  const opened = await client.rpc('thread/open', { threadId: 'desktop-1' });
+  assert.equal(opened.meta.title, 'External new title');
+  f.backend.threads.get('desktop-1').name = 'Renamed via notify';
+  f.backend.emit('notification', { method: 'thread/name/updated', params: { threadId: 'desktop-1', threadName: 'Renamed via notify' } });
+  const boot = await client.rpc('bootstrap');
+  assert.equal(boot.threads.find(x => x.id === 'desktop-1').title, 'Renamed via notify');
+});
