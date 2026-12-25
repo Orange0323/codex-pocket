@@ -2935,7 +2935,7 @@ html[data-ui-style="claude"] body .appearance-controls button {
 html[data-theme="dark"] .section-menu button.danger { color: #FFACA5 !important; }
 .thread-section-body { padding: 2px 0 0 6px; margin-left: 3px; border-left: 1px solid var(--line); }
 .thread-section-body .thread-row { padding-left: 2px; }
-.thread-action.thread-section { font-size: 13px; line-height: 1; padding: 0 5px; }
+.thread-action.thread-section-move { font-size: 13px; line-height: 1; padding: 0 5px; }
 .section-empty { margin: 4px 8px 8px 12px; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .section-dialog { width: min(420px, calc(100vw - 32px)); }
 .section-dialog input[type="text"] {
@@ -3013,7 +3013,7 @@ html[data-ui-style="claude"][data-theme="dark"] body .section-dialog input[type=
   .thread-section-toggle { min-height: 38px; font-size: 13px; }
   .section-action { width: 34px; height: 34px; font-size: 15px; }
   .section-menu button { min-height: 42px; font-size: 13px; }
-  .thread-action.thread-section { min-width: 28px; font-size: 14px; }
+  .thread-action.thread-section-move { min-width: 28px; font-size: 14px; }
 }
 
 /* Brand and loading surfaces: match the restrained Codex Desktop wordmark instead of a square badge. */

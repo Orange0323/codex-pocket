@@ -980,8 +980,8 @@ try {
   await until(() => evaluate(`!document.getElementById('section-dialog').open && Array.from(document.querySelectorAll('.thread-section')).some(s=>s.textContent.includes('B-API管理'))`));
 
   const targetRow = `Array.from(document.querySelectorAll('.thread-row')).find(r=>r.textContent.includes('第二个会话'))`;
-  await until(() => evaluate(`Boolean((${targetRow})?.querySelector('.thread-action.thread-section'))`));
-  await evaluate(`(${targetRow}).querySelector('.thread-action.thread-section').click()`);
+  await until(() => evaluate(`Boolean((${targetRow})?.querySelector('.thread-action.thread-section-move'))`));
+  await evaluate(`(${targetRow}).querySelector('.thread-action.thread-section-move').click()`);
   await until(() => evaluate(`document.getElementById('section-picker-dialog').open`));
   await evaluate(`(()=>{const radio=Array.from(document.querySelectorAll('#section-picker-list input[name="section-target"]')).find(i=>i.nextElementSibling?.textContent==='B-API管理');radio.checked=true;radio.dispatchEvent(new Event('change',{bubbles:true}));})()`);
   await assertReadable('section picker dialog');
@@ -1017,7 +1017,7 @@ try {
   await until(() => evaluate(`document.documentElement.dataset.theme === 'light'`));
 
   // Picker "new section" flow creates a section and immediately moves the selected thread into it.
-  await evaluate(`(${targetRow}).querySelector('.thread-action.thread-section').click()`);
+  await evaluate(`(${targetRow}).querySelector('.thread-action.thread-section-move').click()`);
   await until(() => evaluate(`document.getElementById('section-picker-dialog').open`));
   await click('#section-picker-create');
   await until(() => evaluate(`!document.getElementById('section-picker-dialog').open && document.getElementById('section-dialog').open`));

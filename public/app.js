@@ -1233,7 +1233,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         toggleThreadOwnership(thread);
       });
       ownership.hidden = state.sharedBackend;
-      const sectionButton = el('button', 'thread-action thread-section', '▤');
+      const sectionButton = el('button', 'thread-action thread-section-move', '▤');
       sectionButton.type = 'button';
       sectionButton.disabled = state.autoContinuing || state.ownershipBusy || !state.sectionsSupported;
       sectionButton.hidden = !state.sectionsSupported;
