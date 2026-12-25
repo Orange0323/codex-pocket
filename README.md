@@ -64,6 +64,7 @@ Codex Desktop GUI                    移动端 ChatGPT / Codex
 - **多终端共享同一会话**：浏览器端直接打开桌面端会话继续对话，无需接管确认、不创建分支（Fork）、不触发 `unsubscribe` 踢出桌面端；模型与推理强度双向实时同步。
 - **公网远程访问（自带完整部署指南）**：支持 Cloudflare Tunnel 将本机服务安全映射到公网，支持免费域名 DPDNS + Cloudflare Access 的零成本方案，也支持自有域名或 VPS 自建方案（见下文「公网远程访问方案推荐」）。
 - **内联文件与代码预览**：会话回复中的工作区路径、显式 Markdown 链接（含 Windows 盘符、反斜杠及 `:行号` 后缀）可直接打开只读内联预览；支持文本、Markdown、代码、图片和 PDF，Markdown 内相对链接可连续跳转。
+- **文件 Diff 预览与按需代码高亮**：自动把 `fileChange.changes` 和 `turn/diff/updated` 渲染成 GitHub 风格行内 Diff（支持新增/删除/修改、文件重命名、浅/深色高对比主题），对话代码块与代码文件预览支持 18 种常用语言的 `highlight.js` 语法高亮；两者均按需懒加载、纯 CSS class 配色（无内联样式），兼容严格 CSP。
 - **斜杠命令与技能面板（`/`）**：输入 `/` 弹出命令与技能候选菜单（支持键盘导航与过滤）。`/compact` 直接调用 app-server 原生协议 `thread/compact/start`（不作为普通文本发给模型，不会误消耗大上下文 token），严格限制空闲且输入框无附加文本时使用；技能通过 `skills/list` 读取并在服务端解析真实路径后传递结构化 `SkillUserInput`。
 - **交互体验对齐主流客户端**：支持运行中发送引导消息（Steer）、双击 `Esc` 停止当前任务、内联对话重命名、归档 / 取消归档、问题卡片（Questions）交互、Claude 风格浅色 / 深色高对比度主题、按会话持久化模型选择、5 小时与本周双额度窗口及重置时间显示。
 - **ChatGPT 网页会话桥接（可选）**：「聊天」页可通过本地远程 Chromium 的 CDP 桥接读取和回复 `chatgpt.com` 真实网页会话，与 Codex 编码会话列表相互隔离。
@@ -150,6 +151,7 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 | 文件、只读预览和生成图片 | `lib/files.mjs`、`lib/file-preview.mjs`、`lib/generated-images.mjs` |
 | 前端交互、布局、移动端样式 | `public/app.js`、`public/index.html`、`public/styles.css` |
 | Markdown 渲染 | `public/markdown.js`，修改后重建并提交 `public/markdown.bundle.js` |
+| 文件 Diff 与语法高亮 | `public/diff.js`、`public/highlight.js`，修改后运行 `npm.cmd run build:markdown` 并提交三个 bundle 与 `diff2html.min.css` |
 | 可选的节点控制 | `lib/clash.mjs` 和 `scripts/clash-pocket-extension.js` |
 
 建议在单独的分支开发。常规修改可以先离线跑语法检查和单元测试，无需登录或发送模型请求。

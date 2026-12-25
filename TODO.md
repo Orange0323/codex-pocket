@@ -6,11 +6,11 @@
 ## 第一梯队：安全前置项与高频阅读体验
 
 - [ ] **修复 Cloudflare Tunnel 下的登录限流 IP 识别**：当前登录限流使用 `req.socket.remoteAddress`，经本机 `cloudflared` 转发时恒为 `127.0.0.1`，单人多次输错密码可能触发全员 429。仅在确认对端是本机可信回环隧道进程时读取 `CF-Connecting-IP`（并校验格式）作为限流键，直连本地时保持原逻辑。
-- [ ] **接入 `diff2html` 渲染文件变更（Diff 预览）**：
-  - 消费 `fileChange.changes` 与 `turn/diff/updated`（当前 `fileChange` 仅显示 `JSON.stringify` 原文）；
-  - 为裸 `@@` hunk 补齐 `--- a/<path>` / `+++ b/<path>` 文件头（新增文件按行补 `+`）；
-  - 关闭 `highlightCode` 以避免额外体积，CSS 接入浅/深色高对比变量；移动端强制 `line-by-line`，限制单文件渲染行数；注册进静态资源白名单并跑 XSS/对比度测试。
-- [ ] **按需接入 `highlight.js` 代码块语法高亮**：仅用 `highlight.js/lib/core` + 12–16 种常用语言（禁止全量 319 KB gzip 导入），输出纯 `<span class>` 保持 `style-src 'self'` 兼容；未知语言回退纯转义；限制单代码块最大长度防 ReDoS；修改 `public/markdown.js` 后运行 `npm.cmd run build:markdown` 并更新测试。
+- [x] **接入 `diff2html` 渲染文件变更（Diff 预览）**（已完成，见 `public/diff.js`）：
+  - 同时消费 `fileChange.changes`、`item/fileChange/patchUpdated` 与 `turn/diff/updated` 聚合 diff；
+  - 为裸 `@@` hunk 补齐 `--- a/<path>` / `+++ b/<path>` 文件头，`add`/`delete` 原文按行补 `+`/`-` 并生成 `/dev/null` 头；
+  - 懒加载 `diff.bundle.js`（约 67.8 KB 原始体积）与 `diff2html.min.css`，关闭内置 `highlightCode`；CSS 适配浅/深色高对比主题；统一 `line-by-line` 并限制单文件 1,200 行、单回合 40 文件；静态资源白名单与 XSS/对比度测试均已通过。
+- [x] **按需接入 `highlight.js` 代码块语法高亮**（已完成，见 `public/highlight.js`）：仅打包 `highlight.js/lib/core` + 18 种常用语言（`highlight.bundle.js` 约 100.5 KB 原始体积，按需懒加载）；输出纯 `<span class>` 兼容 `style-src 'self'`；未知语言或超过 100,000 字符的代码块安全回退纯文本转义；`npm.cmd run build:markdown` 一并构建并提交 bundle。
 
 ## 第二梯队：不受信任设备临时访问闭环
 

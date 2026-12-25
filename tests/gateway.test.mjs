@@ -452,6 +452,10 @@ test('static asset allowlist never exposes private data or configuration', async
     assert.equal(response.status, 404, route);
     assert.doesNotMatch(await response.text(), /PRIVATE_.*CANARY/);
   }
+  await writeFile(path.join(f.root, 'public', 'diff.bundle.js'), 'export const ok = 1;');
+  await writeFile(path.join(f.root, 'public', 'diff2html.min.css'), '.d2h-wrapper{}');
+  assert.equal((await fetch(f.origin + '/diff.bundle.js')).status, 200);
+  assert.match((await fetch(f.origin + '/diff2html.min.css')).headers.get('content-type') || '', /text\/css/);
 });
 
 test('bootstrap strips account secrets and arbitrary RPCs or unowned threads are rejected', async t => {

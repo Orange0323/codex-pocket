@@ -674,6 +674,35 @@ try {
   backend.emit('notification', { method: 'turn/completed', params: { threadId: backend.thread.id, turn: { ...activeTurn, status: 'interrupted', items: [] } } });
   await until(() => evaluate(`document.getElementById('stop-button').hidden`));
   console.log(JSON.stringify({ phase: 'steer-and-double-escape', mobile, steered: true, stopped: true }));
+  const diffTurnId = 'browser-diff-turn';
+  const diffItem = { id: 'browser-diff-item', type: 'fileChange', status: 'completed', changes: [
+    { path: `${process.cwd().replaceAll('/', '\\')}\\src\\demo.js`, kind: { type: 'update', move_path: null }, diff: '@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 2; // <script>alert(1)</script>\n' },
+    { path: `${process.cwd().replaceAll('/', '\\')}\\docs\\new.md`, kind: { type: 'add' }, diff: '# 新增标题\n\n正文内容\n' },
+  ] };
+  backend.emit('notification', { method: 'turn/started', params: { threadId: backend.thread.id, turn: { id: diffTurnId, status: 'inProgress', items: [] } } });
+  backend.emit('notification', { method: 'item/completed', params: { threadId: backend.thread.id, turnId: diffTurnId, item: diffItem } });
+  backend.emit('notification', { method: 'turn/diff/updated', params: { threadId: backend.thread.id, turnId: diffTurnId, diff: [
+    'diff --git a/src/demo.js b/src/demo.js', '--- a/src/demo.js', '+++ b/src/demo.js', '@@ -1 +1 @@', '-const a = 1;', '+const a = 2;', '',
+  ].join('\n') } });
+  backend.emit('notification', { method: 'turn/completed', params: { threadId: backend.thread.id, turn: { id: diffTurnId, status: 'completed', items: [diffItem] } } });
+  await until(() => evaluate(`Array.from(document.querySelectorAll('#message-list .tool-item summary')).some(s=>s.textContent.includes('文件更改 · 2 个文件'))`));
+  await evaluate(`Array.from(document.querySelectorAll('#message-list .tool-item')).find(d=>d.querySelector('summary').textContent.includes('文件更改 · 2 个文件')).open=true`);
+  await until(() => evaluate(`(()=>{const d=Array.from(document.querySelectorAll('#message-list .tool-item')).find(d=>d.querySelector('summary').textContent.includes('文件更改 · 2 个文件'));return d.querySelectorAll('.d2h-diff-table').length>=1;})()`));
+  const diffCheck = await evaluate(`(()=>{const d=Array.from(document.querySelectorAll('#message-list .tool-item')).find(d=>d.querySelector('summary').textContent.includes('文件更改 · 2 个文件'));return {hasDel:d.querySelectorAll('.d2h-del').length,hasIns:d.querySelectorAll('.d2h-ins').length,files:d.querySelectorAll('.diff-file-block').length,rawScript:d.innerHTML.includes('<script>'),inlineStyle:d.innerHTML.includes('style='),turnDiffShown:Array.from(document.querySelectorAll('#message-list .turn-diff-item summary')).some(s=>s.textContent.includes('本回合文件变更'))};})()`);
+  assert.ok(diffCheck.files >= 2, JSON.stringify(diffCheck));
+  assert.ok(diffCheck.hasDel > 0 && diffCheck.hasIns > 0, JSON.stringify(diffCheck));
+  assert.equal(diffCheck.rawScript, false);
+  assert.equal(diffCheck.inlineStyle, false);
+  assert.equal(diffCheck.turnDiffShown, true);
+
+  backend.emit('notification', { method: 'item/completed', params: { threadId: backend.thread.id, turnId: diffTurnId, item: { id: 'browser-hl-msg', type: 'agentMessage', text: '```js\nconst answer = 42;\n// comment\n```\n' } } });
+  await until(() => evaluate(`Array.from(document.querySelectorAll('#message-list pre > code[data-lang="js"]')).some(c=>c.dataset.highlighted==='true'&&c.querySelector('.hljs-keyword'))`));
+  const hlCheck = await evaluate(`(()=>{const c=Array.from(document.querySelectorAll('#message-list pre > code[data-lang="js"]')).find(c=>c.dataset.highlighted==='true'&&c.textContent.includes('const answer = 42;'));const kw=c.querySelector('.hljs-keyword');return {hasKw:!!kw,kwColor:kw?getComputedStyle(kw).color:null,inlineStyle:c.innerHTML.includes('style=')};})()`);
+  assert.equal(hlCheck.hasKw, true);
+  assert.ok(hlCheck.kwColor && hlCheck.kwColor !== 'rgb(26, 26, 26)', JSON.stringify(hlCheck));
+  assert.equal(hlCheck.inlineStyle, false);
+  await assertReadable('diff and code highlight');
+  console.log(JSON.stringify({ phase: 'diff-and-code-highlight', mobile, files: diffCheck.files, highlighted: true, inlineStyle: false }));
   await until(() => evaluate(`!document.getElementById('thread-lock-toggle').hidden && !document.getElementById('thread-lock-toggle').disabled`));
   await click('#thread-lock-toggle');
   await until(() => backend.calls.some(call => call.method === 'thread/unsubscribe' && call.params.threadId === backend.thread.id));

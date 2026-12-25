@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { renderReply } from '../public/markdown.bundle.js';
+import { buildAggregatedDiffSections, buildFileDiffSections, changeToUnifiedDiff } from '../public/diff.js';
+import { highlightCode } from '../public/highlight.js';
 
 test('Chinese emphasis, inline code, lists and tables render in the browser bundle', () => {
   const html = renderReply('已配置**「自动优选」**功能。\n\n- **低延迟**\n- 使用 `xhigh`\n\n| 甲 | 乙 |\n| --- | ---: |\n| 1 | 2 |');
@@ -26,7 +28,69 @@ test('reply formatting keeps code, downloads and links safe under the workbench 
   assert.doesNotMatch(html, /download=""/);
   assert.doesNotMatch(html, /<img\b|<script\b|href="(?:javascript:|C:\/)/i);
   assert.match(html, /class="copy-button">复制<\/button>/);
-  assert.match(html, /<pre><code>&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(html, /<pre><code data-lang="html">&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(html, /data-lang="[^"]*\s[^"]*"/);
+});
+
+test('code blocks carry sanitized language labels and highlight.js stays inside safe spans', async () => {
+  const { renderReply: bundledRender } = await import('../public/markdown.js');
+  assert.doesNotMatch(bundledRender('```js\nalert(1)\n```'), /<script\b/);
+  const html = bundledRender('```js\nconst answer = 42; // note\n```');
+  assert.match(html, /data-lang="js"/);
+  const highlighted = highlightCode('const answer = 42; // note', 'js');
+  assert.match(highlighted, /hljs-keyword/);
+  assert.match(highlighted, /hljs-number/);
+  assert.doesNotMatch(highlighted, /<script|style=|onerror=/i);
+  const malicious = highlightCode('<img src=x onerror=alert(1)>', 'html');
+  assert.ok(!malicious.includes('<img'), 'tags inside code must be escaped');
+  assert.equal(highlightCode('x'.repeat(100_001), 'js'), null);
+  assert.equal(highlightCode('plain', 'not-a-real-language'), null);
+});
+
+test('Codex fileChange payloads normalize into real unified diffs for add, update, delete and XSS content', () => {
+  const root = 'D:\\Brain\\00_tools\\demo';
+  const added = changeToUnifiedDiff({ path: `${root}\\src\\hello.js`, kind: { type: 'add' }, diff: 'const x = 1;\nconsole.log(x);\n' }, root);
+  assert.match(added.patch, /^--- \/dev\/null\n\+\+\+ b\/src\/hello\.js/);
+  assert.equal(added.path, 'src/hello.js');
+
+  const updated = changeToUnifiedDiff({
+    path: `${root}\\src\\hello.js`,
+    kind: { type: 'update', move_path: null },
+    diff: '@@ -1 +1 @@\n-const x = 1;\n+const x = 2; // <script>alert(1)</script>\n',
+  }, root);
+  const sections = buildFileDiffSections([
+    { path: `${root}\\src\\hello.js`, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+new <img src=x onerror=alert(1)>\n' },
+    { path: `${root}\\src\\new.js`, kind: { type: 'add' }, diff: 'line1\nline2\n' },
+    { path: `${root}\\old.txt`, kind: { type: 'delete' }, diff: 'gone\n' },
+    { path: `${root}\\renamed-new.js`, kind: { type: 'update', move_path: `${root}\\renamed-old.js` }, diff: '@@ -1 +1 @@\n-a\n+b\n' },
+  ], { root });
+  assert.equal(sections.length, 4);
+  assert.ok(sections.every(s => s.html.includes('d2h-wrapper')));
+  assert.match(sections[0].html, /&lt;img src=x onerror=alert\(1\)&gt;|&lt;img/);
+  assert.ok(!sections.some(s => /<img\b|<script\b|style="/i.test(s.html)), 'diff HTML must not contain raw tags or inline styles');
+  assert.equal(sections[1].path, 'src/new.js');
+  assert.equal(sections[2].kind, 'delete');
+});
+
+test('turn-level aggregated diff renders into per-file sections', () => {
+  const diff = [
+    'diff --git a/a.js b/a.js',
+    '--- a/a.js',
+    '+++ b/a.js',
+    '@@ -1 +1 @@',
+    '-let a = 1;',
+    '+let a = 2;',
+    'diff --git a/b.js b/b.js',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/b.js',
+    '@@ -0,0 +1 @@',
+    '+export default 1;',
+    '',
+  ].join('\n');
+  const sections = buildAggregatedDiffSections(diff);
+  assert.equal(sections.length, 2);
+  assert.ok(sections.every(s => s.html.includes('d2h-diff-table')));
 });
 
 test('workspace paths in inline code become preview links while ordinary code stays code', () => {

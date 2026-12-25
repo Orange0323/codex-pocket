@@ -65,7 +65,8 @@ markdown.renderer.rules.image = (tokens, index, options, env, renderer) => {
 function codeBlock(tokens, index) {
   const token = tokens[index];
   const language = token.info.trim().split(/\s+/, 1)[0];
-  return `<figure class="code-block"><figcaption><span>${escapeHtml(language || '代码')}</span><button type="button" class="copy-button">复制</button></figcaption><pre><code>${escapeHtml(token.content)}</code></pre></figure>\n`;
+  const safeLang = /^[A-Za-z0-9+#._-]{1,24}$/.test(language) ? language.toLowerCase() : '';
+  return `<figure class="code-block"><figcaption><span>${escapeHtml(language || '代码')}</span><button type="button" class="copy-button">复制</button></figcaption><pre><code${safeLang ? ` data-lang="${safeLang}"` : ''}>${escapeHtml(token.content)}</code></pre></figure>\n`;
 }
 
 markdown.renderer.rules.fence = codeBlock;
@@ -83,4 +84,66 @@ for (const name of ['th_open', 'td_open']) {
 
 export function renderReply(text, workspace) {
   return markdown.render(String(text ?? ''), { workspace });
+}
+
+let highlightModulePromise = null;
+let highlightStylesPromise = null;
+
+function loadHighlightStyles() {
+  if (highlightStylesPromise) return highlightStylesPromise;
+  if (typeof document === 'undefined' || document.getElementById('diff2html-stylesheet')) {
+    highlightStylesPromise = Promise.resolve();
+    return highlightStylesPromise;
+  }
+  highlightStylesPromise = new Promise(resolve => {
+    const link = document.createElement('link');
+    link.id = 'diff2html-stylesheet';
+    link.rel = 'stylesheet';
+    link.href = '/diff2html.min.css?v=diff-hl-20261225-1';
+    link.addEventListener('load', () => resolve(), { once: true });
+    link.addEventListener('error', () => resolve(), { once: true });
+    document.head.append(link);
+  });
+  return highlightStylesPromise;
+}
+
+export function loadDiffRenderer() {
+  return loadHighlightStyles().then(() => import('/diff.bundle.js?v=diff-hl-20261225-1'));
+}
+
+export function highlightElementInPlace(codeElement) {
+  if (!codeElement || codeElement.dataset.highlighted === 'true') return Promise.resolve(false);
+  const lang = codeElement.dataset.lang || '';
+  if (!lang) return Promise.resolve(false);
+  const rawText = codeElement.textContent || '';
+  if (rawText.length > 100_000) return Promise.resolve(false);
+  if (!highlightModulePromise) {
+    highlightModulePromise = import('/highlight.bundle.js?v=diff-hl-20261225-1').catch(() => null);
+  }
+  return highlightModulePromise.then(mod => {
+    if (!mod || codeElement.dataset.highlighted === 'true' || codeElement.textContent !== rawText) return false;
+    const html = mod.highlightCode(rawText, lang);
+    if (!html) return false;
+    codeElement.innerHTML = html;
+    codeElement.dataset.highlighted = 'true';
+    return true;
+  });
+}
+
+export function enhanceCodeBlocks(root) {
+  if (typeof document === 'undefined' || !root?.querySelectorAll) return;
+  const blocks = [...root.querySelectorAll('pre > code[data-lang]:not([data-highlighted])')].slice(0, 30);
+  if (!blocks.length) return;
+  Promise.all(blocks.map(block => highlightElementInPlace(block))).catch(() => {});
+}
+
+export function highlightCodeText(text, filename = '') {
+  const value = String(text ?? '');
+  if (value.length > 100_000) return Promise.resolve(null);
+  const ext = (String(filename).split('.').pop() || '').toLowerCase();
+  if (!ext || ext === String(filename).toLowerCase()) return Promise.resolve(null);
+  if (!highlightModulePromise) {
+    highlightModulePromise = import('/highlight.bundle.js?v=diff-hl-20261225-1').catch(() => null);
+  }
+  return highlightModulePromise.then(mod => mod?.highlightCode(value, ext) || null).catch(() => null);
 }

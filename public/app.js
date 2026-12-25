@@ -7,7 +7,7 @@ try {
   }
 } catch {}
 
-const { renderReply, latestQuestions, replyText, readReply } = await import('/markdown.bundle.js?v=pocket-merge-20261225-1').catch(() => ({}));
+const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, loadDiffRenderer, highlightCodeText } = await import('/markdown.bundle.js?v=diff-hl-20261225-1').catch(() => ({}));
 (() => {
   const $ = (id) => document.getElementById(id);
   const mobileLayout = matchMedia('(max-width:680px)');
@@ -1897,6 +1897,17 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
       if (!item) { item = { id: params.itemId, type: 'commandExecution', aggregatedOutput: '' }; turn.items.push(item); }
       item.aggregatedOutput = (item.aggregatedOutput || '') + (params.delta || '');
       scheduleRender(params.turnId, params.itemId); return;
+    } else if (method === 'item/fileChange/patchUpdated') {
+      const turn = ensureTurn(params.turnId);
+      let item = turn.items.find((i) => i.id === params.itemId);
+      if (!item) { item = { id: params.itemId, type: 'fileChange', changes: params.changes || [] }; turn.items.push(item); }
+      if (Array.isArray(params.changes)) item.changes = params.changes;
+      scheduleRender(params.turnId, item.id); return;
+    } else if (method === 'turn/diff/updated') {
+      const turn = ensureTurn(params.turnId);
+      turn.aggregatedDiff = params.diff || '';
+      if (state.thread && (params.threadId === state.selectedId || !params.threadId)) scheduleRender();
+      return;
     } else if (method === 'turn/plan/updated') {
       const turn = ensureTurn(params.turnId);
       upsertItem(turn.id, { id: `plan-${turn.id}`, type: 'plan', text: (params.plan || []).map((p) => `${p.status === 'completed' ? '✓' : '·'} ${p.step}`).join('\n') });
@@ -1928,7 +1939,76 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
     for (const { key, item } of updates) itemNode(key, item);
     if (nearBottom) viewport.scrollTop = viewport.scrollHeight;
   }
-  const toolLabels = { commandExecution: '执行命令', fileChange: '文件更改', mcpToolCall: '工具调用', dynamicToolCall: '工具调用', webSearch: '搜索资料', imageView: '查看图片', imageGeneration: '生成图片', plan: '任务计划', reasoning: '思考过程', collabAgentToolCall: '协作任务', contextCompaction: '整理上下文' };
+  const toolLabels = { commandExecution: '执行命令', fileChange: '文件更改', turnDiff: '本回合文件变更', mcpToolCall: '工具调用', dynamicToolCall: '工具调用', webSearch: '搜索资料', imageView: '查看图片', imageGeneration: '生成图片', plan: '任务计划', reasoning: '思考过程', collabAgentToolCall: '协作任务', contextCompaction: '整理上下文' };
+  const diffKindLabels = { add: '新增', delete: '删除', update: '修改' };
+
+  function turnDiffNode(turnId, diffText) {
+    const key = `${turnId}:__turn_diff__`;
+    let node = state.nodes.get(key);
+    if (!node) {
+      node = el('details', 'tool-item turn-diff-item');
+      node.append(el('summary'));
+      node.addEventListener('toggle', () => {
+        if (node.open) renderDiffSections(node, null, node._diffText, true);
+        else { node.querySelector('.diff-sections')?.remove(); node._renderedDiff = ''; }
+      });
+      state.nodes.set(key, node);
+    }
+    node._diffText = diffText || '';
+    const summary = node.firstChild;
+    const label = '本回合文件变更';
+    if (summary.textContent !== label) summary.textContent = label;
+    if (node.open) renderDiffSections(node, null, node._diffText, true);
+    return node;
+  }
+
+  function renderDiffSections(node, changes, diffText, aggregated = false) {
+    const signature = aggregated ? `agg:${diffText || ''}` : `chg:${JSON.stringify(changes || [])}`;
+    if (node._renderedDiff === signature && node.querySelector('.diff-sections')) return;
+    const container = el('div', 'diff-sections');
+    node._renderedDiff = signature;
+    node.querySelectorAll('pre, .diff-sections').forEach(old => old.remove());
+    container.append(el('p', 'diff-loading', '正在加载 Diff 视图…'));
+    node.append(container);
+    const root = state.workspaces.find(w => w.id === state.meta?.workspaceId)?.path || '';
+    const loader = loadDiffRenderer;
+    if (typeof loader !== 'function') {
+      container.replaceChildren(el('pre', '', aggregated ? (diffText || '') : JSON.stringify(changes || [], null, 2)));
+      return;
+    }
+    loader().then(mod => {
+      if (!container.isConnected || node._renderedDiff !== signature) return;
+      const sections = aggregated
+        ? (mod.buildAggregatedDiffSections?.(diffText) || [])
+        : (mod.buildFileDiffSections?.(changes, { root, fileName: '' }) || []);
+      container.replaceChildren();
+      if (!sections.length) {
+        container.append(el('pre', '', aggregated ? (diffText || '（空变更）') : JSON.stringify(changes || [], null, 2)));
+        return;
+      }
+      for (const section of sections) {
+        const block = el('section', 'diff-file-block');
+        const head = el('div', 'diff-file-head');
+        head.append(el('span', 'diff-file-path', section.path));
+        head.append(el('span', `diff-kind diff-kind-${section.kind}`, diffKindLabels[section.kind] || section.kind));
+        block.append(head);
+        if (section.skipped) {
+          block.append(el('p', 'diff-note', section.reason || 'Diff 过大，请在工作区文件预览中查看。'));
+        } else if (section.html) {
+          const body = el('div', 'diff-html d2h-wrapper');
+          body.innerHTML = section.html;
+          body.querySelectorAll('.d2h-file-header, .d2h-file-collapse').forEach(elm => elm.remove());
+          block.append(body);
+        } else {
+          block.append(el('pre', 'diff-fallback', section.raw || ''));
+        }
+        if (section.truncated) block.append(el('p', 'diff-note', '变更过长，仅显示前 1,200 行；完整内容请在文件预览中查看。'));
+        container.append(block);
+      }
+    }).catch(() => {
+      if (container.isConnected) container.replaceChildren(el('pre', 'diff-fallback', aggregated ? (diffText || '') : JSON.stringify(changes || [], null, 2)));
+    });
+  }
   function generatedImageNode(key, image) {
     const cached = state.nodes.get(key);
     if (cached) return cached;
@@ -1993,6 +2073,7 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
         else if (renderReply) {
           const workspace = state.workspaces.find(w => w.id === state.meta?.workspaceId);
           body.innerHTML = renderReply(text, workspace);
+          enhanceCodeBlocks?.(body);
         } else body.replaceChildren(el('div', 'markdown-plain', text));
         node._text = text;
       }
@@ -2001,13 +2082,16 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
         node = el('details', 'tool-item'); node.append(el('summary'));
         node.addEventListener('toggle', () => {
           if (node.open) renderToolContent(node);
-          else { node.querySelector('pre')?.remove(); delete node._text; }
+          else { node.querySelector('pre')?.remove(); node.querySelector('.diff-sections')?.remove(); node._renderedDiff = ''; delete node._text; }
         });
         state.nodes.set(key, node);
       }
       node._item = item;
       const status = { inProgress: '进行中', in_progress: '进行中', completed: '已完成', failed: '未完成', declined: '已拒绝' }[item.status];
-      const summary = `${toolLabels[item.type] || '任务记录'}${status ? ` · ${status}` : ''}`;
+      let summary = `${toolLabels[item.type] || '任务记录'}${status ? ` · ${status}` : ''}`;
+      if (item.type === 'fileChange' && Array.isArray(item.changes) && item.changes.length) {
+        summary = `文件更改 · ${item.changes.length} 个文件${status ? ` · ${status}` : ''}`;
+      }
       if (node.firstChild.textContent !== summary) node.firstChild.textContent = summary;
       if (node.open) renderToolContent(node);
     }
@@ -2016,6 +2100,10 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
   function renderToolContent(node) {
     const item = node._item;
     if (!item) return;
+    if (item.type === 'fileChange') {
+      renderDiffSections(node, item.changes);
+      if (node.querySelector('.diff-sections')) return;
+    }
     let content;
     if (item.type === 'commandExecution') content = [item.command, item.aggregatedOutput].filter(Boolean).join('\n\n');
     else if (item.type === 'reasoning') content = [...(item.summary || []), ...(item.content || [])].map(part => typeof part === 'string' ? part : part.text || '').join('\n');
@@ -2056,6 +2144,9 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
       for (const item of turn.items || []) {
         if (item.type === 'imageGeneration' && item.image) displayedImages.add(item.image.name.toLowerCase());
         children.push(itemNode(`${turn.id}:${item.id}`, item)); count++;
+      }
+      if (typeof turn.aggregatedDiff === 'string' && turn.aggregatedDiff.trim()) {
+        children.push(turnDiffNode(turn.id, turn.aggregatedDiff)); count++;
       }
       if (turn.status === 'failed' || turn.status === 'interrupted') {
         children.push(el('p', `turn-note${turn.status === 'failed' ? ' error' : ''}`, turn.status === 'failed' ? `本次任务未完成：${turn.error?.message || '请检查网络或账户状态。'}` : '已停止本次任务。'));
@@ -2724,9 +2815,17 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
       const container = el('div', 'files-preview-markdown');
       const workspace = state.workspaces.find(w => w.id === state.meta?.workspaceId);
       container.innerHTML = renderReply(text, { ...workspace, previewPath: state.previewFile?.path || '' });
+      enhanceCodeBlocks?.(container);
       return container;
     }
-    return el('pre', 'files-preview-text', text);
+    const pre = el('pre', 'files-preview-text', text);
+    const ext = String(name).split('.').pop().toLowerCase();
+    if (ext !== name.toLowerCase() && text.length <= 100_000 && typeof highlightCodeText === 'function') {
+      highlightCodeText(text, name).then(html => {
+        if (html && pre.isConnected && pre.textContent === text) pre.innerHTML = html;
+      }).catch(() => {});
+    }
+    return pre;
   }
   function closePreview() {
     state.previewSequence++;

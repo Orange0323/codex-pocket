@@ -298,7 +298,7 @@ gzip 体积为用 Pocket 自带 esbuild 对浏览器 ESM 实际打包压缩测�
 
 ### 8.3 建议落地顺序
 
-1. **第一梯队（安全与高频体验，零重型依赖）**：修复 Tunnel 下登录限流 IP 识别 → 接入 `diff2html` 行内 diff 预览 → 按需接入 `highlight.js` 代码高亮。
+1. **第一梯队（安全与高频体验，零重型依赖）**：修复 Tunnel 下登录限流 IP 识别（待实施，见 `TODO.md`）；接入 `diff2html` 行内 diff 预览与按需 `highlight.js` 代码高亮（**两项均已合入并上线**，见下文实施记录）。
 2. **第二梯队（临时访问体验闭环）**：`uqr` 一次性二维码/链接 + 8 小时/1 天短时效会话 + 会话设备管理页，让“公司电脑临时用一下”真正做到用完自动失效。
 3. **第三梯队（健壮性与提醒）**：非共享模式下的只读降级保护、`generate-json-schema` + ajv 协议契约测试；在实测验证桌面与 iOS 主屏 PWA 到达率后再决定是否开启 `web-push`。
 
@@ -314,7 +314,16 @@ gzip 体积为用 Pocket 自带 esbuild 对浏览器 ESM 实际打包压缩测�
 2. **Remodex 在 Windows 下 `\\.\pipe\codex-ipc` 的实际表现**：其源码含 Windows 命名管道分支，但官方服务脚本与文档以 macOS 为主；本次未在 Pocket 环境中实跑 Remodex。
 3. **Desktop IPC 非公开契约的稳定性**：`codex-mobile-bridge` 源码专门校验 IPC stream 版本（v11/v13），说明该内部协议会随 Desktop 版本变动。相比之下 Pocket 的透明桥转发的是公开 `app-server` JSON-RPC 协议，但 `CODEX_CLI_PATH` 的补全参数仍需在 Desktop 大版本升级后例行回归。
 4. **官方 `turn/start` 在活跃回合下的行为版本差异**：`openai/codex` HEAD 源码中 `turn/start` 内部调用 `start_or_steer_turn`，但不同已发布 CLI 版本行为可能不同。Pocket 网关显式判断 `activeTurns` 并调用 `turn/steer` 而不依赖该隐式行为，正是为了兼容旧版本。
-5. **`diff2html`、`highlight.js`、`uqr` 的实际集成效果**：体积与 CSP 兼容性已在临时目录打包与转义实测中验证，但尚未合入 Pocket 主界面；合入时仍需跑完整的桌面/移动端浏览器回归。
+5. **`uqr` 的实际集成效果**：一次性二维码/临时票据链接的体积与 CSP 兼容性已在临时目录打包验证，但尚未合入 Pocket 主界面。
+
+### 版本实施注记（R35，2026-12-25）
+
+本文第 8 节建议的 `diff2html` 行内 diff 预览与 `highlight.js` 按需语法高亮已完成工程化落地并通过完整回归：
+
+- **协议与数据归一化（`public/diff.js`）**：同时支持单条 `fileChange.changes`、`item/fileChange/patchUpdated` 流式补丁更新，以及整回合聚合的 `turn/diff/updated`。实测协议中 `add`/`delete` 的 `diff` 为纯文件原文而非 unified diff，代码按行补 `+`/`-` 前缀并生成 `/dev/null` 头；`update` 的裸 `@@` hunk 自动补 `--- a/...` 与 `+++ b/...`（含 `move_path` 重命名）；无法归一化为合法 diff 的内容回退纯文本展示。单文件限 1,200 行、单补丁 512 KB、单次最多 40 个文件，防止大补丁卡死移动端。
+- **渲染与按需加载（`public/markdown.js`）**：`diff2html.min.css` 与 `diff.bundle.js`（约 67.8 KB）仅在用户展开「文件更改」或收到聚合 diff 时动态加载；关闭 `diff2html` 内置的 `highlightCode` 与 `style` 内联样式，配色全部由浅/深色纯 class 样式表提供。代码块语言标签经 `^[A-Za-z0-9+#._-]{1,24}$` 白名单过滤后写入 `data-lang`。
+- **按需语法高亮（`public/highlight.js`）**：使用 `highlight.js/lib/core` 注册 18 种常用语言（JS/TS/Python/Bash/PowerShell/JSON/CSS/XML/Markdown/Diff/SQL/Rust/C/C++/C#/Go/Java/YAML）与常用别名，打包为独立的 `highlight.bundle.js`（约 100.5 KB 原始大小）按需加载；单块超过 100,000 字符或未知语言直接回退纯转义文本。
+- **安全与验证结果**：`diff2html` 输出与 `highlight.js` 输出均不含内联 `style`、`<script>` 或事件属性；`npm.cmd test`（173/173）、`npm.cmd run check`、`git diff --check` 及桌面/移动端隔离浏览器交互回归（`scripts/check-browser-interactions.mjs` 新增 `diff-and-code-highlight` 阶段，检查实际渲染出的 `.d2h-diff-table`、代码块 `.hljs-*` 高亮 span 和无内联样式）全部通过。
 
 ---
 
