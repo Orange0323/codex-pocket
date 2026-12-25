@@ -260,6 +260,20 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
       } else if (message.method === 'threads/changed') {
         state.threads = message.params?.threads || [];
         state.meta = state.threads.find(t => t.id === state.selectedId) || state.meta;
+        if (state.sharedBackend && state.selectedId && state.thread?.id === state.selectedId) {
+          const authActive = state.meta && 'activeTurnId' in state.meta ? state.meta.activeTurnId : undefined;
+          if (authActive !== undefined && authActive !== state.activeTurnId) {
+            const localHasPendingSend = state.sending && state.activeTurnId;
+            if (!(authActive === null && localHasPendingSend)) {
+              state.activeTurnId = authActive;
+              if (authActive && !state.thread.turns.some(t => t.id === authActive)) {
+                openThread(state.selectedId, { reconnect: true });
+                return;
+              }
+              updateComposer(); scheduleRender();
+            }
+          }
+        }
         if (state.meta?.model && state.meta.id === state.selectedId) {
           const currentModel = $('model-select').value;
           const currentEffort = $('effort-select').value || '';
@@ -1627,6 +1641,9 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
       }
       state.slashItems = []; state.slashActiveId = ''; state.slashDismissedValue = null;
       state.activeTurnId = state.needsHandoff ? null : [...(state.thread.turns || [])].reverse().find((turn) => turn.status === 'inProgress')?.id || null;
+      if (state.sharedBackend && !state.needsHandoff) {
+        state.activeTurnId = result.activeTurnId || result.meta?.activeTurnId || null;
+      }
       if (result.compacting === true) state.compacting.add(threadId);
       else state.compacting.delete(threadId);
       for (const [id, request] of state.requests) if (request.params?.threadId === threadId) state.requests.delete(id);
@@ -2450,7 +2467,7 @@ const { renderReply, latestQuestions, replyText, readReply } = await import('/ma
     state.attachments.delete(threadId); renderAttachments();
     try {
       const result = await rpc(steering ? 'turn/steer' : 'turn/send', params, 90000);
-      if (steering) {
+      if (steering && !result.turn) {
         pending.accepted = true;
         if (state.selectedId === threadId) renderMessages();
       } else if (state.selectedId === threadId && result.turn?.id) {

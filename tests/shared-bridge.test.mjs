@@ -348,3 +348,49 @@ test('shared mode opens unmaterialized zero-turn thread and sends first message 
   assert.equal(sent.turn.id, 'turn-first-shared');
   assert.equal(backend.calls.some(c => c.method === 'thread/fork'), false);
 });
+
+test('bridge monitor normalizes trailing slash in ws url and does not reconnect unnecessarily', async t => {
+  const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise(r => wss.on('listening', r));
+  const port = wss.address().port;
+  const dir = await mkdtemp(path.join(tmpdir(), 'pocket-url-norm-'));
+  let connections = 0;
+  wss.on('connection', socket => {
+    connections++;
+    socket.on('message', raw => {
+      const msg = JSON.parse(raw.toString());
+      if (msg.method === 'initialize') socket.send(JSON.stringify({ id: msg.id, result: {} }));
+    });
+  });
+  // Endpoint file stores without trailing slash; ws.url internally adds trailing slash
+  await writeFile(path.join(dir, 'bridge-endpoint.json'), JSON.stringify({ url: `ws://127.0.0.1:${port}`, pid: process.pid }));
+  const backend = new AppServer({ cwd: dir, bridgeStateDir: dir, preferBridge: true, startupTimeoutMs: 5000 });
+  t.after(async () => {
+    await backend.close();
+    await new Promise(r => wss.close(r));
+    await rm(dir, { recursive: true, force: true });
+  });
+  await backend.start();
+  assert.equal(connections, 1);
+  await backend._tickBridgeMonitor();
+  await backend._tickBridgeMonitor();
+  assert.equal(connections, 1, 'must not reconnect when ws.url only differs by trailing slash');
+  assert.equal(backend.shared, true);
+});
+
+test('shared mode steer with stale active turn falls back to normal turn/start instead of failing', async t => {
+  const { rpc, backend } = await makeSharedGateway(t);
+  await rpc('thread/open', { threadId: 'desktop-shared-1' });
+  backend.threads.get('desktop-shared-1').turns.push({ id: 'turn-stale', status: 'completed', items: [] });
+  backend.emit('notification', { method: 'turn/started', params: { threadId: 'desktop-shared-1', turn: { id: 'turn-stale', status: 'inProgress', items: [] } } });
+  // Mark turn-stale completed on backend without turn/completed notification
+  backend.threads.get('desktop-shared-1').turns.find(x => x.id === 'turn-stale').status = 'completed';
+
+  const res = await rpc('turn/steer', {
+    threadId: 'desktop-shared-1', text: '继续下一条', expectedTurnId: 'turn-stale', clientMessageId: 'stale-steer-1', model: 'model-pocket',
+  });
+  assert.equal(res.turn?.id, 'turn-p-1');
+  assert.equal(res.steered, undefined);
+  assert.ok(backend.calls.some(c => c.method === 'turn/start' && c.params.threadId === 'desktop-shared-1'));
+  assert.equal(backend.calls.some(c => c.method === 'turn/steer'), false);
+});
