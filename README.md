@@ -11,10 +11,13 @@
 Codex Pocket 把本机的 Codex app-server 接到浏览器。可以在手机或电脑上继续已有任务、创建工作区、处理审批、查看流式回复、上传文件和下载生成的图片。也可以切到聊天模式，直接提问。
 
 ```text
-浏览器 ── HTTP / WebSocket ── Node.js 网关 ── stdio ── Codex app-server
-                               │
-                               ├── 本机工作区、聊天附件与会话索引
-                               └── 可选的 Clash Verge 本机接口
+任意设备浏览器（手机 / 平板 / 公司电脑）                     手机 ChatGPT / Codex Desktop
+        │  HTTPS + WebSocket（Cloudflare Tunnel）                │        │
+        ▼                                                      ▼        ▼
+   Node.js 网关（Pocket，端口 8787） ════ 同一个 Codex app-server 进程（共享后端桥）
+        │                                                      ▲
+        ├── 本机工作区、文件预览与审批                            │
+        └── Desktop 未运行时自动回退独立 stdio app-server ◄───────┘
 ```
 
 项目面向个人自托管，主要开发和测试环境为 Windows 11。每位开发者在自己的电脑上运行一份，使用自己的 Codex 登录和工作台密码。克隆仓库不会同步原部署的项目、聊天、账号、隧道或代理设置。
@@ -80,11 +83,11 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 
 - **选择题**会出现在输入框上方。点选或填写各题后点「提交回答」。普通请求直接回传给 Codex，消息中的异步提问会回复到正在进行的任务或在本轮结束后继续同一会话。提交不会自动附上输入框里的草稿或文件。仅查看桌面历史时须先接管会话。
 - **工作区模式**支持普通对话、计划、持续目标 `/goal`、工具审批和选择题。可用模型、思考强度和 Fast 选项随本机 Codex 版本和账号权限变化。
-- **聊天模式**使用同一个 Codex 后端。每次聊天有自己的 `.data/chat-files/<会话目录>/`，无需选择项目。聊天记录不会自动写入 ChatGPT 网页版会话列表。
-- **桌面历史**会分页读取对话和执行详情。接管原会话前，请先结束桌面上正在执行的任务。希望保留原进度时可用分支续聊。避免在两个入口同时操作同一会话。
+- **聊天模式（ChatGPT 桥接）**：切到「聊天」页可直接查看、流式收发本机已登录的 `chatgpt.com` 真实网页会话（通过本地远程 Chromium 的 CDP 桥接访问后端接口，不在前端暴露 Cookie；需先在远程 Chromium 登录 ChatGPT，可设可选环境变量 `POCKET_CHATGPT_LOGIN_URL` 作为登录入口提示）。聊天会话与 Codex 编码会话完全隔离，每个会话有自己的附件目录 `.data/chat-files/`。
+- **桌面历史与共享后端**：默认开启共享 Desktop 后端模式。桥接启用时 Pocket 与 Codex Desktop、手机 ChatGPT Codex 连入同一个后端进程，点开桌面历史会话即可直接继续，无需接管、不会 fork 分支，模型双向同步；一端在跑任务时另一端发送消息会自动以 `turn/steer` 引导进当前回合。Desktop 未开启时自动回退独立后端。
 - **运行中引导**：任务运行时仍可输入、粘贴附件并发送消息，网关会通过 Codex `turn/steer` 把内容送入当前回合；连按 `Esc` 两次停止当前任务。模型和权限等回合级设置仍锁定到任务结束。
 - **命令与技能**：在输入框键入 `/` 可筛选 `Compact`、`/goal` 和 App Server 返回的已启用技能。`/compact` 只在会话空闲且输入框没有附加文字或附件时调用原生 `thread/compact/start`；运行中、失败或未知命令会明确报错，不会降级成普通模型消息。技能由网关按当前工作区解析，浏览器不会取得本机技能路径。
-- **线程占用**：每个 Codex 会话在顶栏显示“Pocket 占用中”或“已让给本机”。点击关闭会调用 App Server `thread/unsubscribe`，释放后本机 Codex 可继续；点击切回 Pocket 会要求确认本机任务已停止，并保留强制接管与分支续聊选项。同一线程始终只允许一个写入者。
+- **线程占用（仅在未启用共享后端时显示）**：未连接桌面共享桥时，顶栏显示“Pocket 占用中”或“已让给本机”，可通过释放 / 接管切换写入者。共享后端连接正常时占用开关和接管弹窗会自动隐藏。
 - **文件**从工作区上传时保存到 `.pocket-uploads/<随机目录>/`。常规文件接口单文件上传上限 25 MiB，下载上限 250 MiB；桌面端文件面板停靠在右侧并让会话区缩窄，可只读预览文本、Markdown、常见图片和 PDF；Markdown 内的相对链接可继续打开，回复中的工作区行内路径及 Markdown 显式链接都会打开只读预览，Windows 路径可用正斜杠或反斜杠，末尾 `:行号` 会在打开预览时移除。生成的图片有独立的预览和原图下载接口。
 - **额度**顶栏同时显示 5 小时与本周剩余百分比及各自重置时间；完整窗口信息可在额度面板查看。- **本地数据**包含 `.data/` 中的登录信息、会话元数据、诊断记录和附件。完整对话由本机 Codex 管理。`config.json`、`.data/`、`.tools/`、`workspaces/`、截图和本机密钥文件均应留在本地。
 
@@ -123,7 +126,73 @@ npm.cmd test
 
 **Windows 后台运行**使用 `.\scripts\start.ps1`，停止时使用 `.\scripts\stop.ps1 -ServerOnly`。后台日志在 `.data/server.stdout.log` 和 `.data/server.stderr.log`。前台和后台不能同时占用同一个端口。
 
-**远程访问**需要反向代理或隧道转发 HTTP 和 WebSocket 到本机端口，保留访问域名并使用 HTTPS。固定域名需自行配置隧道并同步设置 `publicOrigin`。不要把隧道令牌或凭据文件放进仓库。临时测试可用 `.\scripts\install-cloudflared.ps1` 下载并校验 Windows x64 版 cloudflared，随后运行 `.\scripts\start-public.ps1`。后者会创建公网入口、修改本机配置并重启脚本管理的工作台。测试结束用 `.\scripts\stop.ps1 -TunnelOnly` 关闭隧道。临时地址变化后需更新来源设置。
+**远程访问**需要反向代理或隧道转发 HTTP 和 WebSocket 到本机端口，保留访问域名并使用 HTTPS。固定域名需自行配置隧道并同步设置 `publicOrigin`。不要把隧道令牌或凭据文件放进仓库。
+
+### 公网远程访问方案推荐（免费 / 付费任选）
+
+Pocket 是把家里的 Codex 开放给公网浏览器使用的入口，**强烈建议开启 HTTPS + 强认证**。下面三种方案按预算和需求自由选择：
+
+#### 方案一：0 成本免费方案（推荐个人自用）—— Cloudflare Tunnel + Cloudflare Access + 免费域名（DPDNS）
+
+适合不想花钱买域名、又想随时用手机或公司电脑浏览器安全连回家的人，整套 0 元：
+
+1. **免费域名（DPDNS）**：
+   - 到 [DigitalPlat FreeDomain（DPDNS）](https://dash.domain.digitalplat.org/) 注册一个免费的 `xxx.dpdns.org` 二级域名。
+   - 在 Cloudflare 控制台 **Add site（添加站点）** 填入该域名，选择 **Free（免费计划）**，拿到 Cloudflare 分配的两个 Nameserver 地址。
+   - 回 DPDNS 面板把 NS 记录改成这两个地址，等几分钟到几小时生效后，域名即可托管在 Cloudflare 免费版上。
+   - *如果你已经有自己的域名，直接接入 Cloudflare 免费计划即可，跳过本步。*
+2. **免费隧道（Cloudflare Tunnel）**：
+   - 家里电脑安装 `cloudflared`（仓库自带 `scripts/install-cloudflared.ps1`，或 `winget install Cloudflare.cloudflared`）。
+   - 创建隧道并绑定子域名（例如 `pocket.yourname.dpdns.org`）：
+
+     ```powershell
+     cloudflared tunnel login
+     cloudflared tunnel create codex-pocket
+     cloudflared tunnel route dns codex-pocket pocket.yourname.dpdns.org
+     ```
+
+   - 将隧道指向本机 `http://127.0.0.1:8787`（Cloudflare Tunnel 原生支持 WebSocket，无需公网 IP、无需开放路由器端口，家宽 NAT 后也能穿透）。可配置为开机自启服务。
+3. **免费身份认证（Cloudflare Access，Zero Trust）—— 强烈推荐**：
+   - 打开 Cloudflare **Zero Trust → Access → Applications → Add an application → Self-hosted**。
+   - Application domain 填你的 Pocket 域名（如 `pocket.yourname.dpdns.org`）。
+   - 新建 Policy：Action 选 `Allow`，Include 选 **Emails** 填你自己的邮箱，登录方式用 **One-time PIN（邮箱一次性验证码）** 或 Google / GitHub 登录。
+   - 效果：外人打开你的域名连 Pocket 登录页都看不到，必须先通过你的邮箱验证码；你自己登录后正常进入 Pocket，再输一次 Pocket 密码，相当于双重认证。Cloudflare 免费版 Zero Trust（50 用户内）对个人完全免费。
+4. **同步 Pocket 的 `config.json`**：
+
+   ```json
+   {
+     "publicOrigin": "https://pocket.yourname.dpdns.org",
+     "host": "127.0.0.1",
+     "port": 8787
+   }
+   ```
+
+   重启 Pocket 后，在任何设备浏览器打开该 HTTPS 地址即可远程使用家里的 Codex。
+
+#### 方案二：临时快速测试（0 配置、即用即关）
+
+只想临时验证公网连通性，可用 Cloudflare Quick Tunnel：
+
+```powershell
+./scripts/install-cloudflared.ps1
+./scripts/start-public.ps1
+```
+
+- 自动生成 `https://xxx.trycloudflare.com` 临时公网地址并写入 `config.json` 的 `publicOrigin`。
+- **注意**：Quick Tunnel 域名每次重启都会变，且没有 Cloudflare Access 前置保护（仅有 Pocket 自身密码），**只适合短时测试**。测完用 `./scripts/stop.ps1 -TunnelOnly` 关闭隧道。
+
+#### 方案三：付费 / 自有域名方案（长期稳定）
+
+如果你有预算或者想长期稳定使用，也可以选下面任意一种：
+
+1. **购买自有域名 + Cloudflare（推荐，一年几十元人民币）**：在任意域名商购买自己的域名（`.com` / `.cn` 等），NS 托管到 Cloudflare（仍用免费套餐），之后流程与方案一完全一致，域名例如 `codex.你的域名.com`。不受免费二级域名规则变动影响，长期使用最省心。
+2. **自有 VPS / 云服务器 + 域名（备选，按服务器计费）**：如果你有自己的云服务器，也可以不用 Cloudflare：
+   - 在 VPS 上用 Caddy / Nginx 配置 HTTPS（Caddy 自动签 Let's Encrypt 证书），反代到家中的 Pocket；若用 Nginx 需开启 `Upgrade` / `Connection` 以支持 `/ws` WebSocket。
+   - 通过 Tailscale / WireGuard / frp 打通家里电脑与 VPS 的内网通道，Pocket 继续只监听 `127.0.0.1`，`publicOrigin` 填 `https://codex.你的域名.com`。
+   - 注意：此方案没有 Cloudflare Access 前置认证，请务必设置高强度 `POCKET_PASSWORD`（或在 Nginx/Caddy 层额外加 Basic Auth）。
+
+> **安全提醒**：不要把 `cloudflared` 的 credentials 文件、隧道 Token、工作台密码或 `.data/access.txt` 提交到仓库。公网长期运行建议至少开启「Pocket 密码 + HTTPS」，最好叠加 Cloudflare Access。
+临时测试可用 `.\scripts\install-cloudflared.ps1` 下载并校验 Windows x64 版 cloudflared，随后运行 `.\scripts\start-public.ps1`。后者会创建公网入口、修改本机配置并重启脚本管理的工作台。测试结束用 `.\scripts\stop.ps1 -TunnelOnly` 关闭隧道。临时地址变化后需更新来源设置。
 
 **Clash Verge** 支持通过本机命名管道管理 `CODEX-Pocket` 选择组。参考 `clash-rules.example.yaml` 和 `scripts/clash-pocket-extension.js` 按自己的网络合并配置。扩展可创建 `127.0.0.1:7898` 专用监听器，确认它可用后再设置 `proxyUrl` 和 `clash.enabled`。`localGroup`、`preferred` 和 `cloudflaredPath` 均为可选本机参数。`apply-clash-extension.ps1 -ProfileId <脚本编号>` 会备份并写入指定扩展，`enable-clash-rule.py` 会修改本机配置。普通开发无需执行这些脚本。
 
@@ -148,7 +217,19 @@ npm.cmd test
 - 桥补齐 `CODEX_CLI_PATH` 模式下被 Desktop 跳过的 `--plugin-mcp-launch-cwd` / `--mcp-launch-cwd`（computer-use、node_repl）参数和 `CODEX_APP_RUNTIME_CLI_PATH`，保证插件和运行时与原生一致。
 - Pocket 优先连接 `bridge-endpoint.json` 中的 WS（`sharedBackend: true`）：打开桌面会话无需接管、不 fork、释放不 `thread/unsubscribe`；一端改模型另一端通过 `thread/settings/updated` 实时同步；一端正在跑回合时另一端发消息自动走 `turn/steer` 引导而不是开并发回合。
 - Desktop 未运行或桥断开时，Pocket 自动回退到自有 stdio `app-server`（5 秒巡检，桥恢复后先停私有子进程再切回共享，避免双进程同时持锁）。桥退出时自动杀掉后端并清除端点文件，不留孤儿进程。
-- 统一入口为你本机的重启脚本（例如 `%USERPROFILE%\.codex\remote-watchdog\restart-codex.ps1`）：
+- **手动开启 / 关闭（适用于任何克隆本仓库的人，无需本机定制脚本）**：
+  1. 先编译或直接使用自带的启动器 `bridge/bin/codex-pocket-launcher.exe`（如需重新编译，用 MSVC 运行 `bridge/native/build-launcher.ps1`）。
+  2. 设置用户环境变量，把桌面端 CLI 指向启动器并指定真实 Codex 路径：
+     ```powershell
+     $bridgeExe = (Resolve-Path './bridge/bin/codex-pocket-launcher.exe').Path
+     # 找到你本机真实的 codex.exe（Windows Store 版通常在 %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe）
+     $realCodex = (Get-ChildItem "$env:LOCALAPPDATA\OpenAI\Codex\bin\*\codex.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
+     [Environment]::SetEnvironmentVariable('POCKET_BRIDGE_REAL_CLI', $realCodex, 'User')
+     [Environment]::SetEnvironmentVariable('CODEX_CLI_PATH', $bridgeExe, 'User')
+     ```
+  3. 重启一次 Codex Desktop（完全退出后重开）以及 Pocket（`npm.cmd start`），Pocket 会自动连入共享后端（`/health` 返回 `sharedBackend: true`）。
+  4. **回退原生模式**：执行 `[Environment]::SetEnvironmentVariable('CODEX_CLI_PATH', $null, 'User')` 和 `[Environment]::SetEnvironmentVariable('POCKET_BRIDGE_REAL_CLI', $null, 'User')`，重启 Desktop 即可，Pocket 5 秒内自动切回独立后端。
+- 若配置了本机统一重启脚本（例如 `%USERPROFILE%\.codex\remote-watchdog\restart-codex.ps1`）：
   - 开启并重启 Desktop + Pocket：加 `-Scope All`（脚本会自动写入 `CODEX_CLI_PATH` / `POCKET_BRIDGE_REAL_CLI` 并触发系统环境广播）。
   - 一键回退原生 Desktop：加 `-Scope Desktop -DisableDesktopBridge`（恢复原始 `CODEX_CLI_PATH`，Pocket 5 秒内自动回退独立后端）。
 
