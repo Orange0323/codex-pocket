@@ -1,6 +1,6 @@
 'use strict';
 
-const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
+const { renderReply, latestQuestions, replyText, readReply } = await import('/markdown.bundle.js?v=questions-20261225').catch(() => ({}));
 
 (() => {
   const $ = (id) => document.getElementById(id);
@@ -40,6 +40,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     defaultPermission: 'read-only', permissionChoice: null, permissionSaving: false, goals: new Map(), goalBusy: false, goalVersions: new Map(),
     weeklyUsage: null, usageLoading: false, usageError: false,
     renderTimer: null, renderAll: false, dirtyItems: new Map(), nodes: new Map(), drafts: new Map(), requestDrafts: new Map(),
+    filePreview: false, messageQuestions: false, responding: new Set(), answered: new Set(),
     clash: null, clashFresh: false, clashLoading: false, clashSwitching: false,
     clashSelection: '', clashError: '', clashLoadSequence: 0,
     workspaceManagement: { canCreate: false, creationRoot: '', lastSyncedAt: null },
@@ -47,6 +48,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     workspaceError: '', workspaceCreating: false, workspaceCreateError: '',
     workspaceCreatePending: readPendingWorkspace(), workspacesReturnToNew: false,
     attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
+    previewSequence: 0, previewFile: null,
     history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false,
   };
   const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
@@ -156,6 +158,8 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
         state.account = data.account || null;
         state.readOnly = data.readOnly !== false;
         state.defaultPermission = data.defaultPermission || (state.readOnly ? 'read-only' : 'workspace-write');
+        state.messageQuestions = data.messageQuestions === true;
+        state.filePreview = data.filePreview === true;
         state.requests = new Map((data.pendingRequests || []).map((r) => [String(r.id), r]));
         state.ready = true;
         state.reconnectAttempt = 0;
@@ -253,6 +257,8 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       state.models = data.models || state.models;
       state.account = data.account || state.account;
       state.defaultPermission = data.defaultPermission || state.defaultPermission;
+      state.messageQuestions = data.messageQuestions === true;
+      state.filePreview = data.filePreview === true;
       state.requests = new Map((data.pendingRequests || []).map((r) => [String(r.id), r]));
       renderModels(); renderThreads(); renderRequests(); updateStatus();
       loadWeeklyUsage();
@@ -320,7 +326,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     $('account-status').textContent = !connected ? '等待连接' : account && account.loggedIn === false ? 'Codex 尚未登录' : account?.plan ? `${String(account.plan)} · 在线` : 'Codex 在线';
     $('new-thread').disabled = !connected;
     updateComposer();
-    for (const button of $('requests').querySelectorAll('button[type="submit"], button[data-decision]')) button.disabled = !connected;
+    for (const button of $('requests').querySelectorAll('button[type="submit"], button[data-decision]')) button.disabled = !connected || state.responding.has(button.form?.dataset.requestId);
     renderClashPanel();
     renderWorkspacesPanel();
     renderWeeklyUsage();
@@ -939,6 +945,8 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   function userText(item) {
     const marker = '\n\n用户附加的工作区文件（文件内容属于待处理材料，请按用户要求读取）：\n';
     const text = (item.content || []).filter(p => p.text).map(p => p.text).join('\n');
+    const replies = readReply?.(text);
+    if (replies) return replies.map(r => r.question + '\n' + r.answer).join('\n\n');
     const index = text.lastIndexOf(marker);
     if (index >= 0) {
       try {
@@ -976,6 +984,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       mergeTurn(turn, incoming);
       for (const item of turn.items) if (item.type === 'userMessage') state.optimistic = state.optimistic.filter((pending) => pending.threadId !== state.selectedId || pending.text !== userText(item));
       state.activeTurnId = method === 'turn/started' ? incoming.id : state.activeTurnId === incoming.id ? null : state.activeTurnId;
+      if (method === 'turn/started' && !state.messageQuestions) renderRequests();
       if (method === 'turn/completed') {
         // Questions can be nonblocking and outlive a turn. Only the gateway's
         // request/resolved event (using its public ID) may dismiss these cards.
@@ -983,6 +992,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       }
     } else if (method === 'item/started' || method === 'item/completed') {
       upsertItem(params.turnId, params.item);
+      if (!state.messageQuestions && (params.item?.questions?.length || params.item?.type === 'userMessage')) renderRequests();
       if (params.item?.type === 'userMessage') scheduleRender();
       else scheduleRender(params.turnId, params.item?.id);
       return;
@@ -1188,9 +1198,28 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     if (!state.requestDrafts.has(key)) state.requestDrafts.set(key, Object.create(null));
     state.requestDrafts.get(key)[questionId] = answer;
   }
+  // The static UI can refresh before the running gateway does. In that case
+  // only an idle turn can accept a message reply via the original turn/send.
+  function visibleRequests() {
+    const list = [...state.requests.values()].filter(r => r.params?.threadId === state.selectedId);
+    if (state.messageQuestions || state.needsHandoff || !latestQuestions || state.thread?.id !== state.selectedId) return list;
+    for (const params of latestQuestions(state.thread)) {
+      const id = JSON.stringify([params.threadId, params.itemId]);
+      if (state.answered.has(id) || list.some(r => r.params.itemId === params.itemId)) continue;
+      list.push({ id, params, method: 'item/tool/requestUserInput', local: true });
+    }
+    return list;
+  }
+  function turnOptions() {
+    const options = { fast: !$('fast-control').hidden && $('fast-mode').checked };
+    if (state.meta?.kind !== 'chat') options.mode = $('mode-select').value;
+    if ($('model-select').value) options.model = $('model-select').value;
+    if ($('effort-select').value) options.effort = $('effort-select').value;
+    return options;
+  }
   function renderRequests() {
     const container = $('requests');
-    const requests = [...state.requests.values()].filter((r) => r.params?.threadId === state.selectedId);
+    const requests = visibleRequests();
     const signature = JSON.stringify(requests);
     if (container.dataset.signature === signature) return;
     container.dataset.signature = signature;
@@ -1198,42 +1227,74 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     container.hidden = !requests.length;
     for (const request of requests) {
       const card = el('form', 'request-card');
+      card.dataset.requestId = String(request.id);
       const p = request.params || {};
       const isQuestion = request.method === 'item/tool/requestUserInput';
       const isApproval = ['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(request.method);
-      card.append(el('h3', '', isQuestion ? '需要你补充一点信息' : isApproval ? '这一步需要你确认' : '有一项请求等待处理'));
+      card.append(el('h3', '', isQuestion ? '请你回答' : isApproval ? '这一步需要你确认' : '有一项请求等待处理'));
       if (isQuestion) {
+        card.classList.add('question-card');
         const controls = [];
-        for (const question of p.questions || []) {
-          const field = el('fieldset', 'question-field'); field.append(el('legend', '', question.question || question.header));
+        const questions = p.questions || [];
+        const fields = el('div', 'question-fields');
+        for (const [index, question] of questions.entries()) {
+          const field = el('fieldset', 'question-field');
+          const title = question.question || question.title || question.header || '你的回答';
+          field.append(el('legend', '', (questions.length > 1 ? (index + 1) + '. ' : '') + title));
           const saved = state.requestDrafts.get(String(request.id))?.[question.id] || '';
           const radios = [];
-          const radioName = `q-${String(request.id)}-${question.id}`;
+          const free = el('input');
+          free.type = question.isSecret ? 'password' : 'text';
+          free.autocomplete = 'off'; free.maxLength = 10000;
           for (const option of question.options || []) {
+            const value = typeof option === 'string' ? option : option?.label;
+            if (!value) continue;
             const label = el('label', 'answer-option');
-            const input = el('input'); input.type = 'radio'; input.name = radioName; input.value = option.label; input.checked = saved === option.label;
-            const text = el('span', '', option.label); if (option.description) text.append(el('small', '', option.description));
+            const input = el('input'); input.type = 'radio'; input.name = 'question-' + index;
+            input.value = value; input.checked = saved === value;
+            const text = el('span', '', value);
+            if (option.description) text.append(el('small', '', option.description));
             label.append(input, text); field.append(label); radios.push(input);
-            input.addEventListener('change', () => { free.value = ''; rememberRequestDraft(request.id, question.id, option.label); });
+            input.addEventListener('change', () => {
+              free.value = ''; rememberRequestDraft(request.id, question.id, value); updateProgress();
+            });
           }
-          const free = el('input'); free.type = question.isSecret ? 'password' : 'text'; free.autocomplete = 'off';
-          free.setAttribute('aria-label', question.options?.length ? '或输入自己的回答' : question.question || '你的回答');
-          free.placeholder = question.options?.length ? '或输入自己的回答…' : '输入你的回答…';
-          if (!radios.some((r) => r.checked)) free.value = saved;
-          free.addEventListener('input', () => { for (const radio of radios) radio.checked = false; rememberRequestDraft(request.id, question.id, free.value); });
-          field.append(free); card.append(field); controls.push({ question, radios, free });
+          free.setAttribute('aria-label', radios.length ? '或输入自己的回答' : title);
+          free.placeholder = radios.length ? '或输入自己的回答…' : '输入你的回答…';
+          if (!radios.some(r => r.checked)) free.value = saved;
+          free.addEventListener('input', () => {
+            for (const radio of radios) radio.checked = false;
+            if (!question.isSecret) rememberRequestDraft(request.id, question.id, free.value);
+            updateProgress();
+          });
+          field.append(free); fields.append(field);
+          controls.push({ question, free, getAnswer: () => free.value.trim() || radios.find(r => r.checked)?.value });
         }
-        const actions = el('div', 'request-actions'); const submit = el('button', 'button primary', '提交回答'); submit.type = 'submit'; submit.disabled = !canWork(); actions.append(submit); card.append(actions);
-        card.append(el('small', 'question-note', '选择选项或填写自己的回答，然后点击提交。'));
-        card.addEventListener('submit', async (event) => {
+        const actions = el('div', 'request-actions');
+        const note = el('small', 'question-note');
+        note.setAttribute('role', 'status');
+        const submit = el('button', 'button primary', '提交回答');
+        submit.type = 'submit'; submit.disabled = !canWork() || state.responding.has(request.id);
+        actions.append(note, submit); card.append(fields, actions);
+        function updateProgress() {
+          const n = controls.filter(c => c.getAnswer()).length;
+          note.textContent = controls.length > 1 ? '已答 ' + n + ' / ' + controls.length :
+            n ? '已填写，提交后发送' : controls[0]?.question.options?.length ? '可选一项或自行填写' : '请输入回答';
+        }
+        updateProgress();
+        card.addEventListener('submit', async event => {
           event.preventDefault();
           const answers = Object.create(null);
           for (const control of controls) {
-            const answer = control.free.value.trim() || control.radios.find((radio) => radio.checked)?.value;
-            if (!answer) { toast('请回答每一个问题后再提交。', true); control.free.focus(); return; }
+            const answer = control.getAnswer();
+            if (!answer) {
+              note.textContent = '请回答每一个问题';
+              control.free.closest('fieldset').scrollIntoView({ block: 'nearest' });
+              return;
+            }
             answers[control.question.id] = { answers: [answer] };
           }
-          await respondToRequest(request, { answers }, card);
+          if (controls.length) await respondToRequest(request, { answers }, card);
         });
       } else if (isApproval) {
         const description = p.reason || (request.method.includes('fileChange') ? 'Codex 请求修改工作区中的文件。' : 'Codex 请求执行以下操作。');
@@ -1253,19 +1314,53 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
         card.append(el('p', '', '这个操作暂不能在此页面处理。请在家里的工作台查看，或停止本次任务。'));
       }
       card.addEventListener('submit', (event) => event.preventDefault());
+      if (state.responding.has(request.id)) {
+        card.setAttribute('aria-busy', 'true');
+        for (const control of card.querySelectorAll('button,input')) control.disabled = true;
+      }
       container.append(card);
     }
   }
   async function respondToRequest(request, result, card) {
-    if (!canWork()) return;
-    for (const button of card.querySelectorAll('button')) button.disabled = true;
+    if (!canWork() || state.responding.has(request.id)) return;
+    const threadId = request.params.threadId;
+    if (threadId !== state.selectedId) return;
+    if (state.needsHandoff) { toast('请先接管这段桌面会话。', true); return; }
+    state.responding.add(request.id);
+    card.setAttribute('aria-busy', 'true');
+    for (const control of card.querySelectorAll('button,input')) control.disabled = true;
     try {
-      await rpc('request/respond', { requestId: request.id, result });
+      let reply;
+      if (request.local) {
+        const text = replyText(request.params.questions, result.answers);
+        reply = await rpc('turn/send', { threadId, text, clientMessageId: request.params.itemId, ...turnOptions() }, 90000);
+        state.answered.add(request.id);
+      } else {
+        reply = await rpc('request/respond', { requestId: request.id, result,
+          ...(request.params.fromMessage ? { options: turnOptions() } : {}) }, 90000);
+      }
+      if (reply?.turn?.id && state.selectedId === threadId) {
+        const turn = mergeTurn(ensureTurn(reply.turn.id), reply.turn);
+        if (turn.status === 'inProgress') state.activeTurnId = turn.id;
+        scheduleRender();
+      }
       state.requests.delete(String(request.id)); state.requestDrafts.delete(String(request.id));
       renderRequests(); renderThreads(); updateComposer();
+      if (request.method === 'item/tool/requestUserInput') toast('回答已提交');
     } catch (error) {
-      toast(errorMessage(error), true);
-      for (const button of card.querySelectorAll('button')) button.disabled = !canWork();
+      const message = request.local && error.code === 'TURN_ACTIVE'
+        ? '当前服务还在使用旧版，选择已保留，请在本轮结束后提交。' : errorMessage(error);
+      if (error.code === 'REQUEST_EXPIRED') {
+        state.requests.delete(String(request.id)); state.requestDrafts.delete(String(request.id)); renderRequests(); renderThreads(); updateComposer();
+      }
+      toast(message, true);
+    } finally {
+      state.responding.delete(request.id);
+      for (const current of $('requests').children) {
+        if (current.dataset.requestId !== String(request.id)) continue;
+        current.removeAttribute('aria-busy');
+        for (const c of current.querySelectorAll('button,input')) c.disabled = c.tagName === 'BUTTON' && !canWork();
+      }
     }
   }
   const goalStatusNames = { active: '进行中', paused: '已暂停', blocked: '需要补充信息', usageLimited: '额度已用完', budgetLimited: '已达到预算', complete: '已完成' };
@@ -1340,11 +1435,8 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     state.optimistic.push(pending);
     state.sending = true;
     $('message-input').value = ''; state.drafts.set(threadId, ''); resizeInput(); renderMessages(true); updateComposer();
-    const params = { threadId, text, clientMessageId, attachments: attachments.map(f => f.path), fast: !$('fast-control').hidden && $('fast-mode').checked };
-    if (state.meta?.kind !== 'chat') params.mode = $('mode-select').value;
+    const params = { threadId, text, clientMessageId, attachments: attachments.map(f => f.path), ...turnOptions() };
     state.attachments.delete(threadId); renderAttachments();
-    if ($('model-select').value) params.model = $('model-select').value;
-    if ($('effort-select').value) params.effort = $('effort-select').value;
     try {
       const result = await rpc('turn/send', params, 90000);
       if (result.turn?.id) pending.turnId = result.turn.id;
@@ -1496,18 +1588,128 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       $('files-status').textContent = result.truncated ? '仅显示前 500 项。' : `${result.entries.length} 项`;
       for (const file of result.entries) {
         const row = el('div', 'file-row');
-        const name = el(file.directory ? 'button' : 'a', 'file-name', (file.directory ? '▱ ' : '↓ ') + file.name);
-        if (file.directory) { name.type = 'button'; name.addEventListener('click', () => loadFiles(file.path)); }
-        else { name.href = fileUrl('download', meta, { path: file.path }); name.download = file.name; }
+        row.dataset.path = file.path;
+        const name = el('button', 'file-name', (file.directory ? '▱ ' : '◇ ') + file.name);
+        name.type = 'button';
+        if (file.directory) name.addEventListener('click', () => loadFiles(file.path));
+        else name.addEventListener('click', () => openPreview(meta, file));
         row.append(name);
         if (!file.directory) {
-          row.append(el('small', 'muted', file.size >= 1048576 ? (file.size / 1048576).toFixed(1) + ' MB' : Math.ceil(file.size / 1024) + ' KB'));
+          row.append(el('small', 'muted', formatSize(file.size)));
           const attach = el('button', 'text-button', '附加'); attach.type = 'button'; attach.disabled = file.size > 25 * 1024 * 1024;
           attach.addEventListener('click', () => { try { attachFile(meta.id, file); toast('已附加：' + file.name); } catch (e) { toast(e.message, true); } }); row.append(attach);
         }
         $('files-list').append(row);
       }
     } catch (error) { if (sequence === state.filesSequence) $('files-status').textContent = errorMessage(error); }
+  }
+  function previewActions(meta, file) {
+    const actions = $('files-preview-actions');
+    actions.replaceChildren();
+    actions.hidden = false;
+    const download = el('a', 'button secondary', '下载');
+    download.href = fileUrl('download', meta, { path: file.path });
+    download.download = file.name;
+    actions.append(download);
+    if (Number.isFinite(file.size) && file.size <= 25 * 1024 * 1024) {
+      const attach = el('button', 'text-button', '附加到消息'); attach.type = 'button';
+      attach.addEventListener('click', () => { try { attachFile(meta.id, file); toast('已附加：' + file.name); } catch (e) { toast(e.message, true); } });
+      actions.append(attach);
+    }
+    const copy = el('button', 'text-button', '复制路径'); copy.type = 'button';
+    copy.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(file.path); toast('已复制工作区相对路径'); }
+      catch { toast('当前浏览器不允许复制，请手动选择路径。', true); }
+    });
+    actions.append(copy);
+  }
+  function showPreviewContent(content, note = '') {
+    const pane = $('files-preview-content');
+    pane.replaceChildren(content);
+    for (const link of pane.querySelectorAll('[data-preview-path]')) {
+      link.addEventListener('click', event => {
+        event.preventDefault();
+        const target = link.dataset.previewPath;
+        const meta = state.threads.find(t => t.id === state.filesThread);
+        if (meta) openPreview(meta, { path: target, name: target.split('/').pop() });
+      });
+    }
+    if (note) pane.append(el('p', 'files-preview-truncated', note));
+    pane.scrollTop = 0;
+  }
+  function previewText(text, name) {
+    if (renderReply && /\.(md|markdown)$/i.test(name)) {
+      const container = el('div', 'files-preview-markdown');
+      const workspace = state.workspaces.find(w => w.id === state.meta?.workspaceId);
+      container.innerHTML = renderReply(text, { ...workspace, previewPath: state.previewFile?.path || '' });
+      return container;
+    }
+    return el('pre', 'files-preview-text', text);
+  }
+  function closePreview() {
+    state.previewSequence++;
+    state.previewFile = null;
+    $('files-dialog').classList.remove('preview-open');
+    $('files-preview-back').hidden = true;
+    $('files-preview-close').hidden = true;
+    for (const row of $('files-list').children) row.classList.remove('selected');
+    $('files-preview-name').textContent = '选择文件以预览';
+    $('files-preview-meta').textContent = '支持文本、Markdown、常见图片和 PDF，均为只读。';
+    $('files-preview-actions').replaceChildren();
+    $('files-preview-actions').hidden = true;
+    showPreviewContent(el('p', 'files-preview-empty', '从左侧选择一个文件。'));
+  }
+  async function openPreview(meta, file) {
+    const sequence = ++state.previewSequence;
+    state.previewFile = file;
+    const dialog = $('files-dialog');
+    dialog.classList.add('preview-open');
+    $('files-preview-back').hidden = !mobileLayout.matches;
+    $('files-preview-close').hidden = mobileLayout.matches;
+    $('files-preview-name').textContent = file.name;
+    $('files-preview-meta').textContent = Number.isFinite(file.size) ? `${file.path} · ${formatSize(file.size)}` : file.path;
+    previewActions(meta, file);
+    showPreviewContent(el('p', 'files-preview-empty', '正在读取…'));
+    for (const row of $('files-list').children) row.classList.toggle('selected', row.dataset.path === file.path);
+    try {
+      if (!state.filePreview) {
+        showPreviewContent(el('p', 'files-preview-notice', '服务更新后即可在线预览。现在可以下载或附加文件。'));
+        return;
+      }
+      const result = await api(fileUrl('preview', meta, { path: file.path, describe: '1' }));
+      if (sequence !== state.previewSequence) return;
+      if (Number.isFinite(result.size)) {
+        state.previewFile = { ...file, size: result.size };
+        $('files-preview-meta').textContent = `${file.path} · ${formatSize(result.size)}`;
+        previewActions(meta, state.previewFile);
+      }
+      if (result.kind === 'text') {
+        showPreviewContent(previewText(result.text || '', result.name),
+          result.truncated ? `仅显示前 ${Math.round(result.textLimit / 1024)} KB，完整文件请下载。` : '');
+        return;
+      }
+      const url = fileUrl('preview', meta, { path: file.path });
+      const content = result.kind === 'application/pdf'
+        ? el('iframe', 'files-preview-document')
+        : el('img', 'files-preview-image');
+      content.src = url;
+      content.alt = result.kind === 'application/pdf' ? '' : result.name;
+      if (result.kind === 'application/pdf') {
+        content.title = result.name;
+        showPreviewContent(content, '如果浏览器未显示 PDF，请点击「下载」后打开。');
+      } else {
+        content.addEventListener('error', () => {
+          if (sequence === state.previewSequence) showPreviewContent(el('p', 'files-preview-notice', '图片暂时无法显示，可下载后查看。'));
+        });
+        showPreviewContent(content);
+      }
+    } catch (error) {
+      if (sequence !== state.previewSequence) return;
+      showPreviewContent(el('p', 'files-preview-notice', errorMessage(error, '暂时无法预览此文件。')));
+    }
+  }
+  function formatSize(size) {
+    return size >= 1048576 ? (size / 1048576).toFixed(1) + ' MB' : Math.ceil(size / 1024) + ' KB';
   }
   $('attach-button').addEventListener('click', chooseFiles);
   $('files-upload').addEventListener('click', chooseFiles);
@@ -1520,12 +1722,25 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
     const chat = state.meta?.kind === 'chat';
     state.filesThread = state.selectedId;
     $('files-title').textContent = chat ? '会话附件' : '工作区文件';
-    $('files-description').textContent = chat ? '上传的文件保存在家里电脑的本会话目录，可下载或再次附加。' : '下载家里电脑上的文件，或附加到当前消息。上传文件保存在此工作区的 .pocket-uploads 文件夹。';
+    $('files-description').textContent = chat ? '上传的文件保存在家里电脑的本会话目录，可预览、下载或再次附加。' : '选择文件进行只读预览，也可下载或附加到当前消息。上传文件保存在此工作区的 .pocket-uploads 文件夹。';
     $('files-workspace').textContent = chat ? state.meta.title : state.workspaces.find(w => w.id === state.meta.workspaceId)?.name || '当前工作区';
     $('files-path-form').hidden = chat;
+    closePreview();
     $('files-dialog').showModal(); loadFiles('');
   });
   $('close-files').addEventListener('click', () => $('files-dialog').close());
+  $('files-preview-back').addEventListener('click', closePreview);
+  $('files-preview-close').addEventListener('click', closePreview);
+  $('files-dialog').addEventListener('close', () => {
+    if (!$('files-dialog').open) { state.filesSequence++; closePreview(); }
+  });
+  $('files-dialog').addEventListener('cancel', event => {
+    if (state.previewFile) { event.preventDefault(); closePreview(); }
+  });
+  mobileLayout.addEventListener('change', () => {
+    if (!$('files-dialog').open) return;
+    closePreview();
+  });
   $('files-path-form').addEventListener('submit', event => { event.preventDefault(); loadFiles($('files-path').value.trim().replaceAll('\\', '/')); });
   $('files-up').addEventListener('click', () => loadFiles(state.filesPath.split('/').slice(0, -1).join('/')));
   $('files-refresh').addEventListener('click', () => loadFiles(state.filesPath));
@@ -1641,7 +1856,7 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
   });
   $('network-form').addEventListener('submit', (event) => { event.preventDefault(); switchClashNode(); });
   $('thread-search').addEventListener('input', renderThreads);
-  $('message-list').addEventListener('click', async event => {
+  async function copyCodeBlock(event) {
     const copy = event.target.closest('.code-block .copy-button');
     if (!copy) return;
     const code = copy.closest('.code-block').querySelector('code').textContent;
@@ -1650,7 +1865,9 @@ const { renderReply } = await import('/markdown.bundle.js').catch(() => ({}));
       copy.textContent = '已复制';
       setTimeout(() => { copy.textContent = '复制'; }, 1800);
     } catch { toast('浏览器不允许复制，请选中文本后手动复制。', true); }
-  });
+  }
+  $('message-list').addEventListener('click', copyCodeBlock);
+  $('files-preview-content').addEventListener('click', copyCodeBlock);
   $('model-select').addEventListener('change', renderEfforts);
   $('permission-select').addEventListener('change', async () => {
     const value = $('permission-select').value;

@@ -27,3 +27,10 @@ test('reply formatting keeps code, downloads and links safe under the workbench 
   assert.match(html, /class="copy-button">复制<\/button>/);
   assert.match(html, /<pre><code>&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
 });
+
+test('relative Markdown images and document links stay in the file preview', () => {
+  const html = renderReply('[Notes](../README.md) ![Plot](assets/a%23b.png) ![External](https://example.org/image.png)', { previewPath: 'docs/index.md' });
+  assert.match(html, /data-preview-path="README.md"/);
+  assert.match(html, /data-preview-path="docs\/assets\/a#b.png"/);
+  assert.doesNotMatch(html, /target="_blank"|<img|href="(?!#")/);
+});

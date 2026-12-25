@@ -1,10 +1,16 @@
+export { latestQuestions, readReply, replyText } from './questions.js';
 import MarkdownIt from 'markdown-it';
 import cjkFriendly from 'markdown-it-cjk-friendly';
+import { previewLinkHref } from './file-preview.js';
 
 const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true }).use(cjkFriendly);
 const escapeHtml = markdown.utils.escapeHtml;
 
 function replyLink(href, workspace) {
+  if (workspace?.previewPath && /\.(md|markdown)$/i.test(workspace.previewPath)) {
+    const target = previewLinkHref(href, workspace.previewPath, workspace.path || '');
+    return target ? { href: target, preview: true } : null;
+  }
   if (/^https?:\/\//i.test(href)) return { href, download: false };
   const root = workspace?.path?.replaceAll('\\', '/').replace(/\/$/, '');
   if (!root) return null;
@@ -22,7 +28,11 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
   const link = replyLink(href, env.workspace);
   if (link) {
     token.attrSet('href', link.href);
-    if (link.download) token.attrSet('download', '');
+    if (link.preview) {
+      token.attrSet('data-preview-path', link.href);
+      token.attrSet('href', '#');
+    }
+    else if (link.download) token.attrSet('download', '');
     else {
       token.attrSet('target', '_blank');
       token.attrSet('rel', 'noopener noreferrer');
@@ -41,6 +51,7 @@ markdown.renderer.rules.image = (tokens, index, options, env, renderer) => {
   const label = escapeHtml(renderer.renderInlineAsText(token.children || [], options, env) || '图片');
   const link = replyLink(token.attrGet('src'), env.workspace);
   if (!link) return label;
+  if (link.preview) return `<a href="#" data-preview-path="${escapeHtml(link.href)}">${label}</a>`;
   const attrs = link.download ? 'download' : 'target="_blank" rel="noopener noreferrer"';
   return `<a href="${escapeHtml(link.href)}" ${attrs}>${label}</a>`;
 };

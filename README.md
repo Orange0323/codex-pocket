@@ -52,7 +52,7 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 | 字段 | 用途 |
 | --- | --- |
 | `host`、`port` | 默认 `127.0.0.1` 和 `8787`，端口也可用 `PORT` 设置 |
-| `codexBin` | 留空时 Windows 查找默认 npm 全局目录，其他平台使用 PATH 中的 `codex` |
+| `codexBin` | 留空时 Windows 查找默认 npm 全局目录，其他平台使用 PATH 中的 `codex`。Windows 下配置为 `bin/<版本>/codex.exe` 时，若主程序或配套的 `codex-code-mode-host.exe` 缺失，会在同一个 bin 目录中优先选取最近修改的完整运行时 |
 | `publicOrigin` | 本机开发留空，远程使用时填写准确的 HTTPS 站点源，例如 `https://pocket.example.com`。可用 `POCKET_PUBLIC_ORIGIN` 覆盖 |
 | `proxyUrl` | 指定 Codex 子进程的代理，留空时保留进程原有环境。可用 `POCKET_PROXY_URL` 覆盖 |
 | `workspaces` | 固定工作区列表，包含唯一的 `id`、显示名称 `name` 和目录 `path`。相对路径从项目根目录计算 |
@@ -67,10 +67,11 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 
 ## 会话与文件
 
+- **选择题**会出现在输入框上方。点选或填写各题后点「提交回答」。普通请求直接回传给 Codex，消息中的异步提问会回复到正在进行的任务或在本轮结束后继续同一会话。提交不会自动附上输入框里的草稿或文件。仅查看桌面历史时须先接管会话。
 - **工作区模式**支持普通对话、计划、持续目标 `/goal`、工具审批和选择题。可用模型、思考强度和 Fast 选项随本机 Codex 版本和账号权限变化。
 - **聊天模式**使用同一个 Codex 后端。每次聊天有自己的 `.data/chat-files/<会话目录>/`，无需选择项目。聊天记录不会自动写入 ChatGPT 网页版会话列表。
 - **桌面历史**会分页读取对话和执行详情。接管原会话前，请先结束桌面上正在执行的任务。希望保留原进度时可用分支续聊。避免在两个入口同时操作同一会话。
-- **文件**从工作区上传时保存到 `.pocket-uploads/<随机目录>/`。常规文件接口单文件上传上限 25 MiB，下载上限 250 MiB。生成的图片有独立的预览和原图下载接口。
+- **文件**从工作区上传时保存到 `.pocket-uploads/<随机目录>/`。常规文件接口单文件上传上限 25 MiB，下载上限 250 MiB。只读预览支持 25 MiB 以内的文本、Markdown、常见位图和 PDF，文本只显示前 512 KiB。生成的图片有独立的预览和原图下载接口。
 - **本地数据**包含 `.data/` 中的登录信息、会话元数据、诊断记录和附件。完整对话由本机 Codex 管理。`config.json`、`.data/`、`.tools/`、`workspaces/`、截图和本机密钥文件均应留在本地。
 
 ## 二次开发
@@ -81,7 +82,7 @@ Join-Path (npm.cmd root -g) '@openai\codex\bin\codex.js'
 | Codex 进程、协议与流式事件 | `lib/appserver.mjs`、`lib/gateway.mjs` |
 | 登录、来源检查与会话 | `lib/auth.mjs`、`lib/gateway.mjs` |
 | 项目、历史同步、接管和分支 | `lib/projects.mjs`、`lib/workspaces.mjs`、`lib/history.mjs` |
-| 文件和生成图片 | `lib/files.mjs`、`lib/generated-images.mjs` |
+| 文件、只读预览和生成图片 | `lib/files.mjs`、`lib/file-preview.mjs`、`lib/generated-images.mjs` |
 | 前端交互、布局、移动端样式 | `public/app.js`、`public/index.html`、`public/styles.css` |
 | Markdown 渲染 | `public/markdown.js`，修改后重建并提交 `public/markdown.bundle.js` |
 | 可选的节点控制 | `lib/clash.mjs` 和 `scripts/clash-pocket-extension.js` |

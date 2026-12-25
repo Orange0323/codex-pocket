@@ -41,6 +41,10 @@ if (performanceCheck) {
 }
 await mkdir(path.join(scratch, 'data'));
 await writeFile(path.join(scratch, 'data', 'threads.json'), JSON.stringify([{ id: backend.thread.id, title: '交互验证', workspaceId: 'default' }]));
+await mkdir(path.join(scratch, 'preview'));
+await writeFile(path.join(scratch, 'preview', '说明.md'), '# 文件预览\n\n这一行来自本机测试文件。\n\n![图片](pixel.png)');
+await writeFile(path.join(scratch, 'preview', 'source.js'), 'const answer = 42;\n');
+await writeFile(path.join(scratch, 'preview', 'pixel.png'), await readFile(path.join(root, 'public', 'pocket-icon-180.png')));
 const gateway = createGateway({ root, dataDir: path.join(scratch, 'data'), password: 'browser-fixture-password', backend, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
 let edge, socket;
 try {
@@ -190,6 +194,61 @@ try {
   await click('#send-button'); await until(() => backend.goal?.objective === '通过命令设置目标');
   assert.equal(backend.calls.filter(c => c.method === 'turn/start').length, 0);
   console.log(JSON.stringify({ phase: 'permissions-and-goals', mobile, fullAccessApplied: true, duplicateTurns: 0 }));
+  if (mobile) await click('#composer-tools-toggle');
+  await evaluate(`document.getElementById('files-button').click()`);
+  await until(() => evaluate(`document.getElementById('files-dialog').open`));
+  await until(() => evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).some(e=>e.textContent.includes('preview'))`));
+  if (mobile) assert.equal(await evaluate(`getComputedStyle(document.getElementById('files-preview-pane')).display`), 'none');
+  await evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).find(e=>e.textContent.includes('preview')).click()`);
+  await until(() => evaluate(`document.getElementById('files-path').value==='preview'`));
+  await until(() => evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).some(e=>e.textContent.includes('说明.md'))`));
+  if (mobile) assert.equal(await evaluate(`document.getElementById('files-dialog').classList.contains('preview-open')`), false);
+  await evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).find(e=>e.textContent.includes('说明.md')).click()`);
+  await until(() => evaluate(`document.getElementById('files-preview-name').textContent==='说明.md'`));
+  await until(() => evaluate(`document.querySelector('#files-preview-content .files-preview-markdown')?.textContent.includes('这一行来自本机测试文件')`));
+  assert.equal(await evaluate(`document.getElementById('files-preview-content').textContent.includes('<')`), false);
+  if (mobile) assert.equal(await evaluate(`document.getElementById('files-dialog').classList.contains('preview-open')`), true);
+  await click('#files-preview-content a[data-preview-path]');
+  await until(() => evaluate(`document.querySelector('#files-preview-content img')?.naturalWidth > 0`));
+  if (mobile) await click('#files-preview-back');
+  await evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).find(e=>e.textContent.includes('source.js')).click()`);
+  await until(() => evaluate(`document.querySelector('#files-preview-content pre')?.textContent.includes('const answer = 42')`));
+  assert.equal(await evaluate(`document.getElementById('files-preview-actions').querySelector('a').getAttribute('download')`), 'source.js');
+  assert.match(await evaluate(`document.getElementById('files-preview-actions').querySelector('a').getAttribute('href')`), /\/api\/files\/download/);
+  if (mobile) await click('#files-preview-back');
+  await evaluate(`Array.from(document.querySelectorAll('#files-list .file-name')).find(e=>e.textContent.includes('pixel.png')).click()`);
+  await until(() => evaluate(`document.querySelector('#files-preview-content img')?.naturalWidth > 0`));
+  await click('#close-files');
+  await until(() => evaluate(`!document.querySelector('#files-dialog').open && !document.querySelector('#files-preview-content img')`));
+  console.log(JSON.stringify({ phase: 'workspace-file-preview', mobile, markdownRendered: true, sourceShown: true, imagePreview: true, downloadPreserved: true }));
+  // Real non-blocking Codex questions arrive as agent messages with string
+  // options, without an item/tool/requestUserInput JSON-RPC request.
+  const message = { id: 'call_async', type: 'agentMessage', text: '用哪种格式？\n- 文字\n- 表格', questions: [
+    { title: '用哪种格式？', options: ['文字', '表格'] }, { title: '还有什么要求？', options: null },
+  ] };
+  const asyncTurn = { id: 'turn-message', status: 'inProgress', items: [message] };
+  const emit = (method, params) => backend.emit('notification', { method, params: { threadId: backend.thread.id, ...params } });
+  backend.thread.turns.push(asyncTurn);
+  emit('turn/started', { turn: { ...asyncTurn, items: [] } });
+  emit('item/completed', { turnId: asyncTurn.id, item: message });
+  await until(() => evaluate(`document.querySelectorAll('#requests .question-field').length===2`));
+  await click('.answer-option:nth-of-type(2) span');
+  asyncTurn.status = 'completed';
+  emit('turn/completed', { turn: asyncTurn });
+  await until(() => evaluate(`document.getElementById('stop-button').hidden`));
+  assert.equal(await evaluate(`document.querySelector('#requests input:checked')?.value`), '表格');
+  await evaluate(`(()=>{const el = document.querySelector('.question-field:last-child input[type=text]');el.value='补充文字';el.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await click('#requests button[type=submit]');
+  await until(() => backend.calls.some(c => c.method==='turn/start'));
+  const followups = backend.calls.filter(c => c.method==='turn/start');
+  assert.equal(followups.length, 1);
+  const reply = followups[0].params.input[0].text;
+  assert.deepEqual(JSON.parse(reply.split('\n')[1]).map(row => row.answer), ['表格', '补充文字']);
+  await until(() => evaluate(`document.getElementById('requests').hidden`));
+  emit('item/completed', { turnId: 'test-turn', item: { id: 'answer', type: 'userMessage', content: [{ type: 'text', text: reply }] } });
+  await until(() => evaluate(`document.getElementById('message-list').textContent.includes('补充文字')`));
+  assert.equal(await evaluate(`document.getElementById('message-list').textContent.includes('send_user_message_question_reply')`), false);
+  console.log(JSON.stringify({ phase: 'async-questions', mobile, selectionSurvivedCompletion: true, followups: followups.length }));
   console.log(JSON.stringify({ phase: 'submitted', mobile, errors: errors.map(e => e.text) }));
   assert.equal(errors.length, 0);
   }

@@ -10,12 +10,12 @@
     "start": "node server.mjs",
     "build:markdown": "esbuild public/markdown.js --bundle --format=esm --minify --legal-comments=inline --outfile=public/markdown.bundle.js",
     "test": "node --test tests/*.test.mjs",
-    "check": "node --check server.mjs && node --check lib/gateway.mjs && node --check public/markdown.js && node --check public/app.js"
+    "check": "node --check server.mjs && node --check lib/appserver.mjs && node --check lib/codex-binary.mjs && node --check lib/gateway.mjs && node --check lib/file-preview.mjs && node --check public/file-preview.js && node --check public/questions.js && node --check public/markdown.js && node --check public/app.js"
   },
   "dependencies": {
     "markdown-it": "15.0.3",
     "markdown-it-cjk-friendly": "3.0.0",
-    "ws": "^8.18.3"
+    "ws": "8.23.2"
   },
   "devDependencies": {
     "esbuild": "0.28.2"

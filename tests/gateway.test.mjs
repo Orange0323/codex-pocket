@@ -62,6 +62,7 @@ class FakeBackend extends EventEmitter {
     }
     if (method === 'thread/resume' && this.resumeHook) return await this.resumeHook(params);
     if (method === 'thread/read' || method === 'thread/resume') return { thread: this.threads.get(params.threadId) };
+    if (method === 'turn/steer') return { turnId: params.expectedTurnId };
     if (method === 'turn/start') return this.turnHook ? await this.turnHook(params) : { turn: { id: `turn-${++this.sequence}`, status: 'inProgress', items: [] } };
     if (method === 'turn/interrupt') return {};
     throw new Error(`Unexpected fake method: ${method}`);
@@ -809,6 +810,45 @@ test('file transfers require login and same-origin uploads, preserve bytes, and 
   assert.equal(rejected.status, 400);
 });
 
+test('file previews require login and same-origin access, return bounded text and guard binary headers', async t => {
+  const f = await fixture(t);
+  const login = await f.login(); const cookie = login.headers.get('set-cookie').split(';')[0];
+  const textPath = 'notes.md';
+  const imagePath = 'photo.png';
+  const textUrl = f.origin + '/api/files/preview?' + new URLSearchParams({ workspaceId: 'default', path: textPath });
+  const imageUrl = f.origin + '/api/files/preview?' + new URLSearchParams({ workspaceId: 'default', path: imagePath });
+  await writeFile(path.join(f.config.workspaces[0].path, textPath), '# 预览\n\n测试用本地文件。');
+  await writeFile(path.join(f.config.workspaces[0].path, imagePath), Buffer.from('89504e470d0a1a0a', 'hex'));
+  assert.equal((await fetch(textUrl)).status, 401);
+  assert.equal((await fetch(textUrl, { headers: { Cookie: cookie, 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  const text = await fetch(textUrl, { headers: { Cookie: cookie } });
+  assert.equal(text.status, 200);
+  assert.equal(text.headers.get('content-type'), 'application/json; charset=utf-8');
+  assert.deepEqual((await text.json()).text, '# 预览\n\n测试用本地文件。');
+  const describeUrl = imageUrl + '&describe=1';
+  const description = await fetch(describeUrl, { headers: { Cookie: cookie } });
+  assert.equal(description.status, 200);
+  assert.deepEqual(await description.json(), { kind: 'image/png', name: 'photo.png', size: 8 });
+  const image = await fetch(imageUrl, { headers: { Cookie: cookie } });
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get('content-type'), 'image/png');
+  assert.equal(image.headers.get('content-disposition'), 'inline');
+  assert.equal(image.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.equal(image.headers.get('cross-origin-resource-policy'), 'same-origin');
+  assert.match(image.headers.get('content-security-policy'), /sandbox/);
+  assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from('89504e470d0a1a0a', 'hex'));
+  const pdfPath = 'paper.pdf';
+  const pdfUrl = f.origin + '/api/files/preview?' + new URLSearchParams({ workspaceId: 'default', path: pdfPath });
+  await writeFile(path.join(f.config.workspaces[0].path, pdfPath), Buffer.from('%PDF-1.7\n'));
+  const pdf = await fetch(pdfUrl, { headers: { Cookie: cookie } });
+  assert.equal(pdf.status, 200);
+  assert.equal(pdf.headers.get('content-type'), 'application/pdf');
+  assert.doesNotMatch(pdf.headers.get('content-security-policy'), /sandbox/);
+  await pdf.arrayBuffer();
+  const escaping = f.origin + '/api/files/preview?' + new URLSearchParams({ workspaceId: 'default', path: '../config.json' });
+  assert.equal((await fetch(escaping, { headers: { Cookie: cookie } })).status, 400);
+});
+
 test('native image attachments use workspace paths and invalid modes never start a turn', async t => {
   const f = await fixture(t);
   await writeFile(path.join(f.root, 'workspace', 'image.png'), Buffer.from('fixture'));
@@ -1094,4 +1134,102 @@ test('nonblocking questions survive completed turns and reconnect, native resolu
   assert.deepEqual(await resolved, { id: question.id });
   assert.equal((await reconnected.rpc('bootstrap')).pendingRequests.length, 0);
   await assert.rejects(reconnected.rpc('request/respond', { requestId: question.id, result: { answers: { choice: { answers: ['B'] } } } }), { code: 'REQUEST_EXPIRED' });
+});
+
+function questionMessage(id = 'call_1') {
+  return {
+    id, type: 'agentMessage', text: '选择格式\n- 表格\n- 摘要', phase: 'final_answer',
+    questions: [{ title: '选择格式', options: ['表格', '摘要'] }, { title: '补充要求', options: null }],
+  };
+}
+function answerGroup(request) {
+  return { requestId: request.id, result: { answers: Object.fromEntries(
+    request.params.questions.map((q, i) => [q.id, { answers: [i ? '保留中文' : '摘要'] }])) } };
+}
+
+test('message questions are not plain text: active answers steer the exact turn once and do not call respond', async t => {
+  const f = await fixture(t), client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const turn = { id: 'turn-now', status: 'inProgress', items: [] }, item = questionMessage();
+  const send = (method, params) => f.backend.emit('notification', { method, params: { threadId: thread.id, ...params } });
+  send('turn/started', { turn });
+  send('item/started', { turnId: turn.id, item });
+  send('item/completed', { turnId: turn.id, item });
+  const { pendingRequests } = await client.rpc('bootstrap');
+  assert.equal(pendingRequests.length, 1);
+  const [question] = pendingRequests;
+  assert.deepEqual(question.params.questions[0].options.map(o => o.label), ['表格', '摘要']);
+  assert.equal(question.params.questions[1].id, JSON.stringify(['request_user_input_async', item.id, 1]));
+  const params = answerGroup(question);
+  await assert.rejects(client.rpc('request/respond', { requestId: question.id, result: { answers: {} } }), /请回答/);
+  await client.rpc('request/respond', params);
+  await assert.rejects(client.rpc('request/respond', params), { code: 'REQUEST_EXPIRED' });
+  assert.equal(f.backend.answers.length, 0);
+  const steers = f.backend.calls.filter(c => c.method === 'turn/steer');
+  assert.equal(steers.length, 1);
+  const p = steers[0].params;
+  assert.equal(p.expectedTurnId, turn.id);
+  assert.equal(p.threadId, thread.id);
+  assert.deepEqual(JSON.parse(p.input[0].text.split('\n')[1]), [
+    { questionItemId: JSON.stringify(['request_user_input_async', item.id, 0]), question: '选择格式', answer: '摘要' },
+    { questionItemId: JSON.stringify(['request_user_input_async', item.id, 1]), question: '补充要求', answer: '保留中文' },
+  ]);
+  send('turn/completed', { turn: { ...turn, status: 'completed', items: [item] } });
+  assert.deepEqual((await client.rpc('bootstrap')).pendingRequests, []);
+  assert.equal(f.backend.calls.filter(c => c.method === 'turn/start').length, 0);
+});
+
+test('message questions restore on reopen and answer a completed turn with a single normal follow-up', async t => {
+  const f = await fixture(t), client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const turn = { id: 'finished', status: 'completed', items: [questionMessage()] };
+  f.backend.threads.get(thread.id).turns = [turn];
+  const { pendingRequests } = await client.rpc('thread/open', { threadId: thread.id });
+  assert.equal(pendingRequests.length, 1);
+  const peer = await f.connect();
+  assert.equal((await peer.rpc('thread/open', { threadId: thread.id })).pendingRequests[0].id, pendingRequests[0].id);
+  const params = answerGroup(pendingRequests[0]);
+  const result = await peer.rpc('request/respond', { ...params, options: { model: 'new-model', effort: 'medium', fast: true, mode: 'plan' } });
+  assert.ok(result.turn.id);
+  await assert.rejects(client.rpc('request/respond', params), { code: 'REQUEST_EXPIRED' });
+  const starts = f.backend.calls.filter(c => c.method === 'turn/start');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0].params.model, 'new-model');
+  assert.equal(starts[0].params.serviceTierForTurn, 'priority');
+  assert.equal(starts[0].params.collaborationMode.mode, 'plan');
+  assert.match(starts[0].params.input[0].text, /^<send_user_message_question_reply>\n.*摘要.*\n<\/send_user_message_question_reply>$/);
+  assert.deepEqual((await client.rpc('thread/open', { threadId: thread.id })).pendingRequests, []);
+});
+
+test('chat answers use backend IDs and an interrupted question never opens a new turn', async t => {
+  const f = await fixture(t), client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { kind: 'chat' });
+  const { turn } = await client.rpc('turn/send', { threadId: thread.id, text: 'hello', clientMessageId: 'chat-question' });
+  const id = f.backend.calls.find(c => c.method === 'turn/start').params.threadId;
+  const emit = (method, data) => f.backend.emit('notification', { method, params: { threadId: id, ...data } });
+  emit('item/completed', { turnId: turn.id, item: questionMessage() });
+  const [q] = (await client.rpc('bootstrap')).pendingRequests;
+  assert.equal(q.params.threadId, thread.id);
+  await client.rpc('request/respond', answerGroup(q));
+  assert.equal(f.backend.calls.find(c => c.method === 'turn/steer').params.threadId, id);
+  emit('item/completed', { turnId: turn.id, item: questionMessage('call_2') });
+  const [q2] = (await client.rpc('bootstrap')).pendingRequests;
+  emit('turn/completed', { turn: { ...turn, status: 'interrupted' } });
+  await assert.rejects(client.rpc('request/respond', answerGroup(q2)), { code: 'REQUEST_EXPIRED' });
+  assert.equal(f.backend.calls.filter(c => c.method === 'turn/start').length, 1);
+});
+
+test('an RPC question takes priority over an agent message for the same item', async t => {
+  const f = await fixture(t), client = await f.connect();
+  const { thread } = await client.rpc('thread/create', { workspaceId: 'default' });
+  const item = questionMessage(), threadId = thread.id, turnId = 'mixed';
+  f.backend.emit('notification', { method: 'item/completed', params: { threadId, turnId, item } });
+  f.backend.emit('request', { id: 424, method: 'item/tool/requestUserInput', params: {
+    threadId, turnId, itemId: item.id, isBlocking: true, questions: [{ id: 'rpc', question: '选择格式', options: [{ label: '表格' }] }],
+  } });
+  const { pendingRequests } = await client.rpc('bootstrap');
+  assert.equal(pendingRequests.length, 1);
+  await client.rpc('request/respond', { requestId: pendingRequests[0].id, result: { answers: { rpc: { answers: ['表格'] } } } });
+  assert.equal(f.backend.answers.at(-1).id, 424);
+  assert.ok(!f.backend.calls.some(c => c.method === 'turn/steer' || c.method === 'turn/start'));
 });
