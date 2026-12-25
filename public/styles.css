@@ -3485,7 +3485,7 @@ html[data-theme="light"] #app-view[data-view-kind="chat"] .chatgpt-older-flyout 
 html #app-view[data-view-kind="chat"] .chatgpt-model-empty { padding: 8px 10px; color: var(--chat-muted); font-size: 12px; }
 
 /* Plus menu, mic and blue voice/send circle */
-html #app-view[data-view-kind="chat"] .chatgpt-tools-wrap { order: 1; position: relative; flex: 0 0 auto; }
+html #app-view[data-view-kind="chat"] .chatgpt-tools-wrap { order: 1; position: relative; flex: 0 0 auto; align-self: center; margin-left: 2px; }
 html #app-view[data-view-kind="chat"] .chatgpt-plus-button,
 html #app-view[data-view-kind="chat"] .chatgpt-icon-button {
   display: grid;

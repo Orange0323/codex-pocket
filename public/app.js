@@ -1853,6 +1853,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     menu.hidden = true;
     button.setAttribute('aria-expanded', 'false');
     $('chatgpt-model-picker').classList.remove('open');
+    $('chatgpt-model-label').textContent = shortChatModelLabel($('model-select').value || 'auto', state.chatPowerIndex || 0);
     if (focusButton) button.focus();
   }
   function renderChatModelPicker({ preserveMenuFocus = false } = {}) {

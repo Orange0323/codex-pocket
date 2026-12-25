@@ -908,6 +908,8 @@ try {
   // Single-line official composer: plus, input, model pill, mic and blue circle vertically aligned
   const rowCenters = await evaluate(`['chatgpt-plus-button','message-input','chatgpt-model-button','chatgpt-mic-button','send-button'].map(id => { const r = document.getElementById(id).getBoundingClientRect(); return Math.round(r.top + r.height / 2); })`);
   assert.ok(Math.max(...rowCenters) - Math.min(...rowCenters) <= 10, `composer row must be single-line, centers=${JSON.stringify(rowCenters)}`);
+  const composerOrder = await evaluate(`['chatgpt-plus-button','message-input','chatgpt-model-button','chatgpt-mic-button','send-button'].map(id => Math.round(document.getElementById(id).getBoundingClientRect().left))`);
+  assert.ok(composerOrder.every((x, i) => i === 0 || x > composerOrder[i - 1]), `composer controls must read +, input, model, mic, send left-to-right; got ${JSON.stringify(composerOrder)}`);
   // Popover opens on the power slider card (simple view) and the pill reads 选择模型 while open
   await click('#chatgpt-model-button');
   await until(() => evaluate(`!document.getElementById('chatgpt-model-menu').hidden`));
@@ -930,6 +932,11 @@ try {
   assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#chatgpt-model-menu .chatgpt-older-flyout .chatgpt-model-option-label')).map(e=>e.textContent)`), ['GPT-6.2 Astra', 'GPT-6.2 Sol Work', 'GPT-6.1 Sol', 'GPT-6 Astra', 'GPT-6 Sol', 'GPT-6', 'GPT-5.6 Luna']);
   await evaluate(`Array.from(document.querySelectorAll('#chatgpt-model-menu .chatgpt-model-option')).find(e=>e.dataset.modelValue==='gpt-6.3-astra').click()`);
   await until(() => evaluate(`document.getElementById('model-select').value === 'gpt-6.3-astra' && document.getElementById('chatgpt-model-label').textContent === '6.3 Astra 轻量' && document.getElementById('chatgpt-model-menu').hidden`));
+  // Re-open then Escape: closing must restore the real pill label instead of leaving '选择模型'
+  await click('#chatgpt-model-button');
+  await until(() => evaluate(`!document.getElementById('chatgpt-model-menu').hidden && document.getElementById('chatgpt-model-label').textContent === '选择模型'`));
+  await pressKey('Escape');
+  await until(() => evaluate(`document.getElementById('chatgpt-model-menu').hidden && document.getElementById('chatgpt-model-label').textContent === '6.3 Astra 轻量'`));
   await assertReadable('chatgpt conversation light');
   // Send a message with the selected model and observe streaming.
   await setComposer('从 Pocket 发给 ChatGPT 的消息');
