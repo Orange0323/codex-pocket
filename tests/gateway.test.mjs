@@ -2051,7 +2051,7 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   assert.equal(f.backend.calls.filter((c) => c.method === 'turn/start').length, 0);
 });
 
-test('ChatGPT history opens newest 20 turns and pages older turns without refetching through thread/open', async t => {
+test('ChatGPT history opens newest 5 turns and pages older turns in batches of 10 without refetching through thread/open', async t => {
   const f = await fixture(t);
   const turns = Array.from({ length: 45 }, (_, index) => ({
     id: `cg-turn-${index}`,
@@ -2069,14 +2069,20 @@ test('ChatGPT history opens newest 20 turns and pages older turns without refetc
   const list = await client.rpc('chatgpt/list');
   assert.ok(list.threads.some(thread => thread.id === 'cg-long'));
   const first = await client.rpc('thread/open', { threadId: 'cg-long', metaSource: 'chatgpt' });
-  assert.deepEqual(first.thread.turns.map(turn => turn.id), turns.slice(-20).map(turn => turn.id));
-  assert.equal(first.nextCursor, '25');
+  assert.deepEqual(first.thread.turns.map(turn => turn.id), turns.slice(-5).map(turn => turn.id));
+  assert.equal(first.nextCursor, '40');
   const second = await client.rpc('thread/more', { threadId: 'cg-long', cursor: first.nextCursor });
-  assert.deepEqual(second.thread.turns.map(turn => turn.id), turns.slice(5, 25).map(turn => turn.id));
-  assert.equal(second.nextCursor, '5');
+  assert.deepEqual(second.thread.turns.map(turn => turn.id), turns.slice(30, 40).map(turn => turn.id));
+  assert.equal(second.nextCursor, '30');
   const third = await client.rpc('thread/more', { threadId: 'cg-long', cursor: second.nextCursor });
-  assert.deepEqual(third.thread.turns.map(turn => turn.id), turns.slice(0, 5).map(turn => turn.id));
-  assert.equal(third.nextCursor, null);
+  assert.deepEqual(third.thread.turns.map(turn => turn.id), turns.slice(20, 30).map(turn => turn.id));
+  assert.equal(third.nextCursor, '20');
+  const fourth = await client.rpc('thread/more', { threadId: 'cg-long', cursor: third.nextCursor });
+  assert.deepEqual(fourth.thread.turns.map(turn => turn.id), turns.slice(10, 20).map(turn => turn.id));
+  assert.equal(fourth.nextCursor, '10');
+  const fifth = await client.rpc('thread/more', { threadId: 'cg-long', cursor: fourth.nextCursor });
+  assert.deepEqual(fifth.thread.turns.map(turn => turn.id), turns.slice(0, 10).map(turn => turn.id));
+  assert.equal(fifth.nextCursor, null);
   await assert.rejects(client.rpc('thread/more', { threadId: 'cg-long', cursor: 'not-a-number' }), /历史分页参数无效/);
 });
 

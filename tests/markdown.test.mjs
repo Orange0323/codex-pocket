@@ -125,3 +125,66 @@ test('relative Markdown images and document links stay in the file preview', () 
   assert.match(html, /data-preview-path="docs\/assets\/a#b.png"/);
   assert.doesNotMatch(html, /target="_blank"|<img|href="(?!#")/);
 });
+
+test('ChatGPT WritingBlock cards stay collapsed while MemoryCite markers are removed', () => {
+  const html = renderReply([
+    '前言',
+    '',
+    '<WritingBlock id="w1" variant="standard" title="写给陈龙 <script>alert(1)</script>">',
+    '# 第一版',
+    '',
+    '**正文**',
+    '</WritingBlock>',
+    '<MemoryCite />',
+  ].join('\n'));
+  assert.match(html, /<details class="cg-writing-block">/);
+  assert.doesNotMatch(html, /<details[^>]*\bopen\b/);
+  assert.match(html, /class="cg-writing-title">写给陈龙 &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/span>/);
+  assert.match(html, /<h1>第一版<\/h1>[\s\S]*<strong>正文<\/strong>/);
+  assert.doesNotMatch(html, /<\/?WritingBlock|MemoryCite|<script\b/i);
+
+  const inline = renderReply('<WritingBlock variant="chat_message">直接显示</WritingBlock><MemoryCite />');
+  assert.match(inline, /<div class="cg-writing-inline"><p>直接显示<\/p>\s*<\/div>/);
+  assert.doesNotMatch(inline, /cg-writing-block|MemoryCite/);
+});
+
+test('ChatGPT rich components render a safe static DOM without executable attributes or URLs', () => {
+  const html = renderReply([
+    '<box border={true} background="surface" padding={2} gap={2} onClick="alert(1)" style="background:red">',
+    '  <title size="lg;color:red" onClick={alert(2)}>安全 <script>alert(3)</script></title>',
+    '  <row gap={2}><badge>标签</badge><label>字段</label></row>',
+    '  <button label="点我" onClick={alert(4)}>点我</button>',
+    '  <input value="只读" onClick={alert(5)} />',
+    '  <Link url="javascript:alert(6)">危险链接</Link>',
+    '  <Link url="https://example.com/?a=1&b=2">安全链接</Link>',
+    '</box>',
+  ].join('\n'));
+  assert.match(html, /class="cg-box cg-bordered cg-surface cg-gap-2 cg-pad-2"/);
+  assert.match(html, /class="cg-title cg-title-lgcolorred"/);
+  assert.match(html, /class="cg-badge">标签<\/span>/);
+  assert.match(html, /class="cg-label">字段<\/span>/);
+  assert.match(html, /class="cg-button">点我<\/span>/);
+  assert.match(html, /class="cg-control">只读<\/span>/);
+  assert.match(html, /<a class="cg-link" href="https:\/\/example\.com\/\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">安全链接<\/a>/);
+  assert.match(html, /危险链接/);
+  assert.doesNotMatch(html, /<script\b|\bon\w+\s*=|style=|javascript:|href="[^"]*alert/i);
+});
+
+test('component-looking markup inside code stays literal and unsupported rich blocks degrade safely', () => {
+  const code = renderReply('```html\n<WritingBlock title="x">正文</WritingBlock>\n<MemoryCite />\n```');
+  assert.match(code, /<pre><code data-lang="html">&lt;WritingBlock title=&quot;x&quot;&gt;正文&lt;\/WritingBlock&gt;/);
+  assert.doesNotMatch(code, /cg-writing-block|<MemoryCite/);
+
+  const placeholders = renderReply([
+    '<Entity value="陈龙" />',
+    '<Chart />',
+    '<AsyncImage url="https://example.com/private.png" />',
+    '<AsyncImageGroup><AsyncImage /></AsyncImageGroup>',
+    '<svg><path d="M0 0" /></svg>',
+    '<MemoryCite />',
+  ].join('\n'));
+  assert.match(placeholders, /陈龙/);
+  assert.match(placeholders, /图表/);
+  assert.match(placeholders, /图片/);
+  assert.doesNotMatch(placeholders, /<svg|<path|private\.png|MemoryCite|AsyncImage/);
+});

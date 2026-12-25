@@ -195,7 +195,9 @@ const chatGptBridge = {
         status: 'completed',
         items: [
           { id: `cg-long-u-${index}`, type: 'userMessage', content: [{ type: 'text', text: `长对话第 ${index} 轮问题` }] },
-          { id: `cg-long-a-${index}`, type: 'agentMessage', text: `长对话第 ${index} 轮回答` },
+          { id: `cg-long-a-${index}`, type: 'agentMessage', text: index === 44
+            ? `长对话第 ${index} 轮回答\n\n<WritingBlock variant="standard" title="折叠写作卡片">\n## 卡片正文\n\n折叠内容\n</WritingBlock><MemoryCite />`
+            : `长对话第 ${index} 轮回答` },
         ],
       })),
     }],
@@ -942,7 +944,7 @@ try {
   assert.deepEqual(errors, [], 'ChatGPT chat view must not throw client errors');
   console.log(JSON.stringify({ phase: 'chatgpt-web-bridge', mobile, historyListed: true, streamed: true, stopped: true, archivedFiltered: true, codexIsolated: true }));
 
-  // Long ChatGPT history: immediate loading feedback, newest 20 turns first, older turns load by cursor.
+  // Long ChatGPT history: immediate loading feedback, newest 5 turns first, then 10 turns per cursor page.
   await evaluate(`document.getElementById('chat-view-mode').click()`);
   await until(() => evaluate(`document.getElementById('history-filter').value === 'chat-all' && Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('超长会话'))`));
   chatGptBridge.getThreadDelay = 500;
@@ -952,17 +954,33 @@ try {
   chatGptBridge.getThreadDelay = 0;
   assert.equal(await evaluate(`document.getElementById('welcome').classList.contains('loading')`), false);
   assert.equal(await evaluate(`document.getElementById('load-older').hidden`), false);
+  assert.match(await evaluate(`document.getElementById('load-older').textContent`), /还有 40 轮/);
   const renderedMessages = () => evaluate(`document.querySelectorAll('#message-list .message').length`);
-  assert.equal(await renderedMessages(), 40);
+  assert.equal(await renderedMessages(), 10);
+  assert.equal(await evaluate(`document.getElementById('messages').textContent.includes('长对话第 39 轮回答')`), false);
+  assert.equal(await evaluate(`document.querySelectorAll('details.cg-writing-block').length`), 1);
+  assert.equal(await evaluate(`document.querySelector('details.cg-writing-block').open`), false);
+  assert.equal(await evaluate(`document.getElementById('messages').textContent.includes('MemoryCite') || document.getElementById('messages').textContent.includes('<WritingBlock')`), false);
+  assert.match(await evaluate(`document.querySelector('details.cg-writing-block').textContent`), /折叠写作卡片/);
+
   await evaluate(`document.getElementById('load-older').click()`);
-  await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 24 轮回答')`));
-  assert.equal(await renderedMessages(), 80);
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 30 轮回答')`));
+  assert.equal(await renderedMessages(), 30);
+  assert.match(await evaluate(`document.getElementById('load-older').textContent`), /还有 30 轮/);
+  await evaluate(`document.getElementById('load-older').click()`);
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 20 轮回答')`));
+  assert.equal(await renderedMessages(), 50);
+  assert.match(await evaluate(`document.getElementById('load-older').textContent`), /还有 20 轮/);
+  await evaluate(`document.getElementById('load-older').click()`);
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 10 轮回答')`));
+  assert.equal(await renderedMessages(), 70);
+  assert.match(await evaluate(`document.getElementById('load-older').textContent`), /还有 10 轮/);
   await evaluate(`document.getElementById('load-older').click()`);
   await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 0 轮回答') && document.getElementById('load-older').hidden`));
   assert.equal(await renderedMessages(), 90);
   await evaluate(`document.getElementById('codex-view-mode').click()`);
   await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('交互验证'))`));
-  console.log(JSON.stringify({ phase: 'chatgpt-long-history', mobile, loadingState: true, pages: 3, messages: 90 }));
+  console.log(JSON.stringify({ phase: 'chatgpt-long-history', mobile, loadingState: true, initialMessages: 10, pages: 5, messages: 90, richBlock: true }));
 
   // Codex native session sections: grouping, move, collapse, rename, reorder, delete and contrast across themes.
   await until(() => evaluate(`!document.getElementById('new-section-button').hidden`));

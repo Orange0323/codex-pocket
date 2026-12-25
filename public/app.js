@@ -1,6 +1,6 @@
 'use strict';
 
-const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, loadDiffRenderer, highlightCodeText } = await import('/markdown.bundle.js?v=diff-hl-20261225-1').catch(() => ({}));
+const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, loadDiffRenderer, highlightCodeText } = await import('/markdown.bundle.js?v=chatgpt-rich-ui-20261225-1').catch(() => ({}));
 (() => {
   const $ = (id) => document.getElementById(id);
   const mobileLayout = matchMedia('(max-width:680px)');
@@ -501,6 +501,9 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     $('continue-desktop').disabled = !canWork() || state.continuing;
     $('load-older').hidden = !state.nextHistoryCursor;
     $('load-older').disabled = state.loadingOlder;
+    $('load-older').textContent = state.nextHistoryCursor && chat && /^\d+$/.test(String(state.nextHistoryCursor))
+      ? `加载更早记录（还有 ${state.nextHistoryCursor} 轮）`
+      : '加载更早记录';
     renderAttachments();
     $('activity').hidden = !busy;
     const guidance = $('composer-guidance');
