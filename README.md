@@ -1,3 +1,11 @@
+# Codex Pocket (Orange0323 Fork)
+
+> 本仓库是 [chenhongbo311/codex-pocket](https://github.com/chenhongbo311/codex-pocket) 的个人贡献分支（Fork），包含独立的界面、文件预览、模型同步与「Desktop / 手机 / 网页同会话共享后端」等增强功能。
+> 感谢原作者 [chenhongbo311](https://github.com/chenhongbo311) 的原始 Codex Pocket 项目。
+> 共享 Desktop 后端的透明 stdio ↔ WebSocket 桥接设计参考了开源项目 [WGooold/Orbis](https://github.com/WGooold/Orbis)（MIT License）的 `codex-desktop-bridge` 思路，代码为本仓库独立实现。
+
+---
+
 # Codex Pocket
 
 Codex Pocket 把本机的 Codex app-server 接到浏览器。可以在手机或电脑上继续已有任务、创建工作区、处理审批、查看流式回复、上传文件和下载生成的图片。也可以切到聊天模式，直接提问。
@@ -140,6 +148,10 @@ npm.cmd test
 - 桥补齐 `CODEX_CLI_PATH` 模式下被 Desktop 跳过的 `--plugin-mcp-launch-cwd` / `--mcp-launch-cwd`（computer-use、node_repl）参数和 `CODEX_APP_RUNTIME_CLI_PATH`，保证插件和运行时与原生一致。
 - Pocket 优先连接 `bridge-endpoint.json` 中的 WS（`sharedBackend: true`）：打开桌面会话无需接管、不 fork、释放不 `thread/unsubscribe`；一端改模型另一端通过 `thread/settings/updated` 实时同步；一端正在跑回合时另一端发消息自动走 `turn/steer` 引导而不是开并发回合。
 - Desktop 未运行或桥断开时，Pocket 自动回退到自有 stdio `app-server`（5 秒巡检，桥恢复后先停私有子进程再切回共享，避免双进程同时持锁）。桥退出时自动杀掉后端并清除端点文件，不留孤儿进程。
-- 统一入口仍是 `C:\Users\ChenLong\.codex\remote-watchdog\restart-codex.ps1`：
+- 统一入口为你本机的重启脚本（例如 `%USERPROFILE%\.codex\remote-watchdog\restart-codex.ps1`）：
   - 开启并重启 Desktop + Pocket：加 `-Scope All`（脚本会自动写入 `CODEX_CLI_PATH` / `POCKET_BRIDGE_REAL_CLI` 并触发系统环境广播）。
   - 一键回退原生 Desktop：加 `-Scope Desktop -DisableDesktopBridge`（恢复原始 `CODEX_CLI_PATH`，Pocket 5 秒内自动回退独立后端）。
+
+## 环境变量补充
+
+- `POCKET_CHATGPT_LOGIN_URL`（可选）：远程 Chromium 的访问地址，仅用于「聊天」页未登录时提示你前往登录，不会泄露凭据。
