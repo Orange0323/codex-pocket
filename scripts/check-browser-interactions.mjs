@@ -786,6 +786,13 @@ try {
   assert.equal(claudeStyle.avatarBg, 'rgb(217, 119, 87)');
   assert.equal(claudeStyle.markFilter, 'none');
   assert.equal(claudeStyle.focus, '#D97757');
+  const readClaudeSidebar = () => evaluate(`(() => {
+    const sidebar = getComputedStyle(document.querySelector('.sidebar'));
+    const active = getComputedStyle(document.querySelector('.thread-button.active'));
+    const activeBefore = getComputedStyle(document.querySelector('.thread-button.active'), '::before');
+    return { radius: sidebar.borderRadius, shadow: sidebar.boxShadow, activeRadius: active.borderRadius, activeBg: active.backgroundColor, marker: activeBefore.display };
+  })()`);
+  assert.deepEqual(await readClaudeSidebar(), { radius: '0px', shadow: 'none', activeRadius: '9px', activeBg: 'rgb(245, 230, 211)', marker: 'none' });
 
   await evaluate(`${ownershipToggle('第二个会话')}.click()`);
   await until(() => evaluate(`${ownershipToggle('第二个会话')}.classList.contains('off') && document.getElementById('ownership-summary').textContent==='Pocket 1'`));
@@ -797,6 +804,7 @@ try {
   await pause(100);
   await until(() => evaluate(`document.documentElement.dataset.theme === 'dark' && document.getElementById('theme-toggle').textContent === '浅色'`));
   assert.equal(await evaluate(`localStorage.getItem('codex-pocket:theme')`), 'dark');
+  assert.deepEqual(await readClaudeSidebar(), { radius: '0px', shadow: 'none', activeRadius: '9px', activeBg: 'rgb(51, 45, 39)', marker: 'none' });
   await assertReadable('Claude dark workspace');
   await setUiStyle('codex');
   assert.deepEqual(await evaluate(`[document.documentElement.dataset.uiStyle, document.documentElement.dataset.theme, getComputedStyle(document.body).backgroundColor]`), ['codex', 'dark', 'rgb(25, 27, 34)']);

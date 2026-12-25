@@ -67,7 +67,7 @@ Codex Desktop GUI                    移动端 ChatGPT / Codex
 - **文件 Diff 预览与按需代码高亮**：自动把 `fileChange.changes` 和 `turn/diff/updated` 渲染成 GitHub 风格行内 Diff（支持新增/删除/修改、文件重命名、浅/深色高对比主题），对话代码块与代码文件预览支持 18 种常用语言的 `highlight.js` 语法高亮；两者均按需懒加载、纯 CSS class 配色（无内联样式），兼容严格 CSP。
 - **斜杠命令与技能面板（`/`）**：输入 `/` 弹出命令与技能候选菜单（支持键盘导航与过滤）。`/compact` 直接调用 app-server 原生协议 `thread/compact/start`（不作为普通文本发给模型，不会误消耗大上下文 token），严格限制空闲且输入框无附加文本时使用；技能通过 `skills/list` 读取并在服务端解析真实路径后传递结构化 `SkillUserInput`。
 - **交互体验对齐主流客户端**：支持运行中发送引导消息（Steer）、双击 `Esc` 停止当前任务、内联对话重命名、归档 / 取消归档、问题卡片（Questions）交互、按会话持久化模型选择、5 小时与本周双额度窗口及重置时间显示。
-- **两套外观**：默认是受 Codex Desktop 启发的紧凑工作台，侧栏「外观」可切换到暖色的 Claude 风格。两套均支持浅色和深色，风格与明暗独立保存在当前浏览器。
+- **两套外观**：默认是受 Codex Desktop 启发的紧凑工作台，侧栏「外观」可切换到 Claude 风格。两套共用 ChatGPT 式扁平贴边侧边栏布局（Claude 保留暖沙与桃沙配色），均支持浅色和深色，风格与明暗独立保存在当前浏览器。
 - **ChatGPT 网页会话桥接（可选）**：「聊天」页可通过本地远程 Chromium 的 CDP 桥接读取和回复 `chatgpt.com` 真实网页会话，与 Codex 编码会话列表相互隔离。
 
 项目面向个人自托管，主要开发与验证环境为 Windows 11（Windows Store 版 Codex Desktop）。每位部署者在本机使用自己的 Codex 登录凭据和工作台访问密码，仓库不包含任何个人配置、会话数据或隧道凭据。
