@@ -454,7 +454,7 @@ try {
   if (mobile) await click('#composer-tools-toggle');
   await evaluate(`(()=>{const s=document.getElementById('permission-select');s.value='danger-full-access';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
   await until(() => backend.calls.some(c => c.method === 'thread/resume' && c.params.sandbox === 'danger-full-access'));
-  await until(() => evaluate(`document.getElementById('permission-label').textContent.includes('完全访问')`));
+  await until(() => evaluate(`document.getElementById('permission-select').value==='danger-full-access' && !document.querySelector('.composer-footnote')`));
   await click('#goal-button');
   await evaluate(`document.getElementById('goal-input').value='浏览器目标验证'; document.getElementById('goal-budget').value='40000'`);
   await click('#goal-save');
@@ -894,7 +894,7 @@ try {
   assert.equal(await evaluate(`document.getElementById('native-model-control').hidden`), true);
   assert.equal(await evaluate(`document.getElementById('chatgpt-model-label').textContent`), '选择模型');
   assert.equal(await evaluate(`document.getElementById('message-input').placeholder`), '询问 ChatGPT');
-  assert.equal(await evaluate(`getComputedStyle(document.querySelector('.composer-footnote')).display`), 'none');
+  assert.equal(await evaluate(`document.querySelector('.composer-footnote')===null`), true);
   await click('#chatgpt-model-button');
   await until(() => evaluate(`!document.getElementById('chatgpt-model-menu').hidden`));
   assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#chatgpt-model-menu .chatgpt-model-option-label')).map(e=>e.textContent)`), ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna']);

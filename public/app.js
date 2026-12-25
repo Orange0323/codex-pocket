@@ -479,7 +479,6 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     $('permission-select').value = access;
     $('permission-select').disabled = !canWork() || busy || state.permissionSaving || state.needsHandoff || archived;
     $('permission-control').hidden = chat;
-    $('permission-label').textContent = !state.ready ? '正在连接工作台' : chat ? '聊天 · 附件随会话保存' : access === 'danger-full-access' ? '完全访问 · 操作无需逐项审批' : access === 'workspace-write' ? '工作区访问 · 按需审批' : '只读工作区';
     $('permission-control').title = '完全访问允许操作家里电脑上的文件、命令和网络；任务运行期间无法切换。';
     $('goal-button').hidden = chat;
     $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy || archived || state.ownershipBusy;
