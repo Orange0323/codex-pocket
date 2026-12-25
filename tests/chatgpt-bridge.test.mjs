@@ -107,6 +107,23 @@ test('slugFromModelLabel converts visible model labels to stable slugs', () => {
   assert.equal(slugFromModelLabel('Default'), 'default');
 });
 
+test('getModels whitespace regex survives page-script string compilation and keeps GPT-6.3 Astra intact', async () => {
+  const b = new ChatGptBridge();
+  const rawLabels = ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna'];
+  b.cdpClickElementByJs = async () => true;
+  const fakeDocument = {
+    querySelectorAll: () => rawLabels.map(label => ({ getBoundingClientRect: () => ({ width: 200 }), innerText: label })),
+  };
+  b.ensurePage = async () => ({
+    evaluate: async (expression) => await new Function('document', 'return ' + expression)(fakeDocument),
+  });
+  const models = await b.getModels();
+  assert.deepEqual(models.map(item => item.menuLabel), ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna']);
+  assert.equal(models[1].model, 'gpt-6.3-astra');
+  assert.ok(models.every(item => !item.menuLabel.includes('  ')));
+  assert.equal(models.some(item => item.displayName.includes('A tra')), false);
+});
+
 test('draft turn emits real conversation id on every stream/completion event and never on draft id', async () => {
   const convId = '11111111-2222-3333-4444-555555555555';
   const chunks = [

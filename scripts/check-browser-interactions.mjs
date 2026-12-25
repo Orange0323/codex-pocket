@@ -207,7 +207,13 @@ const chatGptBridge = {
   calls: [],
   cdp: { close() {} },
   async listThreads() { this.calls.push('listThreads'); return [...this.threads.values()].map((x) => ({ ...x.meta })); },
-  async getModels() { return [{ id: 'auto', model: 'auto', displayName: 'Auto（自动选择）', isDefault: true, supportedReasoningEfforts: [] }, { id: 'gpt-6', model: 'gpt-6', displayName: 'GPT-6', isDefault: false, supportedReasoningEfforts: [] }]; },
+  async getModels() { return [
+    { id: 'auto', model: 'auto', displayName: 'Default（默认模型）', menuLabel: 'Default', isDefault: true, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.3-astra', model: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', menuLabel: 'GPT-6.3 Astra', supportedReasoningEfforts: [] },
+    { id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', menuLabel: 'GPT-6.2 Sol', supportedReasoningEfforts: [] },
+    { id: 'gpt-6.1-terra', model: 'gpt-6.1-terra', displayName: 'GPT-6.1 Terra', menuLabel: 'GPT-6.1 Terra', supportedReasoningEfforts: [] },
+    { id: 'gpt-6-luna', model: 'gpt-6-luna', displayName: 'GPT-6 Luna', menuLabel: 'GPT-6 Luna', supportedReasoningEfforts: [] },
+  ]; },
   async getThread(id) {
     this.calls.push(['getThread', id]);
     if (this.getThreadDelay) await pause(this.getThreadDelay);
@@ -884,9 +890,18 @@ try {
   assert.equal(await evaluate(`document.getElementById('model-select').value`), 'auto');
   assert.equal(await evaluate(`Array.from(document.getElementById('model-select').options).some(o=>o.value==='new-model')`), false);
   assert.match(await evaluate(`document.getElementById('thread-subtitle').textContent`), /ChatGPT 网页版/);
+  assert.equal(await evaluate(`document.getElementById('chatgpt-model-picker').hidden`), false);
+  assert.equal(await evaluate(`document.getElementById('native-model-control').hidden`), true);
+  assert.equal(await evaluate(`document.getElementById('chatgpt-model-label').textContent`), '选择模型');
+  assert.equal(await evaluate(`document.getElementById('message-input').placeholder`), '询问 ChatGPT');
+  assert.equal(await evaluate(`getComputedStyle(document.querySelector('.composer-footnote')).display`), 'none');
+  await click('#chatgpt-model-button');
+  await until(() => evaluate(`!document.getElementById('chatgpt-model-menu').hidden`));
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#chatgpt-model-menu .chatgpt-model-option-label')).map(e=>e.textContent)`), ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna']);
+  await evaluate(`Array.from(document.querySelectorAll('#chatgpt-model-menu .chatgpt-model-option')).find(e=>e.textContent.includes('GPT-6.3 Astra')).click()`);
+  await until(() => evaluate(`document.getElementById('model-select').value === 'gpt-6.3-astra' && document.getElementById('chatgpt-model-label').textContent === '6.3 Astra' && document.getElementById('chatgpt-model-menu').hidden`));
   await assertReadable('chatgpt conversation light');
-  // Switch model to GPT-6 then send a message and observe streaming.
-  await evaluate(`(()=>{const s=document.getElementById('model-select');s.value='gpt-6';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  // Send a message with the selected model and observe streaming.
   await setComposer('从 Pocket 发给 ChatGPT 的消息');
   await click('#send-button');
   await until(() => evaluate(`document.getElementById('messages').textContent.includes('流式第一句')`));
@@ -944,7 +959,7 @@ try {
   assert.deepEqual(errors, [], 'ChatGPT chat view must not throw client errors');
   console.log(JSON.stringify({ phase: 'chatgpt-web-bridge', mobile, historyListed: true, streamed: true, stopped: true, archivedFiltered: true, codexIsolated: true }));
 
-  // Long ChatGPT history: immediate loading feedback, newest 5 turns first, then 10 turns per cursor page.
+  // Long ChatGPT history: one turn first, then auto-load 5 older turns when scrolling up.
   await evaluate(`document.getElementById('chat-view-mode').click()`);
   await until(() => evaluate(`document.getElementById('history-filter').value === 'chat-all' && Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('超长会话'))`));
   chatGptBridge.getThreadDelay = 500;
@@ -954,33 +969,48 @@ try {
   chatGptBridge.getThreadDelay = 0;
   assert.equal(await evaluate(`document.getElementById('welcome').classList.contains('loading')`), false);
   assert.equal(await evaluate(`document.getElementById('load-older').hidden`), false);
-  assert.match(await evaluate(`document.getElementById('load-older').textContent`), /还有 40 轮/);
+  assert.match(await evaluate(`document.getElementById('load-older').textContent`), /还有 44 轮/);
   const renderedMessages = () => evaluate(`document.querySelectorAll('#message-list .message').length`);
-  assert.equal(await renderedMessages(), 10);
+  assert.equal(await renderedMessages(), 2);
   assert.equal(await evaluate(`document.getElementById('messages').textContent.includes('长对话第 39 轮回答')`), false);
-  assert.equal(await evaluate(`document.querySelectorAll('details.cg-writing-block').length`), 1);
-  assert.equal(await evaluate(`document.querySelector('details.cg-writing-block').open`), false);
+  assert.equal(await evaluate(`document.querySelectorAll('.cg-writing-artifact').length`), 1);
+  assert.equal(await evaluate(`document.querySelectorAll('.cg-writing-card').length`), 1);
   assert.equal(await evaluate(`document.getElementById('messages').textContent.includes('MemoryCite') || document.getElementById('messages').textContent.includes('<WritingBlock')`), false);
-  assert.match(await evaluate(`document.querySelector('details.cg-writing-block').textContent`), /折叠写作卡片/);
+  assert.match(await evaluate(`document.querySelector('.cg-writing-card').textContent`), /折叠写作卡片/);
+  await assertReadable('ChatGPT official layout light');
+  await evaluate(`document.getElementById('theme-toggle').click()`);
+  await until(() => evaluate(`document.documentElement.dataset.theme === 'dark'`));
+  await assertReadable('ChatGPT official layout dark');
+  await evaluate(`document.getElementById('theme-toggle').click()`);
+  await until(() => evaluate(`document.documentElement.dataset.theme === 'light'`));
 
-  await evaluate(`document.getElementById('load-older').click()`);
-  await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 30 轮回答')`));
-  assert.equal(await renderedMessages(), 30);
-  assert.match(await evaluate(`document.getElementById('load-older').textContent`), /还有 30 轮/);
-  await evaluate(`document.getElementById('load-older').click()`);
-  await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 20 轮回答')`));
-  assert.equal(await renderedMessages(), 50);
-  assert.match(await evaluate(`document.getElementById('load-older').textContent`), /还有 20 轮/);
-  await evaluate(`document.getElementById('load-older').click()`);
-  await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 10 轮回答')`));
-  assert.equal(await renderedMessages(), 70);
-  assert.match(await evaluate(`document.getElementById('load-older').textContent`), /还有 10 轮/);
-  await evaluate(`document.getElementById('load-older').click()`);
+  // WritingBlock opens as a right-side artifact panel on desktop (bottom sheet on mobile).
+  await click('.cg-writing-card');
+  await until(() => evaluate(`document.getElementById('files-dialog').open && document.getElementById('files-preview-content').textContent.includes('卡片正文')`));
+  assert.equal(await evaluate(`document.getElementById('files-preview-name').textContent`), '折叠写作卡片');
+  if (mobile) {
+    assert.equal(await evaluate(`document.body.classList.contains('files-side-open')`), false);
+  } else {
+    const artifactPanel = await evaluate(`(()=>{const d=document.getElementById('files-dialog').getBoundingClientRect();const app=document.getElementById('app-view').getBoundingClientRect();return{docked:document.body.classList.contains('files-side-open'),rightAligned:d.right>=innerWidth-1,appEndsBeforePanel:app.right<=d.left+1};})()`);
+    assert.deepEqual(artifactPanel, { docked: true, rightAligned: true, appEndsBeforePanel: true });
+  }
+  await click('#close-files');
+  await until(() => evaluate(`!document.getElementById('files-dialog').open && !document.body.classList.contains('files-side-open')`));
+
+  await evaluate(`(()=>{const v=document.getElementById('messages');v.scrollTop=0;v.dispatchEvent(new WheelEvent('wheel',{deltaY:-100,bubbles:true}));v.dispatchEvent(new Event('scroll'));})()`);
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 39 轮回答') && !document.getElementById('load-older').disabled`));
+  assert.equal(await renderedMessages(), 12);
+  assert.match(await evaluate(`document.getElementById('load-older').textContent`), /还有 39 轮/);
+  for (let page = 0; page < 12 && !(await evaluate(`document.getElementById('load-older').hidden`)); page++) {
+    const before = await renderedMessages();
+    await evaluate(`document.getElementById('load-older').click()`);
+    await until(() => evaluate(`document.querySelectorAll('#message-list .message').length > ${before} && !document.getElementById('load-older').disabled`));
+  }
   await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 0 轮回答') && document.getElementById('load-older').hidden`));
   assert.equal(await renderedMessages(), 90);
   await evaluate(`document.getElementById('codex-view-mode').click()`);
   await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('交互验证'))`));
-  console.log(JSON.stringify({ phase: 'chatgpt-long-history', mobile, loadingState: true, initialMessages: 10, pages: 5, messages: 90, richBlock: true }));
+  console.log(JSON.stringify({ phase: 'chatgpt-long-history', mobile, loadingState: true, initialMessages: 2, autoScrollLoad: true, pages: 10, messages: 90, richBlock: true, artifactPanel: true }));
 
   // Codex native session sections: grouping, move, collapse, rename, reorder, delete and contrast across themes.
   await until(() => evaluate(`!document.getElementById('new-section-button').hidden`));

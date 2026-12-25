@@ -126,7 +126,7 @@ test('relative Markdown images and document links stay in the file preview', () 
   assert.doesNotMatch(html, /target="_blank"|<img|href="(?!#")/);
 });
 
-test('ChatGPT WritingBlock cards stay collapsed while MemoryCite markers are removed', () => {
+test('ChatGPT WritingBlock cards open as right-panel artifacts while MemoryCite markers are removed', () => {
   const html = renderReply([
     '前言',
     '',
@@ -137,15 +137,14 @@ test('ChatGPT WritingBlock cards stay collapsed while MemoryCite markers are rem
     '</WritingBlock>',
     '<MemoryCite />',
   ].join('\n'));
-  assert.match(html, /<details class="cg-writing-block">/);
-  assert.doesNotMatch(html, /<details[^>]*\bopen\b/);
+  assert.match(html, /<div class="cg-writing-artifact"><button type="button" class="cg-writing-card" data-cg-artifact-open aria-label="打开附件：/);
   assert.match(html, /class="cg-writing-title">写给陈龙 &lt;script&gt;alert\(1\)&lt;\/script&gt;<\/span>/);
-  assert.match(html, /<h1>第一版<\/h1>[\s\S]*<strong>正文<\/strong>/);
+  assert.match(html, /<template class="cg-writing-template"><div class="cg-writing-body"><h1>第一版<\/h1>[\s\S]*<strong>正文<\/strong>[\s\S]*<\/div><\/template>/);
   assert.doesNotMatch(html, /<\/?WritingBlock|MemoryCite|<script\b/i);
 
   const inline = renderReply('<WritingBlock variant="chat_message">直接显示</WritingBlock><MemoryCite />');
   assert.match(inline, /<div class="cg-writing-inline"><p>直接显示<\/p>\s*<\/div>/);
-  assert.doesNotMatch(inline, /cg-writing-block|MemoryCite/);
+  assert.doesNotMatch(inline, /cg-writing-artifact|cg-writing-card|MemoryCite/);
 });
 
 test('ChatGPT rich components render a safe static DOM without executable attributes or URLs', () => {

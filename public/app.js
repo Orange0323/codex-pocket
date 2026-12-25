@@ -1,6 +1,6 @@
 'use strict';
 
-const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, loadDiffRenderer, highlightCodeText } = await import('/markdown.bundle.js?v=chatgpt-rich-ui-20261225-1').catch(() => ({}));
+const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, loadDiffRenderer, highlightCodeText } = await import('/markdown.bundle.js?v=chatgpt-official-ui-20261225-1').catch(() => ({}));
 (() => {
   const $ = (id) => document.getElementById(id);
   const mobileLayout = matchMedia('(max-width:680px)');
@@ -93,6 +93,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   let toastTimer;
   let composing = false;
   let lastEscapeAt = 0;
+  let olderScrollArmed = false;
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -486,10 +487,13 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || openingChat || state.autoContinuing || state.ownershipBusy || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || (chat && Boolean(state.activeTurnId)) || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
     $('send-button').setAttribute('aria-label', chat ? '发送消息到 ChatGPT' : steering ? '引导当前任务' : '发送消息');
     $('send-button').title = chat && state.activeTurnId ? 'ChatGPT 正在回答中，请先点停止' : steering ? '发送以引导当前任务' : '发送消息';
-    $('message-input').placeholder = chat ? (state.activeTurnId ? 'ChatGPT 正在回答，可点「停止」结束后再发…' : '给 ChatGPT 发消息…') : steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
+    $('message-input').placeholder = chat ? (state.activeTurnId ? 'ChatGPT 正在回答，可点「停止」结束后再发…' : '询问 ChatGPT') : steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
     $('stop-button').hidden = !state.activeTurnId;
     $('stop-button').disabled = !canWork() || state.stopBusy;
     $('model-select').disabled = !canWork() || modelBusy;
+    $('chatgpt-model-button').disabled = $('model-select').disabled;
+    for (const option of $('chatgpt-model-menu').querySelectorAll('button')) option.disabled = $('model-select').disabled;
+    if ($('model-select').disabled) closeChatModelMenu();
     $('effort-select').disabled = !canWork() || modelBusy;
     $('fast-mode').disabled = !canWork() || modelBusy;
     $('mode-select').disabled = busy;
@@ -1739,6 +1743,12 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   }
   function updateTitle() {
     const chat = state.viewKind === 'chat';
+    $('app-view').dataset.viewKind = chat ? 'chat' : 'codex';
+    document.body.dataset.viewKind = chat ? 'chat' : 'codex';
+    const wordmark = document.querySelector('.sidebar .wordmark-text');
+    if (wordmark) wordmark.textContent = chat ? 'ChatGPT' : 'Codex';
+    const wordmarkLink = document.querySelector('.sidebar .wordmark');
+    if (wordmarkLink) wordmarkLink.setAttribute('aria-label', chat ? 'ChatGPT 首页' : 'Codex 首页');
     const meta = (chat ? state.chatThreads.find((t) => t.id === state.selectedId) : state.threads.find((t) => t.id === state.selectedId)) || state.meta;
     $('thread-title').textContent = state.thread ? meta?.title || state.thread.name || '新会话' : chat ? 'ChatGPT' : '开始一件新事情';
     const workspace = state.workspaces.find((w) => w.id === meta?.workspaceId);
@@ -1753,7 +1763,75 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     $('work-mode-control').hidden = chat;
     $('files-button').textContent = chat ? '▱ 会话附件' : '▱ 工作区文件';
     if (chat && state.meta?.archived) $('thread-subtitle').textContent = '已归档的 ChatGPT 对话（取消归档后可继续发送）';
-    document.title = state.thread ? `${$('thread-title').textContent} · Codex` : 'Codex · 你的远程工作台';
+    document.title = state.thread ? `${$('thread-title').textContent} · ${chat ? 'ChatGPT' : 'Codex'}` : 'Codex · 你的远程工作台';
+    renderChatModelPicker();
+  }
+  function chatModelOptionData() {
+    if (state.chatModels.length) {
+      return state.chatModels.map((model) => ({
+        value: model.model || model.id || '',
+        label: (model.isDefault ? 'Default' : model.menuLabel || model.displayName || model.model || model.id || '模型').replace(/\s+/g, ' ').trim(),
+      })).filter((row) => row.value);
+    }
+    return [...$('model-select').options].map((option) => ({
+      value: option.value,
+      label: option.value === 'auto' ? 'Default' : option.textContent,
+    }));
+  }
+  function shortChatModelLabel(value) {
+    const model = state.chatModels.find((item) => (item.model || item.id) === value);
+    if (!model || model.isDefault || value === 'auto') return '选择模型';
+    const label = model.menuLabel || model.displayName || model.model || model.id || '';
+    return String(label).replace(/^GPT-/i, '').replace(/\s+/g, ' ').trim() || '选择模型';
+  }
+  function closeChatModelMenu({ focusButton = false } = {}) {
+    const menu = $('chatgpt-model-menu');
+    const button = $('chatgpt-model-button');
+    menu.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+    $('chatgpt-model-picker').classList.remove('open');
+    if (focusButton) button.focus();
+  }
+  function renderChatModelPicker() {
+    const chat = state.viewKind === 'chat' || state.meta?.kind === 'chat';
+    $('chatgpt-model-picker').hidden = !chat;
+    $('native-model-control').hidden = chat;
+    closeChatModelMenu();
+    if (!chat) return;
+    const selected = $('model-select').value || 'auto';
+    const rows = chatModelOptionData();
+    const menu = $('chatgpt-model-menu');
+    menu.replaceChildren(el('div', 'chatgpt-model-menu-title', '选择模型'));
+    for (const row of rows) {
+      const button = el('button', 'chatgpt-model-option');
+      button.type = 'button';
+      button.setAttribute('role', 'menuitemradio');
+      button.setAttribute('aria-checked', String(row.value === selected));
+      button.dataset.modelValue = row.value;
+      button.tabIndex = -1;
+      button.append(el('span', 'chatgpt-model-option-label', row.label));
+      if (row.value === selected) button.append(el('span', 'chatgpt-model-check', '✓'));
+      button.addEventListener('click', () => {
+        closeChatModelMenu();
+        $('model-select').value = row.value;
+        $('model-select').dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      menu.append(button);
+    }
+    $('chatgpt-model-label').textContent = shortChatModelLabel(selected);
+    $('chatgpt-model-button').disabled = $('model-select').disabled;
+    for (const button of menu.querySelectorAll('button')) button.disabled = $('model-select').disabled;
+  }
+  function setChatModelMenu(open) {
+    const button = $('chatgpt-model-button');
+    const menu = $('chatgpt-model-menu');
+    if (!open) { closeChatModelMenu(); return; }
+    if (button.disabled) return;
+    menu.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    $('chatgpt-model-picker').classList.add('open');
+    const options = [...menu.querySelectorAll('.chatgpt-model-option')];
+    (options.find((option) => option.getAttribute('aria-checked') === 'true') || options[0])?.focus();
   }
   function renderModels() {
     const chat = state.viewKind === 'chat' || state.meta?.kind === 'chat';
@@ -1767,6 +1845,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     $('effort-select').parentElement.hidden = chat;
     $('fast-control').hidden = chat || $('fast-control').hidden;
     renderEfforts();
+    renderChatModelPicker();
   }
   function defaultModelValue() {
     if (state.viewKind === 'chat' || state.meta?.kind === 'chat') return state.chatModels.find((m) => m.isDefault)?.model || 'auto';
@@ -1785,6 +1864,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       else $('model-select').value = 'auto';
       $('effort-select').parentElement.hidden = true;
       $('fast-control').hidden = true;
+      renderChatModelPicker();
       return;
     }
     $('effort-select').parentElement.hidden = false;
@@ -1793,6 +1873,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     if (model) $('model-select').value = model;
     renderEfforts(meta?.effort || '');
     $('fast-mode').checked = Boolean(meta?.fast && !$('fast-control').hidden);
+    renderChatModelPicker();
   }
   function renderEfforts(preferredEffort = $('effort-select').value) {
     const previous = preferredEffort;
@@ -2491,6 +2572,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     while (next) { const stale = next; next = next.nextSibling; stale.remove(); }
     const retained = new Set(children);
     for (const [key, node] of state.nodes) if (!retained.has(node)) state.nodes.delete(key);
+    if (forceBottom) olderScrollArmed = false;
     if (nearBottom || forceBottom) viewport.scrollTop = viewport.scrollHeight;
   }
   function rememberRequestDraft(requestId, questionId, answer) {
@@ -2979,7 +3061,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   $('desktop-idle').addEventListener('change', () => { $('resume-desktop').disabled = !$('desktop-idle').checked || state.continuing; });
   $('resume-desktop').addEventListener('click', () => continueDesktop('resume'));
   $('fork-desktop').addEventListener('click', () => continueDesktop('fork'));
-  $('load-older').addEventListener('click', async () => {
+  async function loadOlderHistory() {
     if (state.loadingOlder || !state.nextHistoryCursor) return;
     const threadId = state.selectedId, viewport = $('messages'), height = viewport.scrollHeight, top = viewport.scrollTop;
     state.loadingOlder = true; updateComposer();
@@ -2992,7 +3074,21 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       renderMessages(); viewport.scrollTop = top + viewport.scrollHeight - height;
     } catch (error) { toast(errorMessage(error), true); }
     finally { state.loadingOlder = false; updateComposer(); }
+  }
+  $('load-older').addEventListener('click', loadOlderHistory);
+  $('messages').addEventListener('wheel', (event) => { if (event.deltaY < 0) olderScrollArmed = true; }, { passive: true });
+  $('messages').addEventListener('touchstart', () => { olderScrollArmed = true; }, { passive: true });
+  $('messages').addEventListener('pointerdown', () => { olderScrollArmed = true; });
+  $('messages').addEventListener('keydown', (event) => {
+    if (['PageUp', 'ArrowUp', 'Home'].includes(event.key)) olderScrollArmed = true;
   });
+  $('messages').addEventListener('scroll', () => {
+    if (!olderScrollArmed || state.loadingOlder || !state.nextHistoryCursor) return;
+    if ($('messages').scrollTop <= 120) {
+      olderScrollArmed = false;
+      loadOlderHistory();
+    }
+  }, { passive: true });
   function currentAttachments() { return state.attachments.get(state.selectedId) || []; }
   function renderAttachments() {
     const container = $('attachments');
@@ -3130,6 +3226,36 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     const directory = path.split('/').slice(0, -1).join('/');
     await loadFiles(directory);
     await openPreview(meta, { path, name: path.split('/').pop(), size: 0 });
+  }
+  function openChatGptArtifact(button) {
+    const artifact = button.closest('.cg-writing-artifact');
+    const template = artifact?.querySelector(':scope > template.cg-writing-template');
+    if (!template) return;
+    const title = artifact.querySelector('.cg-writing-title')?.textContent?.trim() || '附件';
+    state.filesThread = state.selectedId;
+    state.previewSequence++;
+    state.previewFile = null;
+    $('files-title').textContent = '附件';
+    $('files-description').textContent = '来自 ChatGPT 的附件内容（只读）。';
+    $('files-workspace').textContent = state.meta?.title || 'ChatGPT';
+    $('files-path-form').hidden = true;
+    $('files-list').replaceChildren();
+    $('files-status').textContent = '';
+    $('files-preview-name').textContent = title;
+    $('files-preview-meta').textContent = 'ChatGPT 附件 · 只读';
+    $('files-preview-actions').replaceChildren();
+    $('files-preview-actions').hidden = true;
+    $('files-preview-back').hidden = true;
+    $('files-preview-close').hidden = true;
+    const dialog = $('files-dialog');
+    dialog.classList.remove('side-panel');
+    dialog.classList.add('inline-preview');
+    if (!mobileLayout.matches) document.body.classList.add('files-side-open');
+    if (!dialog.open) dialog.show();
+    const content = el('div', 'files-preview-markdown cg-artifact-panel');
+    content.append(document.importNode(template.content, true));
+    showPreviewContent(content);
+    enhanceCodeBlocks?.(content);
   }
   function previewText(text, name) {
     if (renderReply && /\.(md|markdown)$/i.test(name)) {
@@ -3445,11 +3571,40 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     return false;
   }
   $('message-list').addEventListener('click', async event => {
+    const artifactButton = event.target.closest('[data-cg-artifact-open]');
+    if (artifactButton) { event.preventDefault(); openChatGptArtifact(artifactButton); return; }
     if (await handlePreviewLinkClick(event)) return;
     await copyCodeBlock(event);
   });
   $('files-preview-content').addEventListener('click', copyCodeBlock);
-  $('model-select').addEventListener('change', () => { renderEfforts(); saveThreadPreferences(); });
+  $('model-select').addEventListener('change', () => { renderEfforts(); renderChatModelPicker(); saveThreadPreferences(); });
+  $('chatgpt-model-button').addEventListener('click', () => setChatModelMenu($('chatgpt-model-menu').hidden));
+  $('chatgpt-model-button').addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown') { event.preventDefault(); setChatModelMenu(true); }
+  });
+  $('chatgpt-model-menu').addEventListener('keydown', (event) => {
+    const options = [...$('chatgpt-model-menu').querySelectorAll('.chatgpt-model-option')];
+    const current = options.indexOf(document.activeElement);
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      const next = (current + step + options.length) % options.length;
+      options[next]?.focus();
+    } else if (event.key === 'Home' || event.key === 'End') {
+      event.preventDefault();
+      options[event.key === 'Home' ? 0 : options.length - 1]?.focus();
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeChatModelMenu({ focusButton: true });
+    } else if ((event.key === 'Enter' || event.key === ' ') && current >= 0) {
+      event.preventDefault();
+      options[current].click();
+    }
+  });
+  document.addEventListener('pointerdown', (event) => {
+    if (!$('chatgpt-model-picker').hidden && !$('chatgpt-model-picker').contains(event.target)) closeChatModelMenu();
+  });
   $('effort-select').addEventListener('change', saveThreadPreferences);
   $('fast-mode').addEventListener('change', saveThreadPreferences);
   $('permission-select').addEventListener('change', async () => {
@@ -3547,6 +3702,11 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     previousMessagesHeight = height;
   }).observe(messages);
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('chatgpt-model-menu').hidden) {
+      event.preventDefault();
+      closeChatModelMenu({ focusButton: true });
+      return;
+    }
     const inlinePreview = document.querySelector('dialog.inline-preview[open], dialog.side-panel[open]');
     if (event.key === 'Escape' && inlinePreview) {
       event.preventDefault();

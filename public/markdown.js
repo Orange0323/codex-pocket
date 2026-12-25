@@ -297,7 +297,7 @@ function renderChatGptNode(node, context) {
     const body = chatGptChildren(node, childBlock);
     if (variant === 'chat_message') return `<div class="cg-writing-inline">${body}</div>`;
     const title = chatGptWritingTitle(node);
-    return `<details class="cg-writing-block"><summary class="cg-writing-summary"><span class="cg-writing-icon" aria-hidden="true">▤</span><span class="cg-writing-title">${escapeHtml(title)}</span></summary><div class="cg-writing-body">${body}</div></details>`;
+    return `<div class="cg-writing-artifact"><button type="button" class="cg-writing-card" data-cg-artifact-open aria-label="打开附件：${escapeHtml(title)}"><span class="cg-writing-icon" aria-hidden="true">▤</span><span class="cg-writing-copy"><span class="cg-writing-title">${escapeHtml(title)}</span><span class="cg-writing-hint">ChatGPT 附件</span></span><span class="cg-writing-open" aria-hidden="true">打开 ›</span></button><template class="cg-writing-template"><div class="cg-writing-body">${body}</div></template></div>`;
   }
   if (name === 'Entity') {
     const value = chatGptAttrText(node, 'value');
