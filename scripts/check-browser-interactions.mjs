@@ -54,6 +54,11 @@ class Backend extends EventEmitter {
   ];
   rateLimits = { rateLimits: { limitId: 'codex', primary: { windowDurationMins: 300, usedPercent: 35, resetsAt: 1893456000 }, secondary: { windowDurationMins: 10080, usedPercent: 55, resetsAt: 1896048000 } } };
   thread = { id: 'browser-fixture', turns: [] };
+  sections = [
+    { id: 'sec-pinned', name: 'Pinned', appearance: null },
+    { id: 'sec-existing', name: 'C-本机优化', appearance: null },
+  ];
+  sectionSequence = 0;
   async request(method, params) {
     this.calls.push({ method, params });
     if (method === 'model/list') return { data: [
@@ -62,7 +67,32 @@ class Backend extends EventEmitter {
     ] };
     if (method === 'account/read') return { account: { type: 'chatgpt', planType: 'plus' } };
     if (method === 'account/rateLimits/read') return this.rateLimits;
-    if (method === 'thread/list') return { data: this.desktopThread && !params.archived ? [{ ...this.desktopThread, turns: [] }] : [], nextCursor: null };
+    if (method === 'thread/list') return { data: this.desktopThread && !params.archived ? [{ ...this.desktopThread, section: this.sections.find(s => s.id === this.desktopThread.section?.id) || this.desktopThread.section || null, turns: [] }] : [], nextCursor: null };
+    if (method === 'threadSection/list') return { data: this.sections.map(section => ({ ...section })), nextCursor: null };
+    if (method === 'threadSection/create') {
+      const section = { id: `sec-browser-${++this.sectionSequence}`, name: params.name, appearance: null };
+      this.sections.push(section);
+      return { section };
+    }
+    if (method === 'threadSection/update') {
+      const section = this.sections.find(item => item.id === params.sectionId);
+      if (section) section.name = params.name;
+      return { section };
+    }
+    if (method === 'threadSection/delete') {
+      this.sections = this.sections.filter(item => item.id !== params.sectionId);
+      for (const thread of [this.thread, this.desktopThread]) {
+        if (thread?.section?.id === params.sectionId) thread.section = null;
+      }
+      return {};
+    }
+    if (method === 'thread/section/move') {
+      const target = [this.thread, this.desktopThread].find(item => item?.id === params.threadId);
+      const section = params.sectionId ? this.sections.find(item => item.id === params.sectionId) || null : null;
+      if (target) target.section = section ? { ...section } : null;
+      this.emit('notification', { method: 'thread/section/changed', params: { threadId: params.threadId, sectionId: params.sectionId || null } });
+      return {};
+    }
     if (method === 'thread/read' && params.threadId === 'desktop-1') return { thread: this.desktopThread };
     if (method === 'thread/resume' && params.threadId === 'desktop-1') {
       if (this.resumeDelay) await pause(this.resumeDelay);
@@ -158,14 +188,27 @@ const chatGptBridge = {
       ],
     }],
     ['cg-2', { meta: { id: 'cg-2', title: '已归档的 ChatGPT 对话', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: true, updatedAt: 2000 }, turns: [] }],
+    ['cg-long', {
+      meta: { id: 'cg-long', title: '超长会话', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 4000 },
+      turns: Array.from({ length: 45 }, (_, index) => ({
+        id: `cg-long-turn-${index}`,
+        status: 'completed',
+        items: [
+          { id: `cg-long-u-${index}`, type: 'userMessage', content: [{ type: 'text', text: `长对话第 ${index} 轮问题` }] },
+          { id: `cg-long-a-${index}`, type: 'agentMessage', text: `长对话第 ${index} 轮回答` },
+        ],
+      })),
+    }],
   ]),
   running: new Map(),
+  getThreadDelay: 0,
   calls: [],
   cdp: { close() {} },
   async listThreads() { this.calls.push('listThreads'); return [...this.threads.values()].map((x) => ({ ...x.meta })); },
   async getModels() { return [{ id: 'auto', model: 'auto', displayName: 'Auto（自动选择）', isDefault: true, supportedReasoningEfforts: [] }, { id: 'gpt-6', model: 'gpt-6', displayName: 'GPT-6', isDefault: false, supportedReasoningEfforts: [] }]; },
   async getThread(id) {
     this.calls.push(['getThread', id]);
+    if (this.getThreadDelay) await pause(this.getThreadDelay);
     if (!this.threads.has(id)) throw new Error('missing chatgpt thread');
     const entry = this.threads.get(id);
     return { thread: { id, turns: structuredClone(entry.turns) }, meta: { ...entry.meta } };
@@ -244,6 +287,9 @@ try {
   assert.match(await evaluate(`document.getElementById('usage-weekly-reset').textContent`), /重置$/);
   assert.equal(await evaluate(`document.getElementById('model-select').value`), 'new-model');
   assert.equal(await evaluate(`document.getElementById('effort-select').value`), 'ultra');
+  assert.equal(await evaluate(`document.querySelector('.sidebar .wordmark-text')?.textContent`), 'Codex');
+  assert.equal(await evaluate(`Boolean(document.querySelector('.sidebar .brand-mark'))`), false);
+  assert.equal(await evaluate(`Boolean(document.querySelector('#boot-view .boot-spinner'))`), true);
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
   await until(() => evaluate(`document.getElementById('thread-title').textContent==='交互验证' && document.getElementById('model-select').value==='new-model'`));
   await evaluate(`window.__preferenceThreadButton = Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证'))`);
@@ -895,6 +941,103 @@ try {
   assert.equal(await evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('ChatGPT'))`), false);
   assert.deepEqual(errors, [], 'ChatGPT chat view must not throw client errors');
   console.log(JSON.stringify({ phase: 'chatgpt-web-bridge', mobile, historyListed: true, streamed: true, stopped: true, archivedFiltered: true, codexIsolated: true }));
+
+  // Long ChatGPT history: immediate loading feedback, newest 20 turns first, older turns load by cursor.
+  await evaluate(`document.getElementById('chat-view-mode').click()`);
+  await until(() => evaluate(`document.getElementById('history-filter').value === 'chat-all' && Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('超长会话'))`));
+  chatGptBridge.getThreadDelay = 500;
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e => e.textContent.includes('超长会话')).click()`);
+  await until(() => evaluate(`document.getElementById('welcome-title').textContent === '正在读取会话…' && document.getElementById('welcome').classList.contains('loading')`));
+  await until(() => evaluate(`document.getElementById('thread-title').textContent === '超长会话' && document.getElementById('messages').textContent.includes('长对话第 44 轮回答')`), { timeout: 10000 });
+  chatGptBridge.getThreadDelay = 0;
+  assert.equal(await evaluate(`document.getElementById('welcome').classList.contains('loading')`), false);
+  assert.equal(await evaluate(`document.getElementById('load-older').hidden`), false);
+  const renderedMessages = () => evaluate(`document.querySelectorAll('#message-list .message').length`);
+  assert.equal(await renderedMessages(), 40);
+  await evaluate(`document.getElementById('load-older').click()`);
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 24 轮回答')`));
+  assert.equal(await renderedMessages(), 80);
+  await evaluate(`document.getElementById('load-older').click()`);
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 0 轮回答') && document.getElementById('load-older').hidden`));
+  assert.equal(await renderedMessages(), 90);
+  await evaluate(`document.getElementById('codex-view-mode').click()`);
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('交互验证'))`));
+  console.log(JSON.stringify({ phase: 'chatgpt-long-history', mobile, loadingState: true, pages: 3, messages: 90 }));
+
+  // Codex native session sections: grouping, move, collapse, rename, reorder, delete and contrast across themes.
+  await until(() => evaluate(`!document.getElementById('new-section-button').hidden`));
+  assert.equal(await evaluate(`Array.from(document.querySelectorAll('.thread-section')).some(s=>s.dataset.sectionId==='sec-existing' && s.textContent.includes('C-本机优化'))`), true);
+  await assertReadable('existing sections light');
+  if (mobile && !(await evaluate(`document.body.classList.contains('sidebar-open')`))) {
+    await click('#menu-toggle');
+    await pause(350);
+  }
+  await click('#new-section-button');
+  await until(() => evaluate(`document.getElementById('section-dialog').open`));
+  await evaluate(`(()=>{const input=document.getElementById('section-name');input.value='B-API管理';input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await assertReadable('create section dialog');
+  await click('#section-save');
+  await until(() => evaluate(`!document.getElementById('section-dialog').open && Array.from(document.querySelectorAll('.thread-section')).some(s=>s.textContent.includes('B-API管理'))`));
+
+  const targetRow = `Array.from(document.querySelectorAll('.thread-row')).find(r=>r.textContent.includes('第二个会话'))`;
+  await until(() => evaluate(`Boolean((${targetRow})?.querySelector('.thread-action.thread-section'))`));
+  await evaluate(`(${targetRow}).querySelector('.thread-action.thread-section').click()`);
+  await until(() => evaluate(`document.getElementById('section-picker-dialog').open`));
+  await evaluate(`(()=>{const radio=Array.from(document.querySelectorAll('#section-picker-list input[name="section-target"]')).find(i=>i.nextElementSibling?.textContent==='B-API管理');radio.checked=true;radio.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+  await assertReadable('section picker dialog');
+  await click('#section-picker-save');
+  await until(() => evaluate(`(()=>{const sec=Array.from(document.querySelectorAll('.thread-section')).find(s=>s.textContent.includes('B-API管理'));return Boolean(sec?.querySelector('.thread-button')?.textContent.includes('第二个会话'));})()`));
+  const movedBackend = backend.calls.findLast(call => call.method === 'thread/section/move' && call.params.threadId === 'second-thread');
+  assert.ok(movedBackend && movedBackend.params.sectionId === backend.sections.find(s => s.name === 'B-API管理').id);
+
+  // Moving a thread into a section inside "未分区" moves it out of 未分区.
+  assert.equal(await evaluate(`(()=>{const un=Array.from(document.querySelectorAll('.thread-section')).find(s=>s.dataset.sectionId==='__unsectioned__');return !un || !un.textContent.includes('第二个会话');})()`), true);
+
+  // Collapse and expand the section via its header.
+  const targetSection = `Array.from(document.querySelectorAll('.thread-section')).find(s=>s.textContent.includes('B-API管理'))`;
+  await evaluate(`(${targetSection}).querySelector('.thread-section-toggle').click()`);
+  await until(() => evaluate(`(()=>{const s=${targetSection};return s.querySelector('.thread-section-toggle').getAttribute('aria-expanded')==='false' && !s.querySelector('.thread-section-body');})()`));
+  await evaluate(`(${targetSection}).querySelector('.thread-section-toggle').click()`);
+  await until(() => evaluate(`(${targetSection}).querySelector('.thread-section-toggle').getAttribute('aria-expanded')==='true'`));
+
+  // Open the section more menu for contrast, rename via dialog, then reorder.
+  await evaluate(`(${targetSection}).querySelector('.section-more').click()`);
+  await until(() => evaluate(`Boolean((${targetSection}).querySelector('.section-menu'))`));
+  await assertReadable('section menu light');
+  await click('#theme-toggle');
+  await until(() => evaluate(`document.documentElement.dataset.theme === 'dark'`));
+  await assertReadable('section menu dark');
+  await evaluate(`(${targetSection}).querySelector('.section-menu-rename').click()`);
+  await until(() => evaluate(`document.getElementById('section-dialog').open`));
+  await evaluate(`(()=>{const input=document.getElementById('section-name');input.value='B-API管理（重命名）';input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await assertReadable('rename section dark dialog');
+  await click('#section-save');
+  await until(() => evaluate(`!document.getElementById('section-dialog').open && Array.from(document.querySelectorAll('.thread-section')).some(s=>s.textContent.includes('B-API管理（重命名）'))`));
+  await click('#theme-toggle');
+  await until(() => evaluate(`document.documentElement.dataset.theme === 'light'`));
+
+  // Picker "new section" flow creates a section and immediately moves the selected thread into it.
+  await evaluate(`(${targetRow}).querySelector('.thread-action.thread-section').click()`);
+  await until(() => evaluate(`document.getElementById('section-picker-dialog').open`));
+  await click('#section-picker-create');
+  await until(() => evaluate(`!document.getElementById('section-picker-dialog').open && document.getElementById('section-dialog').open`));
+  await evaluate(`(()=>{document.getElementById('section-name').value='新建即移入分区';})()`);
+  await click('#section-save');
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-section')).some(s=>s.textContent.includes('新建即移入分区') && s.querySelector('.thread-button')?.textContent.includes('第二个会话'))`));
+
+  // Delete both temporary sections and confirm thread returns to unsectioned list.
+  await evaluate(`window.confirm = () => true`);
+  for (const name of ['B-API管理（重命名）', '新建即移入分区']) {
+    const secExpr = `Array.from(document.querySelectorAll('.thread-section')).find(s=>s.textContent.includes(${JSON.stringify(name)}))`;
+    await evaluate(`(${secExpr}).querySelector('.section-more').click()`);
+    await until(() => evaluate(`Boolean((${secExpr}).querySelector('.section-menu-delete'))`));
+    await evaluate(`(${secExpr}).querySelector('.section-menu-delete').click()`);
+    await until(() => evaluate(`!Array.from(document.querySelectorAll('.thread-section')).some(s=>s.textContent.includes(${JSON.stringify(name)}))`));
+  }
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('第二个会话'))`));
+  await assertReadable('sections after cleanup');
+  assert.deepEqual(errors, [], 'Session sections must not throw client errors');
+  console.log(JSON.stringify({ phase: 'codex-session-sections', mobile, created: true, moved: true, collapsed: true, renamed: true, deleted: true, contrastClean: true }));
   console.log(JSON.stringify({ phase: 'submitted', mobile, errors: errors.map(e => e.text) }));
   assert.equal(errors.length, 0);
   }

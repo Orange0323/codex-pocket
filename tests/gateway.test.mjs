@@ -28,6 +28,9 @@ class FakeBackend extends EventEmitter {
   skills = [];
   skillCwd = null;
   skillErrors = [];
+  sections = [];
+  sectionSequence = 0;
+  sectionUnsupported = false;
   compactHook = null;
   lifecycle = [];
   async request(method, params) {
@@ -41,6 +44,36 @@ class FakeBackend extends EventEmitter {
     }
     if (method === 'thread/goal/clear') return { cleared: this.goals.delete(params.threadId) };
     if (method === 'thread/list') return { data: [...this.threads.values()].filter(t => Boolean(t.archived) === params.archived).map(t => ({ ...t, turns: [] })), nextCursor: null };
+    if (method === 'threadSection/list') {
+      if (this.sectionUnsupported) throw new Error(`Unexpected fake method: ${method}`);
+      return { data: this.sections.map(section => ({ ...section })), nextCursor: null };
+    }
+    if (method === 'threadSection/create') {
+      if (this.sectionUnsupported) throw new Error(`Unexpected fake method: ${method}`);
+      const section = { id: `section-${++this.sectionSequence}`, name: params.name, appearance: null };
+      this.sections.push(section);
+      return { section };
+    }
+    if (method === 'threadSection/update') {
+      if (this.sectionUnsupported) throw new Error(`Unexpected fake method: ${method}`);
+      const section = this.sections.find(item => item.id === params.sectionId);
+      if (section && params.name) section.name = params.name;
+      return { section };
+    }
+    if (method === 'threadSection/delete') {
+      if (this.sectionUnsupported) throw new Error(`Unexpected fake method: ${method}`);
+      this.sections = this.sections.filter(item => item.id !== params.sectionId);
+      for (const thread of this.threads.values()) if (thread.section?.id === params.sectionId) thread.section = null;
+      return {};
+    }
+    if (method === 'thread/section/move') {
+      if (this.sectionUnsupported) throw new Error(`Unexpected fake method: ${method}`);
+      const thread = this.threads.get(params.threadId);
+      const section = params.sectionId ? this.sections.find(item => item.id === params.sectionId) || null : null;
+      if (thread) thread.section = section;
+      this.emit('notification', { method: 'thread/section/changed', params: { threadId: params.threadId, sectionId: params.sectionId || null } });
+      return {};
+    }
     if (method === 'thread/turns/list') {
       const all = [...this.threads.get(params.threadId).turns].reverse(), start = Number(params.cursor || 0), end = start + params.limit;
       return { data: all.slice(start, end), nextCursor: end < all.length ? String(end) : null };
@@ -2018,6 +2051,35 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   assert.equal(f.backend.calls.filter((c) => c.method === 'turn/start').length, 0);
 });
 
+test('ChatGPT history opens newest 20 turns and pages older turns without refetching through thread/open', async t => {
+  const f = await fixture(t);
+  const turns = Array.from({ length: 45 }, (_, index) => ({
+    id: `cg-turn-${index}`,
+    status: 'completed',
+    items: [
+      { id: `cg-u-${index}`, type: 'userMessage', content: [{ type: 'text', text: `问题 ${index}` }] },
+      { id: `cg-a-${index}`, type: 'agentMessage', text: `回答 ${index}` },
+    ],
+  }));
+  f.cgFake.threads.set('cg-long', {
+    meta: { id: 'cg-long', title: '超长会话', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 9000 },
+    turns,
+  });
+  const client = await f.connect();
+  const list = await client.rpc('chatgpt/list');
+  assert.ok(list.threads.some(thread => thread.id === 'cg-long'));
+  const first = await client.rpc('thread/open', { threadId: 'cg-long', metaSource: 'chatgpt' });
+  assert.deepEqual(first.thread.turns.map(turn => turn.id), turns.slice(-20).map(turn => turn.id));
+  assert.equal(first.nextCursor, '25');
+  const second = await client.rpc('thread/more', { threadId: 'cg-long', cursor: first.nextCursor });
+  assert.deepEqual(second.thread.turns.map(turn => turn.id), turns.slice(5, 25).map(turn => turn.id));
+  assert.equal(second.nextCursor, '5');
+  const third = await client.rpc('thread/more', { threadId: 'cg-long', cursor: second.nextCursor });
+  assert.deepEqual(third.thread.turns.map(turn => turn.id), turns.slice(0, 5).map(turn => turn.id));
+  assert.equal(third.nextCursor, null);
+  await assert.rejects(client.rpc('thread/more', { threadId: 'cg-long', cursor: 'not-a-number' }), /历史分页参数无效/);
+});
+
 test('ChatGPT draft handoff only removes the matching draft and never returns null conversationId on failure', async t => {
   class MultiDraftBridge extends FakeChatGptBridge {
     startTurn(params) {
@@ -2219,4 +2281,73 @@ test('thread/open and history metadata prefer live Codex thread name over stale 
   f.backend.emit('notification', { method: 'thread/name/updated', params: { threadId: 'desktop-1', threadName: 'Renamed via notify' } });
   const boot = await client.rpc('bootstrap');
   assert.equal(boot.threads.find(x => x.id === 'desktop-1').title, 'Renamed via notify');
+});
+
+test('Codex thread sections list, create, rename, move, reorder, protect Pinned and delete through native backend protocol', async t => {
+  const f = await fixture(t, { historyEnabled: true });
+  f.backend.sections.push(
+    { id: 'sec-pinned', name: 'Pinned', appearance: null },
+    { id: 'sec-a', name: 'A-记忆系统', appearance: null },
+    { id: 'sec-b', name: 'B-API管理', appearance: null },
+  );
+  f.backend.threads.get('desktop-1').section = f.backend.sections[1];
+  const client = await f.connect();
+  const boot = await client.rpc('bootstrap');
+  assert.equal(boot.sectionsSupported, true);
+  assert.deepEqual(boot.sections.map(section => section.id), ['sec-pinned', 'sec-a', 'sec-b']);
+  assert.equal(boot.threads.find(thread => thread.id === 'desktop-1').section.id, 'sec-a');
+
+  const created = await client.rpc('sections/create', { name: '  C-本机优化\n ' });
+  assert.equal(created.section.name, 'C-本机优化');
+  await assert.rejects(client.rpc('sections/create', { name: 'a-记忆系统' }), { code: 'SECTION_EXISTS' });
+  await assert.rejects(client.rpc('sections/create', { name: '   ' }), { code: 'INVALID_SECTION_NAME' });
+
+  const renamed = await client.rpc('sections/update', { sectionId: created.section.id, name: 'C-本地工具优化' });
+  assert.equal(renamed.section.name, 'C-本地工具优化');
+
+  const moveNotice = client.event('sections/changed');
+  const moved = await client.rpc('thread/section/move', { threadId: 'desktop-1', sectionId: created.section.id });
+  assert.equal(moved.sectionId, created.section.id);
+  await moveNotice;
+  const afterMove = await client.rpc('history/sync');
+  assert.equal(afterMove.threads.find(thread => thread.id === 'desktop-1').section.name, 'C-本地工具优化');
+  assert.equal(f.backend.threads.get('desktop-1').section.id, created.section.id);
+
+  const reordered = await client.rpc('sections/reorder', { sectionIds: [created.section.id, 'sec-b', 'sec-a'] });
+  assert.deepEqual(reordered.sections.map(section => section.id), [created.section.id, 'sec-b', 'sec-a', 'sec-pinned']);
+
+  await assert.rejects(client.rpc('sections/delete', { sectionId: 'sec-pinned' }), { code: 'PROTECTED_SECTION' });
+  await assert.rejects(client.rpc('sections/update', { sectionId: 'sec-pinned', name: '不能改名' }), { code: 'PROTECTED_SECTION' });
+  assert.deepEqual(await client.rpc('sections/delete', { sectionId: created.section.id }), { deleted: true });
+  assert.equal(f.backend.threads.get('desktop-1').section, null);
+  const afterDelete = await client.rpc('bootstrap');
+  assert.equal(afterDelete.threads.find(thread => thread.id === 'desktop-1').section, null);
+  assert.ok(!afterDelete.sections.some(section => section.id === created.section.id));
+
+  await assert.rejects(client.rpc('thread/section/move', { threadId: 'desktop-1', sectionId: 'missing-section' }), { code: 'SECTION_NOT_FOUND' });
+  await assert.rejects(client.rpc('thread/section/move', { threadId: 'missing-thread', sectionId: null }), { code: 'NOT_FOUND' });
+
+  const unsectioned = await client.rpc('thread/section/move', { threadId: 'desktop-1', sectionId: null });
+  assert.equal(unsectioned.sectionId, null);
+});
+
+test('external thread/section/changed notifications update Pocket grouping and old backends keep sections hidden', async t => {
+  const f = await fixture(t, { historyEnabled: true });
+  f.backend.sections.push({ id: 'sec-1', name: '外部同步分区', appearance: null });
+  const client = await f.connect();
+  await client.rpc('bootstrap');
+  const changed = client.event('threads/changed');
+  f.backend.threads.get('desktop-1').section = f.backend.sections[0];
+  f.backend.emit('notification', { method: 'thread/section/changed', params: { threadId: 'desktop-1', sectionId: 'sec-1' } });
+  await changed;
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const synced = await client.rpc('history/sync');
+  assert.equal(synced.threads.find(thread => thread.id === 'desktop-1').section.id, 'sec-1');
+
+  f.backend.sectionUnsupported = true;
+  await client.rpc('history/sync');
+  const boot = await client.rpc('bootstrap');
+  assert.equal(boot.sectionsSupported, false);
+  assert.deepEqual(boot.sections, []);
+  await assert.rejects(client.rpc('thread/section/move', { threadId: 'desktop-1', sectionId: 'sec-1' }), { code: 'SECTIONS_UNSUPPORTED' });
 });

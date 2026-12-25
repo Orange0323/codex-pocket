@@ -12,14 +12,14 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/pocket-icon-180.png">
   <script src="/appearance.js?v=dual-appearance-3"></script>
-  <link rel="stylesheet" href="/styles.css?v=dual-appearance-3">
-  <script src="/app.js?v=dual-appearance-3" type="module"></script>
+  <link rel="stylesheet" href="/styles.css?v=sections-brand-chat-20261225-2">
+  <script src="/app.js?v=sections-brand-chat-20261225-2" type="module"></script>
 </head>
 <body>
   <section id="login-view" class="login-view" hidden>
     <div class="login-decoration" aria-hidden="true"><span></span><span></span><span></span></div>
     <form id="login-form" class="login-card">
-      <div class="brand-mark" aria-hidden="true">p.</div>
+      <div class="brand-wordmark" aria-hidden="true">Codex</div>
       <p class="eyebrow">YOUR PERSONAL WORKSPACE</p>
       <h1>把工作台，带在身边。</h1>
       <p class="login-copy">连接家里的 Codex，随时接着做。<br>使用家里电脑生成的访问密码登录。</p>
@@ -34,14 +34,14 @@
   <div id="app-view" class="app-shell" hidden>
     <button id="sidebar-scrim" class="sidebar-scrim" aria-label="关闭会话列表" hidden></button>
     <aside id="sidebar" class="sidebar" aria-label="会话导航">
-      <div class="sidebar-heading"><a class="wordmark" href="/" aria-label="Pocket 首页"><span class="brand-mark small" aria-hidden="true">p.</span><span>Pocket<span class="wordmark-sub">个人工作台</span></span></a><button id="sidebar-close" class="icon-button mobile-menu" type="button" aria-label="关闭会话列表">×</button></div>
+      <div class="sidebar-heading"><a class="wordmark" href="/" aria-label="Codex 首页"><span class="wordmark-text">Codex</span><span class="wordmark-caret" aria-hidden="true">⌄</span></a><button id="sidebar-close" class="icon-button mobile-menu" type="button" aria-label="关闭会话列表">×</button></div>
       <div class="thread-modes" role="group" aria-label="工作台模式"><button id="codex-view-mode" type="button" aria-pressed="true">Codex</button><button id="chat-view-mode" type="button" aria-pressed="false">聊天</button></div>
       <button id="new-thread" class="button new-thread"><span aria-hidden="true">＋</span> <span id="new-thread-label">新建会话</span> <span class="shortcut" aria-hidden="true">N</span></button>
       <label class="search-wrap"><span class="sr-only">搜索会话</span><span aria-hidden="true">⌕</span><input id="thread-search" type="search" placeholder="搜索会话" autocomplete="off"></label>
       <div class="history-filters"><select id="history-filter" aria-label="会话来源"><option value="all">全部会话</option><option value="desktop">桌面历史</option><option value="web">网页会话</option><option value="archived">已归档</option></select><button id="sync-history" class="text-button" type="button" title="立即重新读取本机 Codex 保存的会话目录">刷新本机历史</button></div><select id="history-workspace" class="history-workspace" aria-label="筛选会话工作区"><option value="">所有工作区</option></select><p id="history-status" class="history-status" role="status"></p>
       <div class="section-caption ownership-caption">
         <span class="ownership-caption-title">你的会话 <span id="ownership-summary" class="ownership-summary">Pocket 0</span></span>
-        <span class="ownership-caption-actions"><span id="thread-count">0</span><button id="ownership-switch-button" class="ownership-switch-button" type="button" disabled title="灰色=未占用，蓝色=待切换，绿色=Pocket 占用中">强制切换</button></span>
+        <span class="ownership-caption-actions"><button id="new-section-button" class="text-button section-create-button" type="button" hidden title="新建会话分区">＋ 分区</button><span id="thread-count">0</span><button id="ownership-switch-button" class="ownership-switch-button" type="button" disabled title="灰色=未占用，蓝色=待切换，绿色=Pocket 占用中">强制切换</button></span>
       </div>
       <nav id="thread-list" class="thread-list" aria-label="会话列表"></nav>
       <button id="workspaces-button" class="network-button workspaces-button" type="button"><span class="network-icon" aria-hidden="true">▱</span><span class="network-button-copy"><strong>工作区</strong><small id="workspaces-sidebar-status">家里电脑上的项目</small></span><span id="workspaces-count" class="workspace-count-badge">0</span></button>
@@ -98,7 +98,7 @@
       </div>
     </main>
   </div>
-  <div id="boot-view" class="boot-view" role="status"><div class="brand-mark">p.</div><p>正在打开你的工作台…</p></div>
+  <div id="boot-view" class="boot-view" role="status"><div class="boot-spinner" aria-hidden="true"></div><p>正在打开你的工作台…</p></div>
   <dialog id="goal-dialog" class="new-thread-dialog goal-dialog" aria-labelledby="goal-dialog-title"><form id="goal-form"><div class="dialog-heading"><h2 id="goal-dialog-title">持续目标 /goal</h2><button id="goal-close" class="icon-button" type="button" aria-label="关闭目标设置">×</button></div><p>Codex 会持续推进这个目标。你可以继续补充要求，也可以暂停或清除目标。</p><label for="goal-input">要完成的目标</label><textarea id="goal-input" rows="4" maxlength="4000" required placeholder="描述要达到的结果…"></textarea><label for="goal-budget">Token 预算（可选）</label><input id="goal-budget" type="number" min="1" step="1" placeholder="留空，不设置预算上限"><p id="goal-error" class="inline-error" role="alert" hidden></p><div class="dialog-actions"><button id="goal-save" class="button primary" type="submit">开始 / 更新目标</button></div></form></dialog>
   <dialog id="usage-dialog" class="new-thread-dialog usage-dialog" aria-labelledby="usage-title">
     <div class="dialog-heading"><h2 id="usage-title">Codex 周额度</h2><button id="usage-close" class="icon-button" type="button" aria-label="关闭额度面板">×</button></div>
@@ -138,6 +138,26 @@
   </dialog>
   <dialog id="files-dialog" class="files-dialog" aria-labelledby="files-title"><div class="dialog-heading"><h2 id="files-title">工作区文件</h2><button id="close-files" class="icon-button" type="button" aria-label="关闭文件面板">×</button></div><p id="files-workspace" class="muted"></p><p id="files-description" class="muted">选择文件进行只读预览，也可下载或附加到当前消息。上传文件保存在此工作区的 .pocket-uploads 文件夹。</p><div class="files-layout"><section class="files-browser" aria-label="目录与文件"><form id="files-path-form" class="files-path-form"><button id="files-up" class="button secondary" type="button" aria-label="上一级目录">↑</button><input id="files-path" aria-label="工作区内相对目录" placeholder="工作区根目录（可输入相对目录）"><button class="button secondary" type="submit">打开</button></form><div class="files-list-tools"><p id="files-status" role="status"></p><button id="files-refresh" class="text-button" type="button">刷新</button></div><div id="files-list" class="files-list"></div></section><section id="files-preview-pane" class="files-preview-pane" aria-label="文件预览"><div class="files-preview-heading"><strong id="files-preview-name" class="files-preview-name">选择文件以预览</strong><button id="files-preview-back" class="text-button" type="button" hidden>← 返回文件列表</button><button id="files-preview-close" class="icon-button" type="button" aria-label="关闭预览" hidden>×</button></div><p id="files-preview-meta" class="files-preview-meta muted">支持文本、Markdown、常见图片和 PDF，均为只读。</p><div id="files-preview-actions" class="files-preview-actions" hidden></div><div id="files-preview-content" class="files-preview-content"><p class="files-preview-empty">从左侧选择一个文件。</p></div></section></div><div class="dialog-actions"><button id="files-upload" class="button primary" type="button">上传文件</button></div></dialog>
   <dialog id="continue-dialog" class="new-thread-dialog" aria-labelledby="continue-title"><div class="dialog-heading"><h2 id="continue-title">让 Pocket 接着聊</h2><button id="close-continue" class="icon-button" type="button" aria-label="关闭续聊选项">×</button></div><p>继续原会话会把新消息写回同一份历史。本机 Codex 与 Pocket 不能同时在这段会话中发起任务；切回桌面前，请先关闭 Pocket 顶栏的占用开关。</p><label class="handoff-confirm"><input id="desktop-idle" type="checkbox">我已结束本机 Codex 这段会话的任务，并改在 Pocket 继续</label><p id="continue-error" class="inline-error" role="alert" hidden></p><div class="dialog-actions"><button id="fork-desktop" class="button secondary" type="button">保留原会话，分支续聊</button><button id="resume-desktop" class="button primary" type="button" disabled>继续原会话</button></div><p class="muted">只有上方“分支续聊”按钮才会创建新分支。</p><hr><p class="muted">强制切换只接管并恢复原会话 ID，绝不自动创建分支。若本机 Codex 仍持有写入锁，请彻底退出并重新启动 Codex Desktop 后重试。</p><div class="dialog-actions"><button id="force-takeover" class="button secondary" type="button">强制切到 Pocket</button></div></dialog>
-  <dialog id="guide-dialog" class="new-thread-dialog" aria-labelledby="guide-title"><div class="dialog-heading"><h2 id="guide-title">Pocket 使用引导</h2><button id="close-guide" class="icon-button" type="button" aria-label="关闭使用引导">×</button></div><ol class="guide-steps"><li><strong>选择工作区与会话</strong><span>左侧列出 Codex 桌面历史、网页会话和聊天；顶栏可切换 Codex / 聊天模式。</span></li><li><strong>发送消息与附件</strong><span>上传、拖入或粘贴图片；回复里的工作区文件路径会在当前页面打开内联预览，不打断会话。</span></li><li><strong>运行中继续引导</strong><span>任务运行时仍可输入并发送，新消息会引导当前回合；连按 Esc 两次可停止任务。</span></li><li><strong>处理线程占用</strong><span>顶栏开关显示 Pocket 是否占用线程。关闭即刻让给本机 Codex，重新开启需要确认本机已停止。</span></li></ol><div class="dialog-actions"><button id="close-guide-action" class="button primary" type="button">知道了</button></div></dialog>  <div id="toast" class="toast" role="status" hidden></div>
+  <dialog id="guide-dialog" class="new-thread-dialog" aria-labelledby="guide-title"><div class="dialog-heading"><h2 id="guide-title">Pocket 使用引导</h2><button id="close-guide" class="icon-button" type="button" aria-label="关闭使用引导">×</button></div><ol class="guide-steps"><li><strong>选择工作区与会话</strong><span>左侧列出 Codex 桌面历史、网页会话和聊天；顶栏可切换 Codex / 聊天模式。</span></li><li><strong>发送消息与附件</strong><span>上传、拖入或粘贴图片；回复里的工作区文件路径会在当前页面打开内联预览，不打断会话。</span></li><li><strong>运行中继续引导</strong><span>任务运行时仍可输入并发送，新消息会引导当前回合；连按 Esc 两次可停止任务。</span></li><li><strong>会话分区</strong><span>在 Codex 视图左侧可新建、重命名、排序和折叠分区，并把会话移动到分区；与 Codex Desktop 共用同一套分区数据。</span></li><li><strong>处理线程占用</strong><span>顶栏开关显示 Pocket 是否占用线程。关闭即刻让给本机 Codex，重新开启需要确认本机已停止。</span></li></ol><div class="dialog-actions"><button id="close-guide-action" class="button primary" type="button">知道了</button></div></dialog>
+  <dialog id="section-dialog" class="new-thread-dialog section-dialog" aria-labelledby="section-dialog-title">
+    <form id="section-form">
+      <div class="dialog-heading"><h2 id="section-dialog-title">新建分区</h2><button id="section-close" class="icon-button" type="button" aria-label="关闭分区编辑">×</button></div>
+      <label for="section-name">分区名称</label>
+      <input id="section-name" name="section-name" type="text" maxlength="80" autocomplete="off" placeholder="例如：A-记忆系统" required>
+      <p id="section-error" class="inline-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button id="section-cancel" class="button secondary" type="button">取消</button><button id="section-save" class="button primary" type="submit">保存</button></div>
+    </form>
+  </dialog>
+  <dialog id="section-picker-dialog" class="new-thread-dialog section-picker-dialog" aria-labelledby="section-picker-title">
+    <form id="section-picker-form">
+      <div class="dialog-heading"><h2 id="section-picker-title">移动到分区</h2><button id="section-picker-close" class="icon-button" type="button" aria-label="关闭分区选择">×</button></div>
+      <p>把「<span id="section-picker-thread"></span>」移动到：</p>
+      <p id="section-picker-empty" class="muted" hidden>还没有分区，可以先新建一个。</p>
+      <div id="section-picker-list" class="section-picker-list" role="radiogroup" aria-label="选择分区"></div>
+      <p id="section-picker-error" class="inline-error" role="alert" hidden></p>
+      <div class="dialog-actions"><button id="section-picker-create" class="button secondary" type="button">＋ 新建分区</button><button id="section-picker-cancel" class="button secondary" type="button">取消</button><button id="section-picker-save" class="button primary" type="submit">移动</button></div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>

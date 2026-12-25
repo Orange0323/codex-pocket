@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ChatGptBridge, parseConversationSse, slugFromModelLabel } from '../lib/chatgpt-bridge.mjs';
 
 function sseLines(lines) {
@@ -240,4 +243,55 @@ test('withUiLock serializes concurrent UI operations without deadlock on rejecti
     b.withUiLock(async () => { order.push('B-start'); order.push('B-end'); }),
   ]);
   assert.deepEqual(order, ['A-start', 'A-end', 'B-start', 'B-end']);
+});
+
+test('getThread caches parsed history in memory and on disk, invalidates on list version change and reuses after rename', async t => {
+  const cacheDir = await mkdtemp(join(tmpdir(), 'pocket-chat-cache-'));
+  t.after(async () => { await rm(cacheDir, { recursive: true, force: true }); });
+  const conversationId = 'cache-conv-1';
+  const detail = {
+    title: '缓存测试会话',
+    update_time: 1700000000,
+    is_archived: false,
+    current_node: 'node-2',
+    mapping: {
+      'node-1': { id: 'node-1', parent: null, children: ['node-2'], message: { id: 'node-1', author: { role: 'user' }, create_time: 1, content: { content_type: 'text', parts: ['你好'] } } },
+      'node-2': { id: 'node-2', parent: 'node-1', children: [], message: { id: 'node-2', author: { role: 'assistant' }, channel: 'final', create_time: 2, content: { content_type: 'text', parts: ['世界'] } } },
+    },
+  };
+  let fetches = 0;
+  const makeBridge = () => {
+    const bridge = new ChatGptBridge({ cacheDir });
+    bridge.threadsCache.set(conversationId, { id: conversationId, title: '缓存测试会话', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 1700000000000 });
+    bridge.callInPage = async (body) => { if (!body.includes("method: 'PATCH'")) fetches++; return structuredClone(detail); };
+    return bridge;
+  };
+  const first = makeBridge();
+  const opened = await first.getThread(conversationId);
+  assert.equal(fetches, 1);
+  assert.equal(opened.thread.turns.length, 1);
+  assert.equal(opened.thread.turns[0].items[1].text, '世界');
+  await first.getThread(conversationId);
+  assert.equal(fetches, 1, 'memory cache must avoid a second 6MB fetch');
+  for (let i = 0; i < 50; i++) {
+    try { await readFile(join(cacheDir, conversationId + '.json'), 'utf8'); break; } catch { await new Promise(resolve => setTimeout(resolve, 10)); }
+  }
+  const second = makeBridge();
+  const diskHit = await second.getThread(conversationId);
+  assert.equal(fetches, 1, 'new bridge instance must reuse disk cache while list version is unchanged');
+  assert.equal(diskHit.thread.turns[0].items[1].text, '世界');
+  second.threadsCache.set(conversationId, { ...second.threadsCache.get(conversationId), updatedAt: 1700000001000 });
+  await second.getThread(conversationId);
+  assert.equal(fetches, 2, 'a newer list version must invalidate stale history cache');
+  second.threadsCache.set(conversationId, { ...second.threadsCache.get(conversationId), updatedAt: Date.now() });
+  await second.renameThread(conversationId, '改名后仍命中');
+  const beforeRenameFetch = fetches;
+  const renamed = await second.getThread(conversationId);
+  assert.equal(fetches, beforeRenameFetch, 'rename must keep the cached turns valid');
+  assert.equal(renamed.meta.title, '改名后仍命中');
+  second.invalidateThreadDetail(conversationId);
+  await second.getThread(conversationId);
+  assert.equal(fetches, beforeRenameFetch + 1);
+  await first.flushThreadDetailCache();
+  await second.flushThreadDetailCache();
 });

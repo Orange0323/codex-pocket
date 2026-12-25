@@ -23,7 +23,17 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       : (claude ? '#FAF8F5' : '#F6F7FB');
   }
   const pendingWorkspaceKey = 'codex-pocket:pending-workspace';
+  const collapsedSectionsKey = 'codex-pocket:collapsed-sections';
   const postRequestHeaders = { 'X-Pocket-Request': '1' };
+  function readCollapsedSections() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(collapsedSectionsKey) || '[]');
+      return new Set(Array.isArray(saved) ? saved.filter(id => typeof id === 'string' && id.length <= 200) : []);
+    } catch { return new Set(); }
+  }
+  function saveCollapsedSections() {
+    try { localStorage.setItem(collapsedSectionsKey, JSON.stringify([...state.collapsedSections])); } catch {}
+  }
   function readSavedThreadId() {
     let id = null;
     try { id = sessionStorage.getItem(selectedThreadKey); } catch { /* Fall back to the shared initial choice. */ }
@@ -73,8 +83,10 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     attachments: new Map(), uploading: false, filesPath: '', filesThread: null, filesSequence: 0,
     previewSequence: 0, previewFile: null,
     threadLockBusy: false, renamingThreadId: null, ownershipPending: new Set(), ownershipBusy: false,
+    sections: [], sectionsSupported: false, collapsedSections: readCollapsedSections(),
+    sectionMenuId: '', sectionEditing: null, sectionPickerThread: null, pendingSectionThreadId: null,
     history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false, autoContinuing: false,
-    sharedBackend: false,
+    sharedBackend: false, openingChatId: null,
   };
   const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const quotaPercent = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -297,6 +309,9 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         ++state.clashLoadSequence;
         state.clashLoading = false;
         applyClashStatus(message.params);
+      } else if (message.method === 'sections/changed') {
+        applySectionData(message.params);
+        renderThreads();
       } else if (message.method === 'workspaces/changed') {
         ++state.workspaceLoadSequence;
         state.workspacesLoading = false;
@@ -436,9 +451,10 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   function updateComposer() {
     const compacting = Boolean(state.selectedId && state.compacting.has(state.selectedId));
     const activeTurn = Boolean(state.activeTurnId);
-    const busy = activeTurn || state.sending || compacting || state.goalBusy || state.permissionSaving || state.autoContinuing || state.ownershipBusy;
     const chat = state.viewKind === 'chat';
-    const modelBusy = state.sending || compacting || state.goalBusy || state.permissionSaving || state.autoContinuing || state.ownershipBusy || state.creating || state.uploading || state.needsHandoff || (chat && activeTurn);
+    const openingChat = chat && Boolean(state.selectedId) && state.openingChatId === state.selectedId;
+    const busy = activeTurn || state.sending || compacting || openingChat || state.goalBusy || state.permissionSaving || state.autoContinuing || state.ownershipBusy;
+    const modelBusy = state.sending || compacting || openingChat || state.goalBusy || state.permissionSaving || state.autoContinuing || state.ownershipBusy || state.creating || state.uploading || state.needsHandoff || (chat && activeTurn);
     const archived = Boolean(state.selectedId && state.meta?.archived);
     const steering = Boolean(state.activeTurnId && !state.needsHandoff && !archived);
     const releasableThread = Boolean(state.selectedId && !chat && state.meta && (state.meta.source === 'desktop' || state.meta.source === 'web'));
@@ -467,7 +483,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     $('goal-button').hidden = chat;
     $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy || archived || state.ownershipBusy;
     renderGoal();
-    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || state.autoContinuing || state.ownershipBusy || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || (chat && Boolean(state.activeTurnId)) || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
+    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || openingChat || state.autoContinuing || state.ownershipBusy || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || (chat && Boolean(state.activeTurnId)) || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
     $('send-button').setAttribute('aria-label', chat ? '发送消息到 ChatGPT' : steering ? '引导当前任务' : '发送消息');
     $('send-button').title = chat && state.activeTurnId ? 'ChatGPT 正在回答中，请先点停止' : steering ? '发送以引导当前任务' : '发送消息';
     $('message-input').placeholder = chat ? (state.activeTurnId ? 'ChatGPT 正在回答，可点「停止」结束后再发…' : '给 ChatGPT 发消息…') : steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
@@ -477,7 +493,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     $('effort-select').disabled = !canWork() || modelBusy;
     $('fast-mode').disabled = !canWork() || modelBusy;
     $('mode-select').disabled = busy;
-    $('attach-button').disabled = !canWork() || state.autoContinuing || state.ownershipBusy || state.uploading || compacting || state.goalBusy || state.permissionSaving;
+    $('attach-button').disabled = !canWork() || state.autoContinuing || state.ownershipBusy || state.uploading || compacting || openingChat || state.goalBusy || state.permissionSaving;
     if (state.sharedBackend) state.needsHandoff = false;
     $('handoff-banner').hidden = state.sharedBackend || !state.needsHandoff;
     $('release-banner').hidden = true;
@@ -493,6 +509,9 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       guidance.hidden = false;
     } else if (state.autoContinuing) {
       guidance.replaceChildren(el('span', '', '正在继续原会话，完成后即可直接发送…'));
+      guidance.hidden = false;
+    } else if (openingChat) {
+      guidance.replaceChildren(el('span', '', '正在读取 ChatGPT 会话历史，首次打开大对话可能需要几十秒；完成后会缓存。'));
       guidance.hidden = false;
     } else if (compacting) {
       guidance.replaceChildren(el('span', '', '正在整理上下文，完成后可继续发送；不会启动新的模型回合。'));
@@ -510,7 +529,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       guidance.replaceChildren(); guidance.hidden = true;
     }
     const waiting = [...state.requests.values()].some((r) => r.params?.threadId === state.selectedId);
-    $('activity-text').textContent = waiting ? '等待你确认…' : compacting ? '正在整理上下文…' : state.ownershipBusy ? '正在切换会话…' : state.sending ? '正在发送…' : '正在处理…';
+    $('activity-text').textContent = waiting ? '等待你确认…' : compacting ? '正在整理上下文…' : openingChat ? '正在读取会话历史…' : state.ownershipBusy ? '正在切换会话…' : state.sending ? '正在发送…' : '正在处理…';
     if ($('network-dialog').open) updateClashControls();
     renderOwnershipControls();
     renderSlashMenu();
@@ -690,6 +709,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   }
   function applyWorkspaceData(data) {
     if (!data || typeof data !== 'object') return;
+    applySectionData(data);
     if (Array.isArray(data.workspaces)) state.workspaces = data.workspaces.filter((workspace) => workspace && typeof workspace.id === 'string');
     const management = data.workspaceManagement || data.management;
     if (management && typeof management === 'object') state.workspaceManagement = management;
@@ -1057,6 +1077,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     ++state.openSequence;
     ++state.skillsSequence;
     state.selectedId = null;
+    state.openingChatId = null;
     state.thread = null;
     state.meta = null;
     state.needsHandoff = false; state.nextHistoryCursor = null;
@@ -1125,6 +1146,322 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     closeSidebar();
     if (!mobileLayout.matches) $('message-input').focus();
   }
+  function applySectionData(data) {
+    if (!data || typeof data !== 'object') return;
+    if (Array.isArray(data.sections)) {
+      state.sections = data.sections
+        .filter(section => section && typeof section.id === 'string' && typeof section.name === 'string')
+        .map(section => ({ id: section.id, name: section.name, appearance: section.appearance || null }));
+      const byId = new Map(state.sections.map(section => [section.id, section]));
+      for (const thread of state.threads) {
+        const section = thread.section?.id ? byId.get(thread.section.id) : null;
+        if (section) thread.section = { ...thread.section, name: section.name, appearance: section.appearance };
+      }
+      if (state.meta?.section?.id) {
+        const section = byId.get(state.meta.section.id);
+        if (section) state.meta.section = { ...state.meta.section, name: section.name, appearance: section.appearance };
+      }
+    }
+    if (typeof data.sectionsSupported === 'boolean') state.sectionsSupported = data.sectionsSupported;
+  }
+  function expandSectionForThread(thread) {
+    const id = thread?.section?.id || thread?.sectionId || state.meta?.section?.id || null;
+    if (id && state.collapsedSections.delete(id)) saveCollapsedSections();
+  }
+  function sectionForThread(thread) {
+    const id = thread?.section?.id || thread?.sectionId || null;
+    return id ? state.sections.find(section => section.id === id) || null : null;
+  }
+  function sectionDisplayName(section) {
+    return section.name === 'Pinned' ? '置顶' : section.name;
+  }
+  function renderThreadRow(thread, chat) {
+    if (state.renamingThreadId === thread.id) return threadRenameRow(thread);
+    const button = el('button', `thread-button${thread.id === state.selectedId ? ' active' : ''}`);
+    button.type = 'button';
+    button.disabled = state.autoContinuing || state.ownershipBusy;
+    button.setAttribute('aria-current', thread.id === state.selectedId ? 'page' : 'false');
+    const body = el('span', 'thread-button-body');
+    body.append(el('span', 'thread-name', thread.title || '新会话'));
+    const workspace = state.workspaces.find((w) => w.id === thread.workspaceId);
+    const secondary = [chat ? '聊天' : thread.source === 'desktop' ? '桌面' : thread.continuedFrom ? '网页续聊' : '网页', workspace?.name, formatDate(thread.updatedAt)].filter(Boolean).join(' · ');
+    if (secondary) body.append(el('span', 'thread-time', secondary));
+    button.append(body);
+    const count = [...state.requests.values()].filter((r) => r.params?.threadId === thread.id).length;
+    if (count) { const badge = el('span', 'pending-count', count); badge.title = `${count} 项待确认`; button.append(badge); }
+    button.addEventListener('click', () => openThread(thread.id));
+    const row = el('div', 'thread-row');
+    const rename = el('button', 'thread-action thread-rename', '改名');
+    rename.type = 'button';
+    rename.disabled = state.autoContinuing || state.ownershipBusy;
+    rename.title = `重命名 ${thread.title || '新会话'}`;
+    rename.setAttribute('aria-label', rename.title);
+    rename.addEventListener('click', event => {
+      event.stopPropagation();
+      state.renamingThreadId = thread.id;
+      renderThreads();
+      requestAnimationFrame(() => {
+        const input = $('thread-list').querySelector('.thread-rename-input');
+        input?.focus();
+        input?.select();
+      });
+    });
+    if (!chat) {
+      const archive = el('button', 'thread-action thread-archive', thread.archived ? '还原' : '归档');
+      archive.type = 'button';
+      archive.disabled = state.autoContinuing || state.ownershipBusy;
+      archive.title = thread.archived ? `取消归档 ${thread.title || '新会话'}` : `归档 ${thread.title || '新会话'}`;
+      archive.setAttribute('aria-label', archive.title);
+      archive.addEventListener('click', async event => {
+        event.stopPropagation();
+        await toggleArchive(thread);
+      });
+      const ownership = el('button', `ownership-toggle ${threadOwnershipState(thread)}`);
+      ownership.type = 'button';
+      ownership.setAttribute('role', 'switch');
+      ownership.setAttribute('aria-checked', String(threadOwnershipState(thread) !== 'off'));
+      ownership.setAttribute('aria-label', `${thread.title || '新会话'} 的 Pocket 占用开关`);
+      ownership.title = threadOwnershipState(thread) === 'held' ? 'Pocket 占用中，点击释放给本机'
+        : threadOwnershipState(thread) === 'pending' ? '直接接管未成功，待重启 Desktop 时接管；点击取消'
+          : '点击直接接管；若接不上会标记为待重启';
+      ownership.disabled = state.autoContinuing || state.ownershipBusy || thread.archived;
+      const ownershipTrack = el('span', 'ownership-track');
+      ownershipTrack.append(el('span', 'ownership-thumb'));
+      ownership.append(ownershipTrack);
+      ownership.addEventListener('click', event => {
+        event.stopPropagation();
+        toggleThreadOwnership(thread);
+      });
+      ownership.hidden = state.sharedBackend;
+      const sectionButton = el('button', 'thread-action thread-section', '▤');
+      sectionButton.type = 'button';
+      sectionButton.disabled = state.autoContinuing || state.ownershipBusy || !state.sectionsSupported;
+      sectionButton.hidden = !state.sectionsSupported;
+      sectionButton.title = `移动到分区：${thread.title || '新会话'}`;
+      sectionButton.setAttribute('aria-label', sectionButton.title);
+      sectionButton.addEventListener('click', event => { event.stopPropagation(); openSectionPicker(thread); });
+      row.append(button, ownership, rename, archive, sectionButton);
+    } else {
+      const archive = el('button', 'thread-action thread-archive', thread.archived ? '还原' : '归档');
+      archive.type = 'button';
+      archive.disabled = state.autoContinuing || state.ownershipBusy || thread.draft;
+      archive.title = thread.archived ? `取消归档 ${thread.title || '对话'}` : `归档 ${thread.title || '对话'}`;
+      archive.setAttribute('aria-label', archive.title);
+      archive.addEventListener('click', async (event) => { event.stopPropagation(); await toggleArchive(thread); });
+      row.append(button, archive, rename);
+    }
+    return row;
+  }
+  function renderThreadSection(section, rows, { canManage = true, index = 0, total = 1, searching = false } = {}) {
+    const collapsed = state.collapsedSections.has(section.id) && !rows.some(thread => thread.id === state.renamingThreadId);
+    const displayName = sectionDisplayName(section);
+    const node = el('section', 'thread-section');
+    node.dataset.sectionId = section.id;
+    const head = el('div', `thread-section-head${state.sectionMenuId === section.id ? ' menu-open' : ''}`);
+    const toggle = el('button', 'thread-section-toggle');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.setAttribute('aria-label', `${collapsed ? '展开' : '折叠'}分区 ${displayName}`);
+    toggle.append(el('span', 'section-chevron', collapsed ? '▸' : '▾'));
+    toggle.append(el('span', 'section-name', displayName));
+    toggle.append(el('span', 'section-count', String(rows.length)));
+    toggle.addEventListener('click', () => toggleSectionCollapsed(section.id));
+    head.append(toggle);
+    if (canManage) {
+      const rename = el('button', 'section-action section-rename', '✎');
+      rename.type = 'button';
+      rename.title = `重命名分区 ${section.name}`;
+      rename.setAttribute('aria-label', rename.title);
+      rename.addEventListener('click', event => { event.stopPropagation(); state.sectionMenuId = ''; openSectionDialog(section); });
+      const more = el('button', 'section-action section-more', '⋯');
+      more.type = 'button';
+      more.title = `分区操作 ${section.name}`;
+      more.setAttribute('aria-label', more.title);
+      more.addEventListener('click', event => {
+        event.stopPropagation();
+        state.sectionMenuId = state.sectionMenuId === section.id ? '' : section.id;
+        renderThreads();
+      });
+      head.append(rename, more);
+      if (state.sectionMenuId === section.id) {
+        const menu = el('div', 'section-menu');
+        menu.setAttribute('role', 'menu');
+        const addAction = (className, label, action, disabled = false) => {
+          const item = el('button', className, label);
+          item.type = 'button';
+          item.setAttribute('role', 'menuitem');
+          item.disabled = disabled;
+          item.addEventListener('click', event => { event.stopPropagation(); action(); });
+          menu.append(item);
+        };
+        addAction('section-menu-up', '上移', () => moveSection(section.id, -1), index <= 0);
+        addAction('section-menu-down', '下移', () => moveSection(section.id, 1), index >= total - 1);
+        addAction('section-menu-rename', '重命名', () => { state.sectionMenuId = ''; openSectionDialog(section); });
+        addAction('section-menu-delete danger', '删除分区', () => { state.sectionMenuId = ''; deleteSection(section); });
+        head.append(menu);
+      }
+    }
+    node.append(head);
+    if (!collapsed) {
+      const body = el('div', 'thread-section-body');
+      if (rows.length) for (const thread of rows) body.append(renderThreadRow(thread, false));
+      else if (!searching) body.append(el('p', 'section-empty', '此分区还没有会话'));
+      node.append(body);
+    }
+    return node;
+  }
+  function toggleSectionCollapsed(id) {
+    if (state.collapsedSections.has(id)) state.collapsedSections.delete(id);
+    else state.collapsedSections.add(id);
+    saveCollapsedSections();
+    renderThreads();
+  }
+  function openSectionDialog(section = null) {
+    state.sectionEditing = section?.id || null;
+    $('section-dialog-title').textContent = section ? '重命名分区' : '新建分区';
+    $('section-name').value = section?.name || '';
+    $('section-error').hidden = true;
+    $('section-save').disabled = false;
+    $('section-dialog').showModal();
+    requestAnimationFrame(() => { $('section-name').focus(); $('section-name').select(); });
+  }
+  function closeSectionDialog() {
+    state.sectionEditing = null;
+    state.pendingSectionThreadId = null;
+    $('section-dialog').close();
+  }
+  function closeSectionPicker() {
+    state.sectionPickerThread = null;
+    $('section-picker-dialog').close();
+  }
+  async function submitSectionForm(event) {
+    event.preventDefault();
+    const name = $('section-name').value.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const error = $('section-error');
+    error.hidden = true;
+    if (!name || name.length > 80) { error.textContent = '分区名称需为 1 到 80 个字符。'; error.hidden = false; return; }
+    const editing = state.sectionEditing;
+    const save = $('section-save');
+    save.disabled = true;
+    try {
+      if (editing) {
+        const result = await rpc('sections/update', { sectionId: editing, name });
+        const updated = result.section || { id: editing, name };
+        state.sections = state.sections.map(section => section.id === editing ? { ...section, ...updated } : section);
+        for (const thread of state.threads) if (thread.section?.id === editing) thread.section = { ...thread.section, name: updated.name };
+        if (state.meta?.section?.id === editing) state.meta.section = { ...state.meta.section, name: updated.name };
+        toast('已重命名分区。');
+      } else {
+        const result = await rpc('sections/create', { name });
+        const created = result.section;
+        state.sections = [...state.sections, created];
+        state.sectionsSupported = true;
+        if (state.pendingSectionThreadId) {
+          const threadId = state.pendingSectionThreadId;
+          state.pendingSectionThreadId = null;
+          try {
+            await rpc('thread/section/move', { threadId, sectionId: created.id });
+            const thread = state.threads.find(item => item.id === threadId);
+            if (thread) thread.section = { id: created.id, name: created.name };
+            if (state.meta?.id === threadId) state.meta.section = { id: created.id, name: created.name };
+            state.collapsedSections.delete(created.id);
+            saveCollapsedSections();
+          } catch (moveError) { toast(errorMessage(moveError), true); }
+        }
+        toast('已新建分区。');
+      }
+      $('section-dialog').close();
+      renderThreads();
+    } catch (submitError) {
+      error.textContent = errorMessage(submitError);
+      error.hidden = false;
+    } finally { save.disabled = false; }
+  }
+  function openSectionPicker(thread) {
+    state.sectionPickerThread = thread.id;
+    $('section-picker-thread').textContent = thread.title || '新会话';
+    $('section-picker-error').hidden = true;
+    const list = $('section-picker-list');
+    list.replaceChildren();
+    const selectable = state.sections.filter(section => section.name !== 'Pinned');
+    const currentId = thread.section?.id || thread.sectionId || '';
+    const addOption = (value, label) => {
+      const option = el('label', 'section-pick-option');
+      const input = el('input');
+      input.type = 'radio'; input.name = 'section-target'; input.value = value;
+      input.checked = value === currentId || (!currentId && value === '');
+      option.append(input, el('span', '', label));
+      list.append(option);
+    };
+    for (const section of selectable) addOption(section.id, section.name);
+    addOption('', '未分区');
+    $('section-picker-empty').hidden = selectable.length > 0;
+    $('section-picker-save').disabled = selectable.length === 0;
+    $('section-picker-dialog').showModal();
+    requestAnimationFrame(() => { list.querySelector('input:checked')?.focus(); });
+  }
+  async function submitSectionPicker(event) {
+    event.preventDefault();
+    const threadId = state.sectionPickerThread;
+    const selected = $('section-picker-list').querySelector('input[name="section-target"]:checked');
+    if (!threadId || !selected) return;
+    const sectionId = selected.value || null;
+    const section = sectionId ? state.sections.find(item => item.id === sectionId) || null : null;
+    const error = $('section-picker-error');
+    error.hidden = true;
+    const save = $('section-picker-save');
+    save.disabled = true;
+    try {
+      await rpc('thread/section/move', { threadId, sectionId });
+      const thread = state.threads.find(item => item.id === threadId);
+      if (thread) thread.section = section ? { id: section.id, name: section.name } : null;
+      if (state.meta?.id === threadId) state.meta.section = section ? { id: section.id, name: section.name } : null;
+      if (sectionId) { state.collapsedSections.delete(sectionId); saveCollapsedSections(); }
+      state.sectionPickerThread = null;
+      $('section-picker-dialog').close();
+      renderThreads();
+      toast(section ? '已移动到分区。' : '已移出分区。');
+    } catch (moveError) {
+      error.textContent = errorMessage(moveError);
+      error.hidden = false;
+    } finally { save.disabled = false; }
+  }
+  async function moveSection(id, direction) {
+    const previous = state.sections;
+    const next = [...state.sections];
+    const custom = next.filter(section => section.name !== 'Pinned');
+    const index = custom.findIndex(section => section.id === id);
+    const neighbor = custom[index + direction];
+    if (!neighbor) return;
+    const a = next.findIndex(section => section.id === id), b = next.findIndex(section => section.id === neighbor.id);
+    [next[a], next[b]] = [next[b], next[a]];
+    state.sections = next;
+    state.sectionMenuId = '';
+    renderThreads();
+    try {
+      const result = await rpc('sections/reorder', { sectionIds: next.map(section => section.id) });
+      if (Array.isArray(result.sections)) state.sections = result.sections;
+      renderThreads();
+    } catch (error) {
+      state.sections = previous;
+      toast(errorMessage(error), true);
+      renderThreads();
+    }
+  }
+  async function deleteSection(section) {
+    if (!window.confirm(`删除分区「${section.name}」？分区内的会话会保留并移到未分区。`)) return;
+    try {
+      await rpc('sections/delete', { sectionId: section.id });
+      state.sections = state.sections.filter(item => item.id !== section.id);
+      for (const thread of state.threads) if (thread.section?.id === section.id) thread.section = null;
+      if (state.meta?.section?.id === section.id) state.meta.section = null;
+      state.collapsedSections.delete(section.id);
+      saveCollapsedSections();
+      state.sectionMenuId = '';
+      renderThreads();
+      toast('已删除分区，会话已移到未分区。');
+    } catch (error) { toast(errorMessage(error), true); }
+  }
   function renderThreads() {
     pruneOwnershipPending();
     const chat = state.viewKind === 'chat';
@@ -1164,79 +1501,47 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         (!options.value || thread.workspaceId === options.value)));
     renderOwnershipControls();
     $('thread-count').textContent = threads.length;
-    if (!threads.length) list.append(el('p', 'thread-empty', query ? '没有找到匹配的会话。' : chat ? state.chatLoading ? '正在读取你的 ChatGPT 历史会话…' : state.chatError || '这里还没有 ChatGPT 对话，直接输入问题开始第一段吧。' : '这里会留下你的想法。\n开始第一段会话吧。'));
+    const newSection = $('new-section-button');
+    newSection.hidden = chat || !state.sectionsSupported;
+    newSection.disabled = !canWork() || state.autoContinuing || state.ownershipBusy;
+    if (!threads.length) {
+      list.append(el('p', 'thread-empty', query ? '没有找到匹配的会话。' : chat ? state.chatLoading ? '正在读取你的 ChatGPT 历史会话…' : state.chatError || '这里还没有 ChatGPT 对话，直接输入问题开始第一段吧。' : '这里会留下你的想法。\n开始第一段会话吧。'));
+      return;
+    }
+    const grouped = !chat && state.sectionsSupported && state.sections.length > 0;
+    if (!grouped) {
+      for (const thread of threads) list.append(renderThreadRow(thread, chat));
+      return;
+    }
+    const bySection = new Map(state.sections.map(section => [section.id, []]));
+    const unsectioned = [];
     for (const thread of threads) {
-      if (state.renamingThreadId === thread.id) {
-        list.append(threadRenameRow(thread));
-        continue;
-      }
-      const button = el('button', `thread-button${thread.id === state.selectedId ? ' active' : ''}`);
-      button.type = 'button';
-      button.disabled = state.autoContinuing || state.ownershipBusy;
-      button.setAttribute('aria-current', thread.id === state.selectedId ? 'page' : 'false');
-      const body = el('span', 'thread-button-body');
-      body.append(el('span', 'thread-name', thread.title || '新会话'));
-      const workspace = state.workspaces.find((w) => w.id === thread.workspaceId);
-      const secondary = [chat ? '聊天' : thread.source === 'desktop' ? '桌面' : thread.continuedFrom ? '网页续聊' : '网页', workspace?.name, formatDate(thread.updatedAt)].filter(Boolean).join(' · ');
-      if (secondary) body.append(el('span', 'thread-time', secondary));
-      button.append(body);
-      const count = [...state.requests.values()].filter((r) => r.params?.threadId === thread.id).length;
-      if (count) { const badge = el('span', 'pending-count', count); badge.title = `${count} 项待确认`; button.append(badge); }
-      button.addEventListener('click', () => openThread(thread.id));
-      const row = el('div', 'thread-row');
-      const rename = el('button', 'thread-action thread-rename', '改名');
-      rename.type = 'button';
-      rename.disabled = state.autoContinuing || state.ownershipBusy;
-      rename.title = `重命名 ${thread.title || '新会话'}`;
-      rename.setAttribute('aria-label', rename.title);
-      rename.addEventListener('click', event => {
-        event.stopPropagation();
-        state.renamingThreadId = thread.id;
-        renderThreads();
-        requestAnimationFrame(() => {
-          const input = $('thread-list').querySelector('.thread-rename-input');
-          input?.focus();
-          input?.select();
-        });
-      });
-      if (!chat) {
-        const archive = el('button', 'thread-action thread-archive', thread.archived ? '还原' : '归档');
-        archive.type = 'button';
-        archive.disabled = state.autoContinuing || state.ownershipBusy;
-        archive.title = thread.archived ? `取消归档 ${thread.title || '新会话'}` : `归档 ${thread.title || '新会话'}`;
-        archive.setAttribute('aria-label', archive.title);
-        archive.addEventListener('click', async event => {
-          event.stopPropagation();
-          await toggleArchive(thread);
-        });
-        const ownership = el('button', `ownership-toggle ${threadOwnershipState(thread)}`);
-        ownership.type = 'button';
-        ownership.setAttribute('role', 'switch');
-        ownership.setAttribute('aria-checked', String(threadOwnershipState(thread) !== 'off'));
-        ownership.setAttribute('aria-label', `${thread.title || '新会话'} 的 Pocket 占用开关`);
-        ownership.title = threadOwnershipState(thread) === 'held' ? 'Pocket 占用中，点击释放给本机'
-          : threadOwnershipState(thread) === 'pending' ? '直接接管未成功，待重启 Desktop 时接管；点击取消'
-            : '点击直接接管；若接不上会标记为待重启';
-        ownership.disabled = state.autoContinuing || state.ownershipBusy || thread.archived;
-        const ownershipTrack = el('span', 'ownership-track');
-        ownershipTrack.append(el('span', 'ownership-thumb'));
-        ownership.append(ownershipTrack);
-        ownership.addEventListener('click', event => {
-          event.stopPropagation();
-          toggleThreadOwnership(thread);
-        });
-        ownership.hidden = state.sharedBackend;
-        row.append(button, ownership, rename, archive);
-      } else {
-        const archive = el('button', 'thread-action thread-archive', thread.archived ? '还原' : '归档');
-        archive.type = 'button';
-        archive.disabled = state.autoContinuing || state.ownershipBusy || thread.draft;
-        archive.title = thread.archived ? `取消归档 ${thread.title || '对话'}` : `归档 ${thread.title || '对话'}`;
-        archive.setAttribute('aria-label', archive.title);
-        archive.addEventListener('click', async (event) => { event.stopPropagation(); await toggleArchive(thread); });
-        row.append(button, archive, rename);
-      }
-      list.append(row);
+      const section = sectionForThread(thread);
+      if (section && bySection.has(section.id)) bySection.get(section.id).push(thread);
+      else unsectioned.push(thread);
+    }
+    const filtering = Boolean(query) || filter !== 'all' || Boolean(options.value);
+    const visible = state.sections.filter(section => {
+      const rows = bySection.get(section.id) || [];
+      if (section.name === 'Pinned' && !rows.length) return false;
+      if (filtering && !rows.length) return false;
+      return true;
+    });
+    if (!visible.length) {
+      for (const thread of threads) list.append(renderThreadRow(thread, false));
+      return;
+    }
+    const customAll = state.sections.filter(section => section.name !== 'Pinned');
+    for (const section of visible) {
+      list.append(renderThreadSection(section, bySection.get(section.id) || [], {
+        canManage: section.name !== 'Pinned',
+        index: customAll.findIndex(item => item.id === section.id),
+        total: customAll.length,
+        searching: filtering,
+      }));
+    }
+    if (unsectioned.length) {
+      list.append(renderThreadSection({ id: '__unsectioned__', name: '未分区' }, unsectioned, { canManage: false, searching: filtering }));
     }
   }
   function threadIsHeld(thread) {
@@ -1438,13 +1743,14 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     $('chat-view-mode').setAttribute('aria-pressed', String(chat));
     $('codex-view-mode').setAttribute('aria-pressed', String(!chat));
     $('new-thread-label').textContent = chat ? '新建聊天' : '新建会话';
-    $('welcome-title').textContent = chat ? '今天想聊点什么？' : '今天，想一起做点什么？';
-    $('welcome-copy').textContent = chat ? '这里连接的是你 ChatGPT 账号的真实会话，历史、发送与停止都与 ChatGPT 网页版实时同步。' : '选一个工作区，开始提问、整理思路或推进任务。';
+    const openingChat = chat && Boolean(state.selectedId) && state.openingChatId === state.selectedId;
+    $('welcome-title').textContent = openingChat ? '正在读取会话…' : chat ? '今天想聊点什么？' : '今天，想一起做点什么？';
+    $('welcome-copy').textContent = openingChat ? '正在从家里的 ChatGPT 浏览器同步历史；首次打开大对话可能需要几十秒，之后会使用缓存。' : chat ? '这里连接的是你 ChatGPT 账号的真实会话，历史、发送与停止都与 ChatGPT 网页版实时同步。' : '选一个工作区，开始提问、整理思路或推进任务。';
     $('starter-grid').hidden = chat;
     $('work-mode-control').hidden = chat;
     $('files-button').textContent = chat ? '▱ 会话附件' : '▱ 工作区文件';
     if (chat && state.meta?.archived) $('thread-subtitle').textContent = '已归档的 ChatGPT 对话（取消归档后可继续发送）';
-    document.title = state.thread ? `${$('thread-title').textContent} · Pocket` : 'Pocket · 你的远程工作台';
+    document.title = state.thread ? `${$('thread-title').textContent} · Codex` : 'Codex · 你的远程工作台';
   }
   function renderModels() {
     const chat = state.viewKind === 'chat' || state.meta?.kind === 'chat';
@@ -1539,18 +1845,30 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     }
   }
   async function openChatThread(threadId, { reconnect = false } = {}) {
+    if (state.openingChatId === threadId && state.selectedId === threadId) return true;
     const sequence = ++state.openSequence;
+    const sameThread = state.selectedId === threadId;
     if (state.selectedId && state.selectedId !== threadId) state.drafts.set(state.selectedId, $('message-input').value);
+    state.openingChatId = threadId;
+    state.selectedId = threadId;
+    rememberSelectedThread(threadId);
+    state.thread = { id: threadId, turns: [] };
+    state.thread.generatedImages = [];
+    state.needsHandoff = false;
+    state.nextHistoryCursor = null;
+    state.meta = state.chatThreads.find((t) => t.id === threadId) || state.meta || { id: threadId, kind: 'chat' };
+    state.viewKind = 'chat';
+    state.activeTurnId = null;
+    state.nodes.clear();
+    updateTitle(); renderThreads(); renderMessages(true); updateComposer();
     try {
       const result = await rpc('thread/open', { threadId, metaSource: 'chatgpt' }, 60000);
       if (sequence !== state.openSequence) return false;
-      const sameThread = state.selectedId === threadId;
-      state.selectedId = threadId;
-      rememberSelectedThread(threadId);
+      state.openingChatId = null;
       state.thread = result.thread || { id: threadId, turns: [] };
       state.thread.generatedImages = [];
       state.needsHandoff = false;
-      state.nextHistoryCursor = null;
+      state.nextHistoryCursor = result.nextCursor || null;
       state.meta = result.meta || state.chatThreads.find((t) => t.id === threadId);
       state.viewKind = 'chat';
       ++preferenceSaveSequence;
@@ -1570,7 +1888,11 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       if (!reconnect && !mobileLayout.matches) $('message-input').focus();
       return true;
     } catch (error) {
-      if (sequence === state.openSequence && !reconnect) toast(errorMessage(error), true);
+      if (sequence === state.openSequence) {
+        state.openingChatId = null;
+        updateTitle(); renderThreads(); renderMessages(true); updateComposer();
+        if (!reconnect) toast(errorMessage(error), true);
+      }
       return false;
     }
   }
@@ -1630,6 +1952,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       state.nextHistoryCursor = result.nextCursor || null;
       state.meta = result.meta || state.threads.find((t) => t.id === threadId);
       state.viewKind = state.meta?.kind === 'chat' ? 'chat' : 'codex';
+      expandSectionForThread(state.meta || state.thread);
       ++preferenceSaveSequence;
       applyThreadPreferences(state.meta);
       if (state.skillsThreadId !== threadId) {
@@ -1705,6 +2028,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       state.thread = result.thread;
       state.meta = result.meta || { id: result.thread.id, workspaceId, title: '新会话' };
       state.viewKind = kind;
+      expandSectionForThread(state.meta || state.thread);
       ++preferenceSaveSequence;
       applyThreadPreferences(state.meta);
       state.needsHandoff = false; state.nextHistoryCursor = null;
@@ -2153,6 +2477,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       children.push(itemNode(pending.id, { type: 'userMessage', content: [{ type: 'text', text: pending.text }] }, pending.uncertain ? '发送状态待核对' : pending.failed ? '发送未成功' : pending.notDelivered ? '任务已结束，引导未显示' : pending.accepted ? '已排队，等待引导' : pending.steering ? '引导发送中' : '发送中')); count++;
     }
     $('welcome').hidden = count > 0;
+    $('welcome').classList.toggle('loading', state.viewKind === 'chat' && Boolean(state.selectedId) && state.openingChatId === state.selectedId);
     // Preserve unchanged nodes, text selections, open logs and decoded images.
     const list = $('message-list');
     let next = list.firstChild;
@@ -3078,6 +3403,29 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   });
   $('network-form').addEventListener('submit', (event) => { event.preventDefault(); switchClashNode(); });
   $('thread-search').addEventListener('input', renderThreads);
+  $('new-section-button').addEventListener('click', () => {
+    state.pendingSectionThreadId = null;
+    openSectionDialog();
+  });
+  $('section-form').addEventListener('submit', submitSectionForm);
+  $('section-close').addEventListener('click', closeSectionDialog);
+  $('section-cancel').addEventListener('click', closeSectionDialog);
+  $('section-dialog').addEventListener('close', () => {
+    state.sectionEditing = null;
+    state.pendingSectionThreadId = null;
+  });
+  $('section-picker-form').addEventListener('submit', submitSectionPicker);
+  $('section-picker-close').addEventListener('click', closeSectionPicker);
+  $('section-picker-cancel').addEventListener('click', closeSectionPicker);
+  $('section-picker-create').addEventListener('click', () => {
+    const threadId = state.sectionPickerThread;
+    closeSectionPicker();
+    state.pendingSectionThreadId = threadId;
+    openSectionDialog();
+  });
+  $('section-picker-dialog').addEventListener('close', () => {
+    state.sectionPickerThread = null;
+  });
   async function copyCodeBlock(event) {
     const copy = event.target.closest('.code-block .copy-button');
     if (!copy) return;
