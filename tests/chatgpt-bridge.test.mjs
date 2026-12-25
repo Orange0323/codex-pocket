@@ -280,7 +280,10 @@ test('getThread caches parsed history in memory and on disk, invalidates on list
   const diskHit = await second.getThread(conversationId);
   assert.equal(fetches, 1, 'new bridge instance must reuse disk cache while list version is unchanged');
   assert.equal(diskHit.thread.turns[0].items[1].text, '世界');
-  second.threadsCache.set(conversationId, { ...second.threadsCache.get(conversationId), updatedAt: 1700000001000 });
+  second.threadsCache.set(conversationId, { ...second.threadsCache.get(conversationId), updatedAt: 1700000000186 });
+  await second.getThread(conversationId);
+  assert.equal(fetches, 1, 'list and detail timestamps within 2 seconds must not cause a false cache miss');
+  second.threadsCache.set(conversationId, { ...second.threadsCache.get(conversationId), updatedAt: 1700000005000 });
   await second.getThread(conversationId);
   assert.equal(fetches, 2, 'a newer list version must invalidate stale history cache');
   second.threadsCache.set(conversationId, { ...second.threadsCache.get(conversationId), updatedAt: Date.now() });
