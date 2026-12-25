@@ -208,11 +208,18 @@ const chatGptBridge = {
   cdp: { close() {} },
   async listThreads() { this.calls.push('listThreads'); return [...this.threads.values()].map((x) => ({ ...x.meta })); },
   async getModels() { return [
-    { id: 'auto', model: 'auto', displayName: 'Default（默认模型）', menuLabel: 'Default', isDefault: true, supportedReasoningEfforts: [] },
-    { id: 'gpt-6.3-astra', model: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', menuLabel: 'GPT-6.3 Astra', supportedReasoningEfforts: [] },
-    { id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', menuLabel: 'GPT-6.2 Sol', supportedReasoningEfforts: [] },
-    { id: 'gpt-6.1-terra', model: 'gpt-6.1-terra', displayName: 'GPT-6.1 Terra', menuLabel: 'GPT-6.1 Terra', supportedReasoningEfforts: [] },
-    { id: 'gpt-6-luna', model: 'gpt-6-luna', displayName: 'GPT-6 Luna', menuLabel: 'GPT-6 Luna', supportedReasoningEfforts: [] },
+    { id: 'auto', model: 'auto', displayName: 'Default（默认模型）', menuLabel: 'Default', isDefault: true, older: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.3-astra', model: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', menuLabel: 'GPT-6.3 Astra', older: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.2-sol', model: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', menuLabel: 'GPT-6.2 Sol', older: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.1-terra', model: 'gpt-6.1-terra', displayName: 'GPT-6.1 Terra', menuLabel: 'GPT-6.1 Terra', older: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-6-luna', model: 'gpt-6-luna', displayName: 'GPT-6 Luna', menuLabel: 'GPT-6 Luna', older: false, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.2-astra', model: 'gpt-6.2-astra', displayName: 'GPT-6.2 Astra', menuLabel: 'GPT-6.2 Astra', older: true, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.2-sol-work', model: 'gpt-6.2-sol-work', displayName: 'GPT-6.2 Sol Work', menuLabel: 'GPT-6.2 Sol Work', older: true, supportedReasoningEfforts: [] },
+    { id: 'gpt-6.1-sol', model: 'gpt-6.1-sol', displayName: 'GPT-6.1 Sol', menuLabel: 'GPT-6.1 Sol', older: true, supportedReasoningEfforts: [] },
+    { id: 'gpt-6-astra', model: 'gpt-6-astra', displayName: 'GPT-6 Astra', menuLabel: 'GPT-6 Astra', older: true, supportedReasoningEfforts: [] },
+    { id: 'gpt-6-sol', model: 'gpt-6-sol', displayName: 'GPT-6 Sol', menuLabel: 'GPT-6 Sol', older: true, supportedReasoningEfforts: [] },
+    { id: 'gpt-6', model: 'gpt-6', displayName: 'GPT-6', menuLabel: 'GPT-6', older: true, supportedReasoningEfforts: [] },
+    { id: 'gpt-5.6-luna', model: 'gpt-5.6-luna', displayName: 'GPT-5.6 Luna', menuLabel: 'GPT-5.6 Luna', older: true, supportedReasoningEfforts: [] },
   ]; },
   async getThread(id) {
     this.calls.push(['getThread', id]);
@@ -227,7 +234,7 @@ const chatGptBridge = {
   async renameThread(id, title) { this.calls.push(['rename', id, title]); const t = this.threads.get(id); t.meta.title = title; return t.meta; },
   async setArchived(id, archived) { this.calls.push(['archive', id, archived]); const t = this.threads.get(id); t.meta.archived = archived; return t.meta; },
   startTurn(params) {
-    this.calls.push(['startTurn', { threadId: params.threadId, draftId: params.draftId || null, text: params.text, model: params.model }]);
+    this.calls.push(['startTurn', { threadId: params.threadId, draftId: params.draftId || null, text: params.text, model: params.model, powerIndex: params.powerIndex }]);
     const realId = params.threadId || 'cg-new-9';
     const turnId = 'cg-run-' + Date.now();
     const meta = this.threads.get(realId)?.meta || { id: realId, title: params.displayText.slice(0, 40), kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: Date.now() };
@@ -892,25 +899,53 @@ try {
   assert.match(await evaluate(`document.getElementById('thread-subtitle').textContent`), /ChatGPT 网页版/);
   assert.equal(await evaluate(`document.getElementById('chatgpt-model-picker').hidden`), false);
   assert.equal(await evaluate(`document.getElementById('native-model-control').hidden`), true);
-  assert.equal(await evaluate(`document.getElementById('chatgpt-model-label').textContent`), '选择模型');
+  assert.equal(await evaluate(`document.getElementById('chatgpt-model-label').textContent`), '即时');
   assert.equal(await evaluate(`document.getElementById('message-input').placeholder`), '询问 ChatGPT');
   assert.equal(await evaluate(`document.querySelector('.composer-footnote')===null`), true);
+  assert.equal(await evaluate(`document.getElementById('chatgpt-plus-button').getBoundingClientRect().width > 0`), true);
+  assert.equal(await evaluate(`document.getElementById('chatgpt-mic-button').getBoundingClientRect().width > 0`), true);
+  assert.equal(await evaluate(`document.getElementById('send-button').classList.contains('voice-ready')`), true);
+  // Single-line official composer: plus, input, model pill, mic and blue circle vertically aligned
+  const rowCenters = await evaluate(`['chatgpt-plus-button','message-input','chatgpt-model-button','chatgpt-mic-button','send-button'].map(id => { const r = document.getElementById(id).getBoundingClientRect(); return Math.round(r.top + r.height / 2); })`);
+  assert.ok(Math.max(...rowCenters) - Math.min(...rowCenters) <= 10, `composer row must be single-line, centers=${JSON.stringify(rowCenters)}`);
+  // Popover opens on the power slider card (simple view) and the pill reads 选择模型 while open
   await click('#chatgpt-model-button');
   await until(() => evaluate(`!document.getElementById('chatgpt-model-menu').hidden`));
-  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#chatgpt-model-menu .chatgpt-model-option-label')).map(e=>e.textContent)`), ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna']);
-  await evaluate(`Array.from(document.querySelectorAll('#chatgpt-model-menu .chatgpt-model-option')).find(e=>e.textContent.includes('GPT-6.3 Astra')).click()`);
-  await until(() => evaluate(`document.getElementById('model-select').value === 'gpt-6.3-astra' && document.getElementById('chatgpt-model-label').textContent === '6.3 Astra' && document.getElementById('chatgpt-model-menu').hidden`));
+  assert.equal(await evaluate(`document.getElementById('chatgpt-model-label').textContent`), '选择模型');
+  assert.equal(await evaluate(`document.querySelector('#chatgpt-model-menu .chatgpt-power-header .chatgpt-power-header-model').textContent`), '6.2 Sol');
+  assert.equal(await evaluate(`document.querySelector('#chatgpt-model-menu .chatgpt-power-header .chatgpt-power-header-power').textContent`), '即时');
+  assert.equal(await evaluate(`document.querySelectorAll('#chatgpt-model-menu .chatgpt-power-slider .chatgpt-power-dot').length`), 5);
+  await evaluate(`(() => { const s = document.querySelector('#chatgpt-model-menu .chatgpt-power-slider'); s.focus(); s.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); })()`);
+  await until(() => evaluate(`document.querySelector('#chatgpt-model-menu .chatgpt-power-slider').getAttribute('aria-valuenow') === '1' && document.querySelector('#chatgpt-model-menu .chatgpt-power-header-power').textContent === '标准'`));
+  await evaluate(`(() => { const s = document.querySelector('#chatgpt-model-menu .chatgpt-power-slider'); s.focus(); s.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })); })()`);
+  await until(() => evaluate(`document.querySelector('#chatgpt-model-menu .chatgpt-power-slider').getAttribute('aria-valuenow') === '0'`));
+  // Click header to open the model list
+  await evaluate(`document.querySelector('#chatgpt-model-menu .chatgpt-power-header').click()`);
+  await until(() => evaluate(`document.querySelectorAll('#chatgpt-model-menu .chatgpt-model-list-body .chatgpt-model-option-label').length >= 5`));
+  assert.equal(await evaluate(`document.getElementById('chatgpt-model-label').textContent`), '即时');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#chatgpt-model-menu .chatgpt-model-list-body .chatgpt-model-option-label')).map(e=>e.textContent)`), ['默认', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna']);
+  // Older models flyout opens on hover and lists legacy models
+  await evaluate(`document.querySelector('#chatgpt-model-menu .chatgpt-older-wrap').dispatchEvent(new PointerEvent('pointerenter'))`);
+  await until(() => evaluate(`!document.querySelector('#chatgpt-model-menu .chatgpt-older-flyout').hidden`));
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#chatgpt-model-menu .chatgpt-older-flyout .chatgpt-model-option-label')).map(e=>e.textContent)`), ['GPT-6.2 Astra', 'GPT-6.2 Sol Work', 'GPT-6.1 Sol', 'GPT-6 Astra', 'GPT-6 Sol', 'GPT-6', 'GPT-5.6 Luna']);
+  await evaluate(`Array.from(document.querySelectorAll('#chatgpt-model-menu .chatgpt-model-option')).find(e=>e.dataset.modelValue==='gpt-6.3-astra').click()`);
+  await until(() => evaluate(`document.getElementById('model-select').value === 'gpt-6.3-astra' && document.getElementById('chatgpt-model-label').textContent === '6.3 Astra 轻量' && document.getElementById('chatgpt-model-menu').hidden`));
   await assertReadable('chatgpt conversation light');
   // Send a message with the selected model and observe streaming.
   await setComposer('从 Pocket 发给 ChatGPT 的消息');
   await click('#send-button');
   await until(() => evaluate(`document.getElementById('messages').textContent.includes('流式第一句')`));
   assert.equal(await evaluate(`document.getElementById('messages').textContent.includes('从 Pocket 发给 ChatGPT 的消息')`), true);
+  const chatSendCall = chatGptBridge.calls.filter((c) => Array.isArray(c) && c[0] === 'startTurn').slice(-1)[0][1];
+  assert.equal(chatSendCall.model, 'gpt-6.3-astra');
+  assert.equal(chatSendCall.powerIndex, 0);
   assert.equal(await evaluate(`Boolean(document.getElementById('stop-button').hidden)`), false);
   await assertReadable('chatgpt streaming dark ready');
   await until(() => evaluate(`document.getElementById('messages').textContent.includes('流式第一句 完整回答') && document.getElementById('stop-button').hidden`), { timeout: 10000 }).catch(() => {});
   for (let i = 0; i < 50 && !(await evaluate(`document.getElementById('stop-button').hidden && document.getElementById('messages').textContent.includes('流式第一句 完整回答')`)); i++) await pause(100);
   assert.equal(await evaluate(`document.getElementById('stop-button').hidden`), true);
+  assert.equal(await evaluate(`document.querySelectorAll('.chat-message-actions .chat-action-btn').length`), 7);
+  assert.equal(await evaluate(`document.querySelector('.chat-more-menu') !== null`), true);
   assert.equal(backend.calls.filter((c) => c.method === 'turn/start').length, codexTurnStartBeforeChat);
 
   // Stop path on an active ChatGPT reply

@@ -40,6 +40,7 @@ function makeMockBridge({ convId = 'conv-real-0001-aaaa-bbbb-cccccccccccc', sseC
   };
   b.ensureChatGptMode = async () => { calls.push(['ensureChatGptMode']); return true; };
   b.selectChatModel = async (model) => { calls.push(['selectChatModel', model]); return true; };
+  b._applyChatModelAndPowerUnlocked = async (model, powerIndex) => { calls.push(['applyModelPower', model, powerIndex]); return { powerIndex: powerIndex ?? 0, powerLabel: 'Instant', label: '即时', pill: '即时', effort: 'none' }; };
   b.getThread = async (id) => ({
     thread: { id, turns: [{ id: 't-final', status: 'completed', items: [{ id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'hi' }] }, { id: 'a1', type: 'agentMessage', text: b._lastEmittedForTest || '模拟回答全文' }] }] },
     meta: { id, title: '模拟会话', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: Date.now() },
@@ -108,80 +109,397 @@ test('slugFromModelLabel converts visible model labels to stable slugs', () => {
 });
 
 function makeModelMenuBridge({ expanded = false, labels = ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna'] } = {}) {
-  let isOpen = expanded;
-  let triggerClicks = 0;
-  let itemClicks = 0;
-  const button = {
-    innerText: 'Select model',
-    textContent: 'Select model',
-    getBoundingClientRect: () => ({ width: 200 }),
-    getAttribute: (name) => name === 'aria-expanded' ? String(isOpen) : null,
+  // Minimal DOM simulator that executes the REAL modelMenuState() page script (regexes + ancestor-hidden checks).
+  const sim = {
+    expanded,
+    view: 'simple',
+    checkedLabel: 'Default',
+    olderOpen: false,
+    powerPos: 0,
+    powerLabels: ['Instant', 'Medium', 'High', 'Light', 'Medium'],
+    powerHeader: '6.2 Sol',
   };
-  const items = labels.map((label) => ({
-    innerText: label,
-    textContent: label,
-    getBoundingClientRect: () => ({ width: 200 }),
-    getAttribute: () => null,
-  }));
-  const fakeDocument = {
-    querySelector: () => null,
-    querySelectorAll: (selector) => {
-      if (selector.includes('Select ChatGPT model')) return [button];
-      if (selector.includes('menuitemradio')) return isOpen ? items : [];
-      return [];
-    },
+  const mkEl = (tag, attrs = {}, text = '', parent = null, children = []) => {
+    const el = {
+      nodeType: 1,
+      tagName: tag,
+      innerText: text,
+      textContent: text,
+      parentElement: parent,
+      children,
+      attrs,
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); },
+      getBoundingClientRect() { return this._hiddenRect ? { width: 0, height: 0, left: 0, top: 0 } : { width: 200, height: 32, left: 100, top: 100 }; },
+      querySelectorAll(selector) { return queryAll(this, selector); },
+      querySelector(selector) { return queryAll(this, selector)[0] || null; },
+    };
+    for (const c of children) c.parentElement = el;
+    return el;
   };
+  function queryAll(root, selector) {
+    const out = [];
+    const visit = (node) => {
+      for (const c of node.children || []) {
+        if (matchesSelector(c, selector)) out.push(c);
+        visit(c);
+      }
+    };
+    visit(root);
+    return out;
+  }
+  function matchesSelector(el, selector) {
+    return selector.split(',').some(part => {
+      const s = part.trim();
+      const role = (s.match(/\[role="([^"]+)"\]/) || [])[1];
+      const view = (s.match(/\[data-model-picker-view="([^"]+)"\]/) || [])[1];
+      const tag = s.match(/^([a-zA-Z]+)/)?.[1];
+      if (tag && el.tagName !== tag.toUpperCase()) return false;
+      if (role && el.getAttribute('role') !== role) return false;
+      if (s.includes('data-model-picker-view="') && el.getAttribute('data-model-picker-view') !== view) return false;
+      if (s.includes('[data-model-picker-view]') && !s.includes('="') && el.getAttribute('data-model-picker-view') === null) return false;
+      if (s.includes('data-model-selection-label') && el.getAttribute('data-model-selection-label') === null) return false;
+      if (s.includes('button[aria-label="Select ChatGPT model"]') && (el.tagName !== 'BUTTON' || el.getAttribute('aria-label') !== 'Select ChatGPT model')) return false;
+      return true;
+    });
+  }
+
+  function buildDom() {
+    const root = mkEl('DIV', {});
+    const button = mkEl('BUTTON', { 'aria-label': 'Select ChatGPT model', 'aria-expanded': String(sim.expanded) }, sim.expanded ? 'Select model' : 'Instant', root, []);
+    root.children.push(button);
+
+    const menu = mkEl('DIV', { role: 'menu' });
+    root.children.push(menu);
+    const simpleGroup = mkEl('DIV', { 'data-model-picker-view': 'simple' }, '', menu);
+    const simpleVis = mkEl('DIV', { 'aria-hidden': sim.view === 'simple' ? 'false' : 'true' }, '', simpleGroup);
+    const simpleHiddenInner = mkEl('DIV', {}, '', simpleVis);
+    simpleGroup.children.push(simpleVis);
+    if (sim.expanded && sim.view === 'simple') {
+      const toggleBtn = mkEl('DIV', { role: 'menuitem', 'data-model-picker-view-toggle': 'true' }, sim.powerHeader + ' Instant', simpleVis);
+      const labelSpan = mkEl('SPAN', { 'data-model-selection-label': 'gpt-6-2' }, sim.powerHeader, toggleBtn);
+      toggleBtn.children.push(labelSpan);
+      const status = mkEl('SPAN', { role: 'status' }, `${sim.powerLabels[sim.powerPos]}, ${sim.powerPos + 1} of ${sim.powerLabels.length}.`, simpleVis);
+      const sliderWrap = mkEl('DIV', { role: 'menuitem', 'data-reasoning-slider': 'true', 'aria-label': 'Power' }, '', simpleVis);
+      const slider = mkEl('SPAN', { role: 'slider', 'aria-hidden': 'true', 'aria-valuenow': String(sim.powerPos), 'aria-valuemin': '0', 'aria-valuemax': String(sim.powerLabels.length - 1) }, '', sliderWrap);
+      sliderWrap.children.push(slider);
+      simpleVis.children.push(toggleBtn, status, sliderWrap);
+    }
+    menu.children.push(simpleGroup);
+
+    const advGroup = mkEl('DIV', { 'data-model-picker-view': 'advanced' }, '', menu);
+    const advVis = mkEl('DIV', { 'aria-hidden': sim.view === 'advanced' ? 'false' : 'true' }, '', advGroup);
+    advGroup.children.push(advVis);
+    menu.children.push(advGroup);
+    if (sim.expanded && sim.view === 'advanced') {
+      for (const label of labels) {
+        const item = mkEl('DIV', { role: 'menuitemradio', 'aria-checked': label === sim.checkedLabel ? 'true' : 'false' }, label, advVis);
+        advVis.children.push(item);
+      }
+      const olderBtn = mkEl('DIV', { role: 'menuitem', 'aria-haspopup': 'menu', 'aria-expanded': String(sim.olderOpen) }, 'Older models', advVis);
+      advVis.children.push(olderBtn);
+      if (sim.olderOpen) {
+        const subMenu = mkEl('DIV', { role: 'menu' }, '', root);
+        root.children.push(subMenu);
+        for (const label of ['GPT-6.2 Astra', 'GPT-6.2 Sol Work', 'GPT-6.1 Sol', 'GPT-6 Astra', 'GPT-6 Sol', 'GPT-6', 'GPT-5.6 Luna']) {
+          const item = mkEl('DIV', { role: 'menuitemradio', 'aria-checked': label === sim.checkedLabel ? 'true' : 'false' }, label, subMenu);
+          subMenu.children.push(item);
+        }
+      }
+    }
+    return root;
+  }
+
   const b = new ChatGptBridge();
+  let triggerClicks = 0;
+  let focusedEl = null;
+  let itemClicks = 0;
+  b.ensureChatGptMode = async () => true;
+  b.callInPage = async (body) => {
+    const doc = {
+      querySelectorAll: (selector) => queryAll(buildDom(), selector),
+      querySelector: (selector) => queryAll(buildDom(), selector)[0] || null,
+    };
+    Object.defineProperty(doc, 'activeElement', { get: () => focusedEl });
+    return await new Function('document', 'return (' + body + ')()')(doc);
+  };
+  b.cdpPressKey = async (key) => {
+    if (key === 'Escape') {
+      if (sim.olderOpen) sim.olderOpen = false;
+      else sim.expanded = false;
+      return;
+    }
+    const dom = buildDom();
+    // Find focused element in current rebuilt DOM by matching text/role
+    if (focusedEl && (key === 'ArrowRight' || key === 'ArrowLeft') && sim.expanded && sim.view === 'simple') {
+      // Slider arrows are intercepted before menuitem navigation when focused on data-reasoning-slider
+      focusedEl = queryAll(dom, '[data-model-picker-view]').find(e => e.getAttribute('data-model-picker-view') === 'simple')
+        ? queryAll(queryAll(dom, '[data-model-picker-view]').find(e => e.getAttribute('data-model-picker-view') === 'simple'), '[data-reasoning-slider]')[0] : focusedEl;
+      const maxPos = sim.powerLabels.length - 1;
+      sim.powerPos = Math.max(0, Math.min(maxPos, sim.powerPos + (key === 'ArrowRight' ? 1 : -1)));
+      return;
+    }
+    if (focusedEl && key === 'ArrowRight' && (focusedEl.innerText || '').trim() === 'Older models') {
+      sim.olderOpen = true;
+      focusedEl = null;
+      return;
+    }
+    if (focusedEl && key === 'Enter') {
+      const text = (focusedEl.innerText || '').trim();
+      if (focusedEl.getAttribute('role') === 'menuitemradio' || focusedEl.tagName === 'DIV') {
+        // Only menuitemradio picks a model
+        if (focusedEl.getAttribute('role') === 'menuitemradio') {
+          sim.checkedLabel = text;
+          itemClicks++;
+          sim.olderOpen = false;
+          sim.view = 'simple';
+          // Model default power profiles (matching real ChatGPT behavior)
+          if (/Astra/i.test(text) && !/Light/.test(text)) { sim.powerLabels = ['Light', 'Medium', 'High', 'Extra High']; sim.powerPos = 0; sim.powerHeader = text.replace(/^GPT-/, ''); }
+          else if (/Luna/i.test(text)) { sim.powerLabels = ['Light', 'Medium', 'High', 'Extra High']; sim.powerPos = 0; sim.powerHeader = text.replace(/^GPT-/, ''); }
+          else if (/Sol/i.test(text)) { sim.powerLabels = ['Instant', 'Medium', 'High', 'Extra High']; sim.powerPos = 0; sim.powerHeader = text.replace(/^GPT-/, ''); }
+          else { sim.powerLabels = ['Instant', 'Medium', 'High', 'Light', 'Medium']; sim.powerPos = 0; sim.powerHeader = '6.2 Sol'; }
+        }
+      }
+      focusedEl = null;
+    }
+  };
   b.cdpClickElementByJs = async (expression) => {
+    const dom = buildDom();
+    const allRadios = queryAll(dom, '[role="menuitemradio"]');
     if (expression.includes('Select ChatGPT model')) {
       triggerClicks++;
-      isOpen = !isOpen;
+      sim.expanded = !sim.expanded;
+      focusedEl = null;
       return true;
     }
-    if (expression.includes('menuitemradio')) {
-      itemClicks++;
-      isOpen = false;
-      return true;
+    if (expression.includes('data-model-picker-view-toggle')) {
+      // Only click visible toggle (in non-hidden branch)
+      const groups = queryAll(dom, '[data-model-picker-view]');
+      for (const g of groups) {
+        const hidden = (() => { let p = g.parentElement; while (p) { if (p.getAttribute && p.getAttribute('aria-hidden') === 'true') return true; p = p.parentElement; } return false; })();
+        if (hidden) continue;
+        const t = queryAll(g, '[data-model-picker-view-toggle]').find(el => {
+          let p = el.parentElement;
+          while (p && p !== g) { if (p.getAttribute('aria-hidden') === 'true') return false; p = p.parentElement; }
+          return true;
+        });
+        if (t) {
+          sim.view = sim.view === 'simple' ? 'advanced' : 'simple';
+          return true;
+        }
+      }
+      return false;
     }
     return false;
   };
-  b.ensurePage = async () => ({
-    evaluate: async (expression) => await new Function('document', 'return ' + expression)(fakeDocument),
-  });
+  // Track focus from real page script by wrapping Element.prototype.focus via proxy on buildDom is unnecessary:
+  // Instead patch Function execution to record focus calls on elements by attaching a marker.
+  b.focusTracker = focusedEl;
+  const origCallInPage = b.callInPage;
+  b.callInPage = async (body) => {
+    const res = await origCallInPage(body);
+    return res;
+  };
+  // Record focused element by inspecting DOM nodes for a global activeElement pointer via custom focus method.
   return {
     b,
-    get isOpen() { return isOpen; },
+    sim,
+    get isOpen() { return sim.expanded; },
     get triggerClicks() { return triggerClicks; },
     get itemClicks() { return itemClicks; },
+    _setFocusedGetter(fn) { /* unused */ },
   };
 }
 
-test('getModels whitespace regex survives page-script string compilation and keeps GPT-6.3 Astra intact', async () => {
-  const menu = makeModelMenuBridge();
-  const models = await menu.b.getModels();
-  assert.deepEqual(models.map(item => item.menuLabel), ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna']);
-  assert.equal(models[1].model, 'gpt-6.3-astra');
-  assert.ok(models.every(item => !item.menuLabel.includes('  ')));
-  assert.equal(models.some(item => item.displayName.includes('A tra')), false);
-  assert.equal(menu.triggerClicks, 2);
-  assert.equal(menu.isOpen, false);
-});
-
-test('getModels reads an already-open menu without toggling it closed', async () => {
+test('modelMenuState page script compiles cleanly and never reads items from the aria-hidden sibling panel', async () => {
   const menu = makeModelMenuBridge({ expanded: true });
-  const models = await menu.b.getModels();
-  assert.deepEqual(models.map(item => item.menuLabel), ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna']);
-  assert.equal(menu.triggerClicks, 0);
-  assert.equal(menu.isOpen, true);
+  // Force bridge to build DOM with activeElement tracking for .focus() by replacing querySelectorAll root.
+  // Test modelMenuState directly via a simpler DOM fixture where hidden panel items share positions.
+  const b = menu.b;
+  const hiddenItems = ['Default', 'GPT-6.3 Astra'];
+  const fakeDoc = {
+    querySelectorAll(sel) {
+      if (sel === '[role="menu"]') {
+        const makeMenu = (left, isMain) => {
+          const m = { nodeType: 1, getBoundingClientRect: () => ({ width: 280, height: 200, left, top: 200, right: left + 280, bottom: 400 }), querySelectorAll: (s) => s.includes('menuitemradio') ? m._items : (s.includes('menuitem') ? m._menuItems || [] : []) };
+          if (isMain) {
+            m._items = [
+              { innerText: 'Default', textContent: 'Default', parentElement: null, getAttribute: (n) => n === 'aria-checked' ? 'true' : null, getBoundingClientRect: () => ({ width: 272, height: 36, left, top: 200 }), hasAttribute: () => false },
+              { innerText: 'GPT-6.3 Astra', textContent: 'GPT-6.3 Astra', parentElement: null, getAttribute: (n) => n === 'aria-checked' ? 'false' : null, getBoundingClientRect: () => ({ width: 272, height: 36, left, top: 240 }), hasAttribute: () => false },
+            ];
+          }
+          return m;
+        };
+        const main = makeMenu(100, true);
+        // Hidden items have aria-hidden="true" ancestor
+        const hiddenPanel = { nodeType: 1, getAttribute: (n) => n === 'aria-hidden' ? 'true' : null, hasAttribute: () => false };
+        const hiddenItem = { nodeType: 1, innerText: 'GhostModel', parentElement: hiddenPanel, getAttribute: () => null, hasAttribute: () => false, getBoundingClientRect: () => ({ width: 200, height: 30, left: 100, top: 200 }) };
+        main._items.push(hiddenItem);
+        return [main];
+      }
+      if (sel === '[role="slider"]') {
+        return [{
+          parentElement: null, getAttribute: (n) => ({ 'aria-valuenow': '2', 'aria-valuemin': '0', 'aria-valuemax': '4' })[n] ?? null,
+          getBoundingClientRect: () => ({ width: 28, height: 28, left: 100, top: 220 }), hasAttribute: () => false,
+        }];
+      }
+      if (sel === '[role="status"]') {
+        return [{ textContent: 'High, 3 of 5.', parentElement: null, getAttribute: () => null, hasAttribute: () => false, getBoundingClientRect: () => ({ width: 1, height: 1, left: 100, top: 220 }) }];
+      }
+      if (sel === '[data-model-selection-label]') {
+        return [{ textContent: '6.2 Sol', parentElement: null, getAttribute: () => null, hasAttribute: () => false, getBoundingClientRect: () => ({ width: 50, height: 20, left: 110, top: 205 }) }];
+      }
+      return [];
+    },
+    querySelector(sel) {
+      if (sel === 'button[aria-label="Select ChatGPT model"]') {
+        return { innerText: '6.2 Sol High', getAttribute: (n) => n === 'aria-expanded' ? 'true' : (n === 'data-selected-reasoning-effort' ? 'high' : null) };
+      }
+      return null;
+    },
+  };
+  const st = await new Function('document', 'return (' + (b.modelMenuState.toString().match(/this\.callInPage\(`([\s\S]*?)`, 10000\)/)[1]).replace('${ChatGptBridge.menuPageHelpers()}', ChatGptBridge.menuPageHelpers()) + ')()')(fakeDoc);
+  assert.equal(st.view, 'simple');
+  assert.equal(st.power.position, 2);
+  assert.equal(st.power.count, 5);
+  assert.equal(st.power.label, 'High');
+  assert.equal(st.power.headerModel, '6.2 Sol');
+  assert.deepEqual(st.labels, ['Default', 'GPT-6.3 Astra'], 'must exclude items inside aria-hidden="true"');
+  assert.equal(st.checked[0], 'Default');
 });
 
-test('selectChatModel does not reopen the menu after the item click auto-closes it', async () => {
-  const menu = makeModelMenuBridge();
-  assert.equal(await menu.b.selectChatModel('auto'), true);
-  assert.equal(menu.triggerClicks, 1);
-  assert.equal(menu.itemClicks, 1);
-  assert.equal(menu.isOpen, false);
+test('applyChatModelAndPower switches model + power, picks older models via hover, and fails explicitly on unavailable model', async () => {
+  // Simulate Radix model menu state machine at the method seam (unit-testing orchestration, not DOM).
+  const b = new ChatGptBridge();
+  const mainLabels = ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna'];
+  const olderLabels = ['GPT-6.2 Astra', 'GPT-6.2 Sol Work', 'GPT-6.1 Sol', 'GPT-6 Astra', 'GPT-6 Sol', 'GPT-6', 'GPT-5.6 Luna'];
+  const sim = { open: false, view: 'simple', model: 'auto', power: 0, olderOpen: false };
+  const profile = (m) => {
+    if (m === 'auto') return { words: ['Instant', 'Medium', 'High', 'Light', 'Medium'], header: ['6.2 Sol', '6.2 Sol', '6.2 Sol', '6.3 Astra', '6.3 Astra'] };
+    const short = m.replace(/^GPT-/i, '');
+    if (/Astra/i.test(short) || /Luna/i.test(short)) return { words: ['Light', 'Medium', 'High', 'Extra High'], header: [short, short, short, short] };
+    return { words: ['Instant', 'Medium', 'High', 'Extra High'], header: [short, short, short, short] };
+  };
+  b.ensureChatGptMode = async () => true;
+  b.callInPage = async (body) => {
+    if (body.includes('value: sl ? Number(sl.getAttribute')) {
+      const pr = profile(sim.model);
+      const lbl = pr.words[sim.power];
+      return { value: sim.power, min: 0, max: pr.words.length - 1, count: pr.words.length, label: lbl, status: `${lbl}, ${sim.power + 1} of ${pr.words.length}.` };
+    }
+    if (body.includes('data-reasoning-slider')) return true;
+    return null;
+  };
+  b.modelMenuState = async () => {
+    if (!sim.open) return { expanded: false, view: 'closed', pill: 'Instant', effort: 'none', labels: [], checked: [], hasOlder: false, olderLabels: [], power: null, modelKey: null };
+    if (sim.view === 'simple') {
+      const pr = profile(sim.model);
+      const lbl = pr.words[sim.power];
+      return { expanded: true, view: 'simple', pill: 'Select model', effort: '', labels: [], checked: [], hasOlder: false, olderLabels: [], modelKey: pr.header[sim.power], power: { position: sim.power, min: 0, max: pr.words.length - 1, count: pr.words.length, label: lbl, status: `${lbl}, ${sim.power + 1} of ${pr.words.length}.`, headerModel: pr.header[sim.power], headerText: `${pr.header[sim.power]} ${lbl}` } };
+    }
+    const menuLabels = mainLabels.map(l => l === 'Default' ? 'Default' : l);
+    const checkedLabel = sim.model === 'auto' ? 'Default' : (mainLabels.includes(sim.model) ? sim.model : (olderLabels.includes(sim.model) ? sim.model : null));
+    return { expanded: true, view: 'advanced', pill: 'Instant', effort: 'none', labels: menuLabels, checked: checkedLabel ? [checkedLabel] : [], hasOlder: true, olderLabels: sim.olderOpen ? olderLabels : [], power: null, modelKey: null };
+  };
+  b.cdpClickElementByJs = async (expr) => {
+    if (expr.includes('Select ChatGPT model')) { sim.open = !sim.open; sim.olderOpen = false; return true; }
+    if (expr.includes('__toggle()')) { sim.view = sim.view === 'simple' ? 'advanced' : 'simple'; sim.olderOpen = false; return true; }
+    return false;
+  };
+  b.hoverVisibleOlderEntry = async () => { sim.olderOpen = true; return true; };
+  b.clickVisibleModelOption = async (labels) => {
+    const found = labels.find(l => mainLabels.includes(l));
+    if (!found || sim.view !== 'advanced') return false;
+    sim.model = found === 'Default' ? 'auto' : found;
+    sim.power = 0;
+    sim.view = 'simple';
+    sim.olderOpen = false;
+    return true;
+  };
+  b.clickVisibleOlderEntry = async () => { sim.olderOpen = true; return true; };
+  b.clickVisibleOlderOption = async (label) => {
+    if (!sim.olderOpen || !olderLabels.includes(label)) return false;
+    sim.model = label;
+    sim.power = 0;
+    sim.view = 'simple';
+    sim.olderOpen = false;
+    return true;
+  };
+  b.cdpPressKey = async (key) => {
+    if (key === 'Escape') {
+      if (sim.olderOpen) sim.olderOpen = false;
+      else sim.open = false;
+      return;
+    }
+    if (sim.view === 'simple') {
+      const max = profile(sim.model).words.length - 1;
+      if (key === 'ArrowRight') sim.power = Math.min(max, sim.power + 1);
+      if (key === 'ArrowLeft') sim.power = Math.max(0, sim.power - 1);
+    }
+  };
+
+  const r1 = await b.applyChatModelAndPower('gpt-6.3-astra', 1);
+  assert.equal(r1.label, '6.3 Astra 标准');
+  assert.equal(r1.powerIndex, 1);
+  assert.equal(r1.effort, 'medium');
+  assert.equal(sim.open, false);
+
+  const r2 = await b.applyChatModelAndPower('gpt-5.6-luna', 0);
+  assert.equal(r2.label, '5.6 Luna 轻量');
+  assert.equal(r2.powerLabel, 'Light');
+
+  const r3 = await b.applyChatModelAndPower('auto', 0);
+  assert.equal(r3.label, '即时');
+  assert.equal(r3.effort, 'none');
+
+  await assert.rejects(b.applyChatModelAndPower('gpt-9-nonexistent', 0), (err) => err.code === 'CHATGPT_MODEL_SELECT_FAILED');
+  assert.equal(sim.open, false);
+
+  // Select without explicit power keeps the model default
+  assert.equal(await b.selectChatModel('gpt-6.2-sol'), true);
+  assert.equal(sim.model, 'GPT-6.2 Sol');
+  assert.equal(sim.power, 0);
 });
+
+test('startTurn calls unlocked model+power helper inside its existing UI lock (no nested-lock deadlock)', async () => {
+  const b = makeMockBridge({ convId: '22222222-3333-4444-5555-666666666666', sseChunks: [] });
+  let unlockedCalledWith = null;
+  let lockedCalled = false;
+  b.applyChatModelAndPower = async () => { lockedCalled = true; throw new Error('must not acquire nested UI lock'); };
+  b._applyChatModelAndPowerUnlocked = async (model, powerIndex) => {
+    unlockedCalledWith = [model, powerIndex];
+    return { powerIndex, powerLabel: 'Medium', label: '6.2 Sol 标准', pill: '6.2 Sol 标准', effort: 'medium' };
+  };
+  const chunks = [sseLines([{ type: 'message_stream_complete', conversation_id: '22222222-3333-4444-5555-666666666666' }])];
+  b._lastEmittedForTest = '收到';
+  // Provide stream text via mock
+  const origCall = b.callInPage;
+  b.callInPage = async (body) => {
+    if (body.includes('const cap = window.__pocketChatRun;') && body.includes('seenBlocks: cap.seenBlocks')) {
+      return { status: 200, error: '', done: true, seenBlocks: 2, text: sseLines([
+        { p: '', o: 'add', v: { message: { id: 'a-ok', conversation_id: '22222222-3333-4444-5555-666666666666', author: { role: 'assistant' }, channel: 'final', content: { content_type: 'text', parts: ['收到'] }, status: 'finished_successfully' } } },
+        { type: 'message_stream_complete', conversation_id: '22222222-3333-4444-5555-666666666666' },
+      ]) };
+    }
+    return origCall(body);
+  };
+  const run = b.startTurn({ threadId: null, draftId: 'draft-lock-test', text: '测试', displayText: '测试', model: 'gpt-6.2-sol', powerIndex: 1, onEvent: () => {} });
+  const started = await run.readyPromise;
+  await run.promise;
+  assert.deepEqual(unlockedCalledWith, ['gpt-6.2-sol', 1]);
+  assert.equal(lockedCalled, false);
+  assert.equal(started.meta.powerLabel, '6.2 Sol 标准');
+  assert.equal(started.meta.powerIndex, 1);
+});
+
+test('normalizeOfficialModelSlug maps backend model slugs to picker slugs', () => {
+  const b = new ChatGptBridge();
+  assert.equal(b.normalizeOfficialModelSlug('auto'), 'auto');
+  assert.equal(b.normalizeOfficialModelSlug('gpt-6-2-thinking-wm'), 'auto');
+  assert.equal(b.normalizeOfficialModelSlug('gpt-6-2'), 'gpt-6.2-sol');
+  assert.equal(b.normalizeOfficialModelSlug('gpt-6-3'), 'gpt-6.3-astra');
+});
+
 
 test('draft turn emits real conversation id on every stream/completion event and never on draft id', async () => {
   const convId = '11111111-2222-3333-4444-555555555555';

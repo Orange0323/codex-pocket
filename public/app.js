@@ -1,6 +1,6 @@
 'use strict';
 
-const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, loadDiffRenderer, highlightCodeText } = await import('/markdown.bundle.js?v=chatgpt-official-ui-20261225-1').catch(() => ({}));
+const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, loadDiffRenderer, highlightCodeText } = await import('/markdown.bundle.js?v=chatgpt-native-parity-20261226-1').catch(() => ({}));
 (() => {
   const $ = (id) => document.getElementById(id);
   const mobileLayout = matchMedia('(max-width:680px)');
@@ -87,6 +87,8 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     sectionMenuId: '', sectionEditing: null, sectionPickerThread: null, pendingSectionThreadId: null,
     history: { enabled: false }, historySyncing: false, needsHandoff: false, nextHistoryCursor: null, loadingOlder: false, continuing: false, autoContinuing: false,
     sharedBackend: false, openingChatId: null,
+    chatPickerView: 'simple', chatPickerOpen: false, chatPowerIndex: 0, chatDraftPowerIndex: 0, chatModelPowerLabels: {},
+    chatPlusMenuOpen: false, recognizingVoice: false,
   };
   const quotaTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   const quotaPercent = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -483,16 +485,22 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     $('goal-button').hidden = chat;
     $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy || archived || state.ownershipBusy;
     renderGoal();
-    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || openingChat || state.autoContinuing || state.ownershipBusy || (! $('message-input').value.trim() && !currentAttachments().length) || state.sending || (chat && Boolean(state.activeTurnId)) || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
-    $('send-button').setAttribute('aria-label', chat ? '发送消息到 ChatGPT' : steering ? '引导当前任务' : '发送消息');
+    const voiceReady = chat && !steering && !state.sending && !$('message-input').value.trim() && !currentAttachments().length && !state.activeTurnId;
+    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || openingChat || state.autoContinuing || state.ownershipBusy || (!voiceReady && !$('message-input').value.trim() && !currentAttachments().length) || state.sending || (chat && Boolean(state.activeTurnId)) || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
+    $('send-button').classList.toggle('voice-ready', voiceReady);
+    $('send-button').setAttribute('aria-label', voiceReady ? '语音对话' : chat ? '发送消息到 ChatGPT' : steering ? '引导当前任务' : '发送消息');
     $('send-button').title = chat && state.activeTurnId ? 'ChatGPT 正在回答中，请先点停止' : steering ? '发送以引导当前任务' : '发送消息';
     $('message-input').placeholder = chat ? (state.activeTurnId ? 'ChatGPT 正在回答，可点「停止」结束后再发…' : '询问 ChatGPT') : steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
     $('stop-button').hidden = !state.activeTurnId;
     $('stop-button').disabled = !canWork() || state.stopBusy;
     $('model-select').disabled = !canWork() || modelBusy;
     $('chatgpt-model-button').disabled = $('model-select').disabled;
+    $('chatgpt-plus-button').disabled = $('attach-button').disabled || $('model-select').disabled;
+    if ($('chatgpt-plus-button').disabled) setChatPlusMenu(false);
     for (const option of $('chatgpt-model-menu').querySelectorAll('button')) option.disabled = $('model-select').disabled;
     if ($('model-select').disabled) closeChatModelMenu();
+    $('chatgpt-mic-button').disabled = !canWork() || state.sending || Boolean(state.activeTurnId);
+    $('chatgpt-mic-button').setAttribute('aria-pressed', String(Boolean(state.recognizingVoice)));
     $('effort-select').disabled = !canWork() || modelBusy;
     $('fast-mode').disabled = !canWork() || modelBusy;
     $('mode-select').disabled = busy;
@@ -1765,72 +1773,251 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     document.title = state.thread ? `${$('thread-title').textContent} · ${chat ? 'ChatGPT' : 'Codex'}` : 'Codex · 你的远程工作台';
     renderChatModelPicker();
   }
+  const CHAT_POWER_NAMES = ['即时', '标准', '高级', '轻量', '超高'];
+  const CHAT_MODEL_POWER_NAMES = {
+    auto: ['即时', '标准', '高级', '轻量', '标准'],
+    sol: ['即时', '标准', '高级', '超高'],
+    defaultThinking: ['轻量', '标准', '高级', '超高'],
+  };
   function chatModelOptionData() {
     if (state.chatModels.length) {
       return state.chatModels.map((model) => ({
         value: model.model || model.id || '',
-        label: (model.isDefault ? 'Default' : model.menuLabel || model.displayName || model.model || model.id || '模型').replace(/\s+/g, ' ').trim(),
+        label: (model.menuLabel || (model.isDefault ? '默认' : model.displayName) || model.model || model.id || '模型')
+          .replace(/（.*?）/g, '').replace(/\s+/g, ' ').trim(),
+        older: Boolean(model.older),
       })).filter((row) => row.value);
     }
     return [...$('model-select').options].map((option) => ({
       value: option.value,
-      label: option.value === 'auto' ? 'Default' : option.textContent,
+      label: option.value === 'auto' ? '默认' : option.textContent.replace(/^GPT-/i, 'GPT-'),
+      older: false,
     }));
   }
-  function shortChatModelLabel(value) {
-    const model = state.chatModels.find((item) => (item.model || item.id) === value);
-    if (!model || model.isDefault || value === 'auto') return '选择模型';
-    const label = model.menuLabel || model.displayName || model.model || model.id || '';
-    return String(label).replace(/^GPT-/i, '').replace(/\s+/g, ' ').trim() || '选择模型';
+  function chatModelDisplayLabel(value) {
+    const raw = String(value || 'auto');
+    if (raw === 'auto') return '默认';
+    const row = chatModelOptionData().find((item) => item.value === raw);
+    if (row?.label) return row.label.replace(/^GPT-(?=\d+(?:\.\d+)?\s)/i, '').trim();
+    return raw.replace(/^gpt-/i, '').replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()).replace(/^Gpt/i, 'GPT');
   }
-  function closeChatModelMenu({ focusButton = false } = {}) {
+  function shortChatModelLabel(modelValue, powerIndex = state.chatPowerIndex) {
+    const value = modelValue || 'auto';
+    const key = `${value}|${powerIndex}`;
+    if (state.chatModelPowerLabels[key]) return state.chatModelPowerLabels[key];
+    if (value === 'auto') {
+      if (powerIndex === 0) return '即时';
+      const autoLabels = CHAT_MODEL_POWER_NAMES.auto;
+      if (powerIndex === 1) return `6.2 Sol ${autoLabels[1]}`;
+      if (powerIndex === 2) return `6.2 Sol ${autoLabels[2]}`;
+      return `6.3 Astra ${autoLabels[powerIndex] || '标准'}`;
+    }
+    const shortModel = chatModelDisplayLabel(value);
+    const isSol = /6\.2|Sol/i.test(shortModel);
+    const words = isSol ? CHAT_MODEL_POWER_NAMES.sol : CHAT_MODEL_POWER_NAMES.defaultThinking;
+    return `${shortModel} ${words[powerIndex] || words[words.length - 1]}`;
+  }
+  function shortPowerTabLabel(modelValue, powerIndex) {
+    const full = shortChatModelLabel(modelValue, powerIndex);
+    if (modelValue === 'auto') return full;
+    const shortModel = chatModelDisplayLabel(modelValue);
+    return full.startsWith(shortModel + ' ') ? full.slice(shortModel.length + 1).trim() : full;
+  }
+  function sliderHeaderParts() {
+    const modelValue = $('model-select').value || 'auto';
+    const full = shortChatModelLabel(modelValue, state.chatPowerIndex);
+    if (modelValue === 'auto' && state.chatPowerIndex === 0) return { modelText: '6.2 Sol', powerText: '即时' };
+    const idx = full.lastIndexOf(' ');
+    if (idx > 0) return { modelText: full.slice(0, idx), powerText: full.slice(idx + 1) };
+    return { modelText: full, powerText: CHAT_POWER_NAMES[state.chatPowerIndex] || '即时' };
+  }
+  function setChatPowerIndex(index, { save = true } = {}) {
+    const clamped = Math.max(0, Math.min(4, Math.round(Number(index) || 0)));
+    state.chatPowerIndex = clamped;
+    if (!state.selectedId) state.chatDraftPowerIndex = clamped;
+    if (state.meta) state.meta = { ...state.meta, powerIndex: clamped };
+    renderChatModelPicker();
+    if (save) saveThreadPreferences();
+  }
+  function setChatPlusMenu(open) {
+    state.chatPlusMenuOpen = Boolean(open);
+    $('chatgpt-plus-menu').hidden = !state.chatPlusMenuOpen;
+    $('chatgpt-plus-button').setAttribute('aria-expanded', String(state.chatPlusMenuOpen));
+    $('chatgpt-tools-wrap').classList.toggle('open', state.chatPlusMenuOpen);
+  }
+  function closeChatModelMenu({ focusButton = false, keepView = false } = {}) {
     const menu = $('chatgpt-model-menu');
     const button = $('chatgpt-model-button');
+    state.chatPickerOpen = false;
+    if (!keepView) state.chatPickerView = 'simple';
     menu.hidden = true;
     button.setAttribute('aria-expanded', 'false');
     $('chatgpt-model-picker').classList.remove('open');
     if (focusButton) button.focus();
   }
-  function renderChatModelPicker() {
+  function renderChatModelPicker({ preserveMenuFocus = false } = {}) {
     const chat = state.viewKind === 'chat' || state.meta?.kind === 'chat';
     $('chatgpt-model-picker').hidden = !chat;
+    $('chatgpt-tools-wrap').hidden = !chat;
+    $('chatgpt-voice-controls').hidden = !chat;
     $('native-model-control').hidden = chat;
-    closeChatModelMenu();
-    if (!chat) return;
+    if (!chat) { closeChatModelMenu(); return; }
     const selected = $('model-select').value || 'auto';
-    const rows = chatModelOptionData();
+    const powerIndex = state.chatPowerIndex || 0;
     const menu = $('chatgpt-model-menu');
-    menu.replaceChildren(el('div', 'chatgpt-model-menu-title', '选择模型'));
-    for (const row of rows) {
-      const button = el('button', 'chatgpt-model-option');
-      button.type = 'button';
-      button.setAttribute('role', 'menuitemradio');
-      button.setAttribute('aria-checked', String(row.value === selected));
-      button.dataset.modelValue = row.value;
-      button.tabIndex = -1;
-      button.append(el('span', 'chatgpt-model-option-label', row.label));
-      if (row.value === selected) button.append(el('span', 'chatgpt-model-check', '✓'));
-      button.addEventListener('click', () => {
-        closeChatModelMenu();
-        $('model-select').value = row.value;
-        $('model-select').dispatchEvent(new Event('change', { bubbles: true }));
+    menu.replaceChildren();
+    menu.dataset.view = state.chatPickerView;
+
+    if (state.chatPickerView === 'simple') {
+      const head = el('div', 'chatgpt-power-header');
+      head.dataset.pickerFocus = 'simple-header';
+      head.setAttribute('role', 'menuitem');
+      head.tabIndex = 0;
+      head.setAttribute('aria-label', '选择模型');
+      const parts = sliderHeaderParts();
+      const titleLine = el('div', 'chatgpt-power-header-title');
+      titleLine.append(el('span', 'chatgpt-power-header-model', parts.modelText), el('span', 'chatgpt-power-header-power', parts.powerText), el('span', 'chatgpt-power-header-arrow', '›'));
+      head.append(titleLine);
+      head.addEventListener('click', () => {
+        state.chatPickerView = 'list';
+        renderChatModelPicker({ preserveMenuFocus: false });
+        menu.querySelector('[aria-checked="true"]')?.focus();
       });
-      menu.append(button);
+      menu.append(head);
+
+      const track = el('div', 'chatgpt-power-slider');
+      track.dataset.pickerFocus = 'power-slider';
+      track.setAttribute('role', 'slider');
+      track.setAttribute('aria-label', '思考档位');
+      track.setAttribute('aria-valuemin', '0');
+      track.setAttribute('aria-valuemax', '4');
+      track.setAttribute('aria-valuenow', String(powerIndex));
+      track.setAttribute('aria-valuetext', CHAT_POWER_NAMES[powerIndex] || '即时');
+      track.tabIndex = 0;
+      const fill = el('span', 'chatgpt-power-slider-fill');
+      fill.style.width = `${(powerIndex / 4) * 100}%`;
+      const dots = el('span', 'chatgpt-power-slider-dots');
+      for (let i = 0; i < 5; i++) {
+        const dot = el('span', 'chatgpt-power-dot' + (i <= powerIndex ? ' active' : ''));
+        dots.append(dot);
+      }
+      const thumb = el('span', 'chatgpt-power-slider-thumb');
+      thumb.style.left = `calc(13px + (100% - 26px) * ${powerIndex / 4})`;
+      track.append(fill, dots, thumb);
+      track.addEventListener('keydown', (event) => {
+        if (event.key === 'ArrowRight' || event.key === 'ArrowUp') { event.preventDefault(); setChatPowerIndex(powerIndex + 1); menu.querySelector('.chatgpt-power-slider')?.focus(); }
+        else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') { event.preventDefault(); setChatPowerIndex(powerIndex - 1); menu.querySelector('.chatgpt-power-slider')?.focus(); }
+        else if (event.key === 'Home') { event.preventDefault(); setChatPowerIndex(0); menu.querySelector('.chatgpt-power-slider')?.focus(); }
+        else if (event.key === 'End') { event.preventDefault(); setChatPowerIndex(4); menu.querySelector('.chatgpt-power-slider')?.focus(); }
+      });
+      track.addEventListener('pointerdown', (event) => {
+        const rect = track.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left - 13) / Math.max(1, rect.width - 26)));
+        setChatPowerIndex(Math.round(ratio * 4));
+      });
+      menu.append(track);
+    } else {
+      const mainRows = chatModelOptionData().filter((row) => !row.older);
+      menu.append(el('div', 'chatgpt-model-menu-title', '选择模型'));
+
+      const listBody = el('div', 'chatgpt-model-list-body');
+      for (const row of mainRows) {
+        const button = el('button', 'chatgpt-model-option');
+        button.type = 'button';
+        button.setAttribute('role', 'menuitemradio');
+        button.dataset.modelValue = row.value;
+        button.dataset.pickerFocus = `model:${row.value}`;
+        button.setAttribute('aria-checked', String(row.value === selected));
+        button.tabIndex = -1;
+        button.append(el('span', 'chatgpt-model-option-label', row.value === 'auto' ? '默认' : row.label));
+        if (row.value === selected) button.append(el('span', 'chatgpt-model-check', '✓'));
+        button.addEventListener('click', () => selectChatModelOption(row.value));
+        listBody.append(button);
+      }
+      menu.append(listBody);
+
+      const olderModels = chatModelOptionData().filter((row) => row.older);
+      const olderWrap = el('div', 'chatgpt-older-wrap');
+      const olderBtn = el('button', 'chatgpt-older-entry');
+      olderBtn.type = 'button';
+      olderBtn.dataset.pickerFocus = 'older-entry';
+      olderBtn.setAttribute('role', 'menuitem');
+      olderBtn.setAttribute('aria-haspopup', 'menu');
+      olderBtn.setAttribute('aria-expanded', 'false');
+      olderBtn.tabIndex = -1;
+      olderBtn.append(el('span', '', '旧版模型'), el('span', 'chatgpt-model-chevron', '›'));
+      const flyout = el('div', 'chatgpt-older-flyout');
+      flyout.setAttribute('role', 'menu');
+      flyout.setAttribute('aria-label', '旧版模型');
+      flyout.hidden = true;
+      for (const row of olderModels) {
+        const item = el('button', 'chatgpt-model-option');
+        item.type = 'button';
+        item.setAttribute('role', 'menuitemradio');
+        item.setAttribute('aria-checked', String(row.value === selected));
+        item.dataset.modelValue = row.value;
+        item.tabIndex = -1;
+        item.append(el('span', 'chatgpt-model-option-label', row.label));
+        if (row.value === selected) item.append(el('span', 'chatgpt-model-check', '✓'));
+        item.addEventListener('click', () => selectChatModelOption(row.value));
+        flyout.append(item);
+      }
+      if (!olderModels.length) flyout.append(el('div', 'chatgpt-model-empty', '暂无可用的旧版模型'));
+      const setOlderOpen = (open) => {
+        flyout.hidden = !open;
+        olderBtn.setAttribute('aria-expanded', String(open));
+        olderBtn.classList.toggle('open', open);
+      };
+      olderWrap.addEventListener('pointerenter', () => { if (olderModels.length) setOlderOpen(true); });
+      olderWrap.addEventListener('pointerleave', (event) => {
+        if (!flyout.contains(event.relatedTarget) && !olderBtn.contains(event.relatedTarget)) setOlderOpen(false);
+      });
+      flyout.addEventListener('pointerleave', (event) => {
+        if (!olderWrap.contains(event.relatedTarget)) setOlderOpen(false);
+      });
+      olderBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        setOlderOpen(flyout.hidden);
+        if (!flyout.hidden) flyout.querySelector('button')?.focus();
+      });
+      olderBtn.addEventListener('keydown', (event) => {
+        if (event.key === 'ArrowRight') { event.preventDefault(); setOlderOpen(true); flyout.querySelector('button')?.focus(); }
+      });
+      olderWrap.append(olderBtn, flyout);
+      menu.append(el('div', 'chatgpt-model-separator'), olderWrap);
     }
-    $('chatgpt-model-label').textContent = shortChatModelLabel(selected);
+
+    $('chatgpt-model-label').textContent = state.chatPickerOpen && state.chatPickerView === 'simple'
+      ? '选择模型'
+      : shortChatModelLabel(selected, powerIndex);
     $('chatgpt-model-button').disabled = $('model-select').disabled;
-    for (const button of menu.querySelectorAll('button')) button.disabled = $('model-select').disabled;
+    for (const button of menu.querySelectorAll('button')) {
+      if (!button.classList.contains('chatgpt-older-entry') && !button.classList.contains('chatgpt-model-back')) button.disabled = $('model-select').disabled;
+    }
   }
-  function setChatModelMenu(open) {
+  function selectChatModelOption(value) {
+    const sameModel = ($('model-select').value || 'auto') === value;
+    state.chatPowerIndex = sameModel ? state.chatPowerIndex : 0;
+    $('model-select').value = value;
+    if (!state.selectedId) state.chatDraftPowerIndex = state.chatPowerIndex;
+    closeChatModelMenu();
+    renderChatModelPicker();
+    saveThreadPreferences();
+  }
+  function setChatModelMenu(open, view = 'simple') {
     const button = $('chatgpt-model-button');
     const menu = $('chatgpt-model-menu');
+    setChatPlusMenu(false);
     if (!open) { closeChatModelMenu(); return; }
     if (button.disabled) return;
+    state.chatPickerOpen = true;
+    state.chatPickerView = view;
     menu.hidden = false;
     button.setAttribute('aria-expanded', 'true');
     $('chatgpt-model-picker').classList.add('open');
-    const options = [...menu.querySelectorAll('.chatgpt-model-option')];
-    (options.find((option) => option.getAttribute('aria-checked') === 'true') || options[0])?.focus();
+    renderChatModelPicker();
+    const focusTarget = menu.querySelector('.chatgpt-power-header, .chatgpt-model-option[aria-checked="true"], .chatgpt-model-option');
+    focusTarget?.focus();
   }
   function renderModels() {
     const chat = state.viewKind === 'chat' || state.meta?.kind === 'chat';
@@ -1861,6 +2048,15 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       const desired = (!state.selectedId && state.draftModelChoice) || meta?.model || state.draftModelChoice || 'auto';
       if ([...$('model-select').options].some((o) => o.value === desired)) $('model-select').value = desired;
       else $('model-select').value = 'auto';
+      const savedPower = !state.selectedId && state.draftPowerChoice !== undefined
+        ? state.draftPowerChoice
+        : meta?.powerIndex !== undefined && meta?.powerIndex !== null
+          ? Number(meta.powerIndex)
+          : state.chatDraftPowerIndex || 0;
+      state.chatPowerIndex = Math.max(0, Math.min(4, Number(savedPower) || 0));
+      if (meta?.powerLabel && meta?.powerIndex !== undefined && meta?.powerIndex !== null) {
+        state.chatModelPowerLabels[`${$('model-select').value}|${Number(meta.powerIndex)}`] = meta.powerLabel;
+      }
       $('effort-select').parentElement.hidden = true;
       $('fast-control').hidden = true;
       renderChatModelPicker();
@@ -1901,10 +2097,15 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     if (!canWork()) return;
     if (state.viewKind === 'chat' || state.meta?.kind === 'chat') {
       state.draftModelChoice = model || 'auto';
+      state.draftPowerChoice = state.chatPowerIndex || 0;
       if (!threadId) return;
       try {
-        const result = await rpc('thread/preferences', { threadId, model, effort: '', chatSource: 'chatgpt' });
+        const result = await rpc('thread/preferences', { threadId, model, powerIndex: state.chatPowerIndex || 0, chatSource: 'chatgpt' });
         if (state.selectedId === threadId && state.meta) state.meta = { ...state.meta, ...result };
+        if (state.selectedId === threadId) {
+          const tMeta = state.chatThreads.find((item) => item.id === threadId);
+          if (tMeta) { tMeta.powerIndex = state.chatPowerIndex || 0; tMeta.model = model || 'auto'; }
+        }
       } catch (error) { toast(errorMessage(error), true); }
       return;
     }
@@ -2100,6 +2301,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       if (!chat) params.permission = state.permissionChoice || state.defaultPermission;
       if ($('model-select').value) params.model = $('model-select').value;
       if ($('effort-select').value) params.effort = $('effort-select').value;
+      if (state.meta?.kind === 'chat' || state.viewKind === 'chat') params.powerIndex = state.chatPowerIndex || 0;
       params.fast = !$('fast-control').hidden && $('fast-mode').checked;
       const result = await rpc('thread/create', params);
       if (sequence !== state.openSequence) return false;
@@ -2438,7 +2640,105 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     state.nodes.set(key, figure);
     return figure;
   }
-  function itemNode(key, item, pendingLabel = '') {
+  function chatActionIcon(pathData) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.6');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const d of pathData) {
+      const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p.setAttribute('d', d);
+      svg.append(p);
+    }
+    return svg;
+  }
+  function chatMessageActions(item, articleNode) {
+    const bar = el('div', 'chat-message-actions');
+    const makeBtn = (label, iconPaths, handler) => {
+      const btn = el('button', 'chat-action-btn');
+      btn.type = 'button';
+      btn.title = label;
+      btn.setAttribute('aria-label', label);
+      if (iconPaths) btn.append(chatActionIcon(iconPaths));
+      btn.addEventListener('click', (event) => { event.stopPropagation(); handler(btn); });
+      bar.append(btn);
+      return btn;
+    };
+    makeBtn('复制', ['M8 8h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z', 'M16 8V5a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h3'], async () => {
+      try { await navigator.clipboard.writeText(articleNode._text || item.text || ''); toast('已复制'); }
+      catch { toast('浏览器不允许复制，请手动选择文本复制。', true); }
+    });
+    makeBtn('有帮助', ['M7 11v9H4V11h3Zm3 9h7a2 2 0 0 0 2-1.6l1.2-6A2 2 0 0 0 18 10h-4V6a2 2 0 0 0-2-2l-2 7'], (btn) => {
+      bar.querySelectorAll('.chat-action-btn').forEach(b => b.removeAttribute('data-active'));
+      btn.dataset.active = 'true';
+    });
+    makeBtn('没帮助', ['M7 13V4h3v9H7Zm3-9h7a2 2 0 0 1 2 1.6l1.2 6A2 2 0 0 1 18 14h-4v4a2 2 0 0 1-2 2l-2-7'], (btn) => {
+      bar.querySelectorAll('.chat-action-btn').forEach(b => b.removeAttribute('data-active'));
+      btn.dataset.active = 'true';
+    });
+    let speaking = false;
+    makeBtn('朗读', ['M11 5 6 9H3v6h3l5 4V5Zm4.5 3.5a5 5 0 0 1 0 7M18 6a8.5 8.5 0 0 1 0 12'], (btn) => {
+      if (!('speechSynthesis' in window)) { toast('当前浏览器不支持语音朗读。', true); return; }
+      if (speaking) { window.speechSynthesis.cancel(); speaking = false; btn.dataset.active = 'false'; return; }
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance((articleNode._text || item.text || '').replace(/<template[\s\S]*?<\/template>/g, '').slice(0, 5000));
+      utter.lang = 'zh-CN';
+      utter.onend = () => { speaking = false; btn.dataset.active = 'false'; };
+      utter.onerror = () => { speaking = false; btn.dataset.active = 'false'; };
+      speaking = true; btn.dataset.active = 'true';
+      window.speechSynthesis.speak(utter);
+    });
+    makeBtn('在新窗口打开', ['M7 17 17 7M9 7h8v8'], () => {
+      if (state.selectedId) window.open(`https://chatgpt.com/c/${encodeURIComponent(state.selectedId)}`, '_blank', 'noopener,noreferrer');
+    });
+    makeBtn('会话附件', ['M4 5.5A2.5 2.5 0 0 1 6.5 3H11v18H6.5A2.5 2.5 0 0 1 4 18.5v-13ZM20 5.5A2.5 2.5 0 0 0 17.5 3H13v18h4.5a2.5 2.5 0 0 0 2.5-2.5v-13Z'], () => {
+      $('files-button').click();
+    });
+    const moreWrap = el('div', 'chat-more-wrap');
+    const moreBtn = makeBtn('更多', ['M6 12h.01M12 12h.01M18 12h.01'], () => {
+      const open = moreMenu.hidden;
+      document.querySelectorAll('.chat-more-menu').forEach((m) => { m.hidden = true; });
+      moreMenu.hidden = !open;
+      moreBtn.setAttribute('aria-expanded', String(open));
+    });
+    moreBtn.setAttribute('aria-haspopup', 'menu');
+    moreBtn.setAttribute('aria-expanded', 'false');
+    const moreMenu = el('div', 'chat-more-menu');
+    moreMenu.setAttribute('role', 'menu');
+    moreMenu.hidden = true;
+    const addMoreItem = (label, fn) => {
+      const item = el('button', 'chat-more-item', label);
+      item.type = 'button';
+      item.setAttribute('role', 'menuitem');
+      item.addEventListener('click', (event) => {
+        event.stopPropagation();
+        moreMenu.hidden = true;
+        moreBtn.setAttribute('aria-expanded', 'false');
+        fn();
+      });
+      moreMenu.append(item);
+    };
+    const threadRef = state.chatThreads.find((t) => t.id === state.selectedId) || { id: state.selectedId, title: state.meta?.title || '', kind: 'chat', chatSource: 'chatgpt', archived: Boolean(state.meta?.archived) };
+    addMoreItem('重命名', () => {
+      state.renamingThreadId = threadRef.id;
+      renderThreads();
+      const input = document.querySelector('.thread-rename-input');
+      input?.focus();
+      input?.select();
+    });
+    addMoreItem(threadRef.archived ? '取消归档' : '归档', () => toggleArchive(threadRef));
+    addMoreItem('在官方 ChatGPT 中打开', () => {
+      if (state.selectedId) window.open(`https://chatgpt.com/c/${encodeURIComponent(state.selectedId)}`, '_blank', 'noopener,noreferrer');
+    });
+    bar.append(moreWrap);
+    moreWrap.append(moreBtn, moreMenu);
+    return bar;
+  }
+  function itemNode(key, item, pendingLabel = '', turnStatus = '') {
     if (item.type === 'imageGeneration' && item.image) return generatedImageNode(`generated:${item.image.name}`, item.image);
     let node = state.nodes.get(key);
     const text = item.type === 'userMessage' ? userText(item) : item.type === 'agentMessage' ? item.text || '' : null;
@@ -2476,6 +2776,12 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
           enhanceCodeBlocks?.(body);
         } else body.replaceChildren(el('div', 'markdown-plain', text));
         node._text = text;
+      }
+      const showChatActions = state.viewKind === 'chat' && item.type === 'agentMessage' && !pendingLabel && turnStatus !== 'inProgress' && Boolean((item.text || '').trim());
+      if (node._showChatActions !== showChatActions) {
+        node.querySelector('.chat-message-actions')?.remove();
+        node._showChatActions = showChatActions;
+        if (showChatActions) node.querySelector('.message-content').append(chatMessageActions(item, node));
       }
     } else {
       if (!node) {
@@ -2543,7 +2849,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       }
       for (const item of turn.items || []) {
         if (item.type === 'imageGeneration' && item.image) displayedImages.add(item.image.name.toLowerCase());
-        children.push(itemNode(`${turn.id}:${item.id}`, item)); count++;
+        children.push(itemNode(`${turn.id}:${item.id}`, item, '', turn.status || '')); count++;
       }
       if (typeof turn.aggregatedDiff === 'string' && turn.aggregatedDiff.trim()) {
         children.push(turnDiffNode(turn.id, turn.aggregatedDiff)); count++;
@@ -3577,32 +3883,108 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   });
   $('files-preview-content').addEventListener('click', copyCodeBlock);
   $('model-select').addEventListener('change', () => { renderEfforts(); renderChatModelPicker(); saveThreadPreferences(); });
-  $('chatgpt-model-button').addEventListener('click', () => setChatModelMenu($('chatgpt-model-menu').hidden));
+  $('chatgpt-model-button').addEventListener('click', () => setChatModelMenu($('chatgpt-model-menu').hidden, 'simple'));
   $('chatgpt-model-button').addEventListener('keydown', (event) => {
     if (event.key === 'ArrowDown') { event.preventDefault(); setChatModelMenu(true); }
   });
   $('chatgpt-model-menu').addEventListener('keydown', (event) => {
-    const options = [...$('chatgpt-model-menu').querySelectorAll('.chatgpt-model-option')];
-    const current = options.indexOf(document.activeElement);
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    const focusables = [...$('chatgpt-model-menu').querySelectorAll('.chatgpt-power-header, .chatgpt-power-slider, .chatgpt-model-list-body .chatgpt-model-option, .chatgpt-older-entry')];
+    const current = focusables.indexOf(document.activeElement);
+    if (document.activeElement?.classList.contains('chatgpt-power-slider') && ['ArrowRight', 'ArrowUp', 'ArrowLeft', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
+      return; // handled by the slider itself
+    }
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Tab') {
       event.preventDefault();
-      const step = event.key === 'ArrowDown' ? 1 : -1;
-      const next = (current + step + options.length) % options.length;
-      options[next]?.focus();
+      const step = event.key === 'ArrowUp' || event.shiftKey ? -1 : 1;
+      const next = (current + step + focusables.length) % focusables.length;
+      focusables[next]?.focus();
     } else if (event.key === 'Home' || event.key === 'End') {
       event.preventDefault();
-      options[event.key === 'Home' ? 0 : options.length - 1]?.focus();
+      focusables[event.key === 'Home' ? 0 : focusables.length - 1]?.focus();
     } else if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      closeChatModelMenu({ focusButton: true });
-    } else if ((event.key === 'Enter' || event.key === ' ') && current >= 0) {
+      const openFlyout = $('chatgpt-model-menu').querySelector('.chatgpt-older-flyout:not([hidden])');
+      if (openFlyout && !openFlyout.contains(document.activeElement)) {
+        openFlyout.hidden = true;
+        $('chatgpt-model-menu').querySelector('.chatgpt-older-entry')?.setAttribute('aria-expanded', 'false');
+      } else if (state.chatPickerView === 'list') {
+        state.chatPickerView = 'simple';
+        renderChatModelPicker();
+        $('chatgpt-model-label').textContent = '选择模型';
+        $('chatgpt-model-menu').querySelector('.chatgpt-power-header')?.focus();
+      } else {
+        closeChatModelMenu({ focusButton: true });
+      }
+    } else if ((event.key === 'Enter' || event.key === ' ') && document.activeElement?.classList.contains('chatgpt-power-header')) {
       event.preventDefault();
-      options[current].click();
+      document.activeElement.click();
+    }
+  });
+  $('chatgpt-plus-button').addEventListener('click', (event) => {
+    event.stopPropagation();
+    closeChatModelMenu();
+    setChatPlusMenu($('chatgpt-plus-menu').hidden);
+  });
+  $('chatgpt-plus-menu').addEventListener('click', (event) => {
+    const action = event.target.closest('[data-chat-plus-action]')?.dataset.chatPlusAction;
+    if (!action) return;
+    setChatPlusMenu(false);
+    if (action === 'upload') chooseFiles();
+    else if (action === 'files') $('files-button').click();
+  });
+  async function startVoiceInput(autoSend = false) {
+    if (state.recognizingVoice) return;
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) {
+      toast('当前浏览器不支持网页语音识别（Chrome / Edge 支持）。', true);
+      return;
+    }
+    try {
+      const recognition = new Recognition();
+      recognition.lang = 'zh-CN';
+      recognition.interimResults = true;
+      recognition.continuous = false;
+      state.recognizingVoice = true;
+      recognition.onresult = (event) => {
+        const text = [...event.results].map((r) => r[0]?.transcript || '').join('').trim();
+        if (text) {
+          $('message-input').value = text;
+          state.drafts.set(state.selectedId || '', text);
+          resizeInput(); updateComposer();
+        }
+      };
+      recognition.onerror = (event) => {
+        state.recognizingVoice = false;
+        updateComposer();
+        if (event.error !== 'aborted') toast(`语音识别失败：${event.error || '未知错误'}`, true);
+      };
+      recognition.onend = () => {
+        state.recognizingVoice = false;
+        updateComposer();
+        if (autoSend && $('message-input').value.trim()) sendMessage();
+      };
+      recognition.start();
+      updateComposer();
+      toast('正在聆听…说完会自动识别');
+    } catch (error) {
+      state.recognizingVoice = false;
+      updateComposer();
+      toast(errorMessage(error), true);
+    }
+  }
+  $('chatgpt-mic-button').addEventListener('click', () => startVoiceInput(false));
+  $('send-button').addEventListener('click', (event) => {
+    if ($('send-button').classList.contains('voice-ready')) {
+      event.preventDefault();
+      event.stopPropagation();
+      startVoiceInput(true);
     }
   });
   document.addEventListener('pointerdown', (event) => {
     if (!$('chatgpt-model-picker').hidden && !$('chatgpt-model-picker').contains(event.target)) closeChatModelMenu();
+    if (state.chatPlusMenuOpen && !$('chatgpt-tools-wrap').contains(event.target)) setChatPlusMenu(false);
+    if (!event.target.closest('.chat-more-wrap')) document.querySelectorAll('.chat-more-menu').forEach((m) => { m.hidden = true; });
   });
   $('effort-select').addEventListener('change', saveThreadPreferences);
   $('fast-mode').addEventListener('change', saveThreadPreferences);
@@ -3705,6 +4087,10 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       event.preventDefault();
       closeChatModelMenu({ focusButton: true });
       return;
+    }
+    if (event.key === 'Escape') {
+      const openMore = [...document.querySelectorAll('.chat-more-menu')].find((m) => !m.hidden);
+      if (openMore) { event.preventDefault(); openMore.hidden = true; return; }
     }
     const inlinePreview = document.querySelector('dialog.inline-preview[open], dialog.side-panel[open]');
     if (event.key === 'Escape' && inlinePreview) {
