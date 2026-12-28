@@ -627,6 +627,20 @@ test('new conversations resolve synchronized workspace paths and preserve read-o
   assert.equal(thread.cwd, selected.path);
 });
 
+test('legacy history workspace ids resolve to the current synchronized workspace id', async t => {
+  const workspaceStore = new FakeWorkspaceStore();
+  workspaceStore.workspaces = [
+    { id: 'ws-a6b1747c6190c66b68314326', name: 'Brain', path: path.join(workspaceStore.root, 'Brain'), available: true, source: 'desktop' },
+  ];
+  const f = await fixture(t, { workspaceStore });
+  const client = await f.connect();
+  const { meta, thread } = await client.rpc('thread/create', { workspaceId: 'history-a6b1747c6190c66b68314326' });
+  const call = f.backend.calls.find(item => item.method === 'thread/start');
+  assert.equal(call.params.cwd, workspaceStore.workspaces[0].path);
+  assert.equal(meta.workspaceId, workspaceStore.workspaces[0].id);
+  assert.equal(thread.cwd, workspaceStore.workspaces[0].path);
+});
+
 test('unavailable synchronized workspaces prevent starting a conversation', async t => {
   const workspaceStore = new FakeWorkspaceStore();
   workspaceStore.workspaces[0].available = false;

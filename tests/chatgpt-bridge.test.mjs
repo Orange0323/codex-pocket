@@ -661,6 +661,41 @@ test('modelMenuState page script compiles cleanly and never reads items from the
   assert.equal(st.checked[0], 'Default');
 });
 
+test('reasoning slider lookup ignores unrelated page sliders and accepts localized status text', async () => {
+  const rect = (width = 28, height = 28) => ({ width, height, left: 100, top: 200, right: 128, bottom: 228 });
+  const attrs = (values) => (name) => values[name] ?? null;
+  const makeEl = (tag, attributes, parent = null, box = rect()) => ({
+    nodeType: 1, tagName: tag, parentElement: parent,
+    getAttribute: attrs(attributes), hasAttribute: () => false,
+    getBoundingClientRect: () => box,
+  });
+  const innerSlider = makeEl('SPAN', { role: 'slider', 'aria-hidden': 'true', 'aria-valuenow': '1', 'aria-valuemin': '0', 'aria-valuemax': '4' });
+  const wrap = makeEl('DIV', { role: 'menuitem', 'data-reasoning-slider': 'true', 'aria-label': 'Power' });
+  wrap.querySelector = (selector) => selector === '[role="slider"]' ? innerSlider : null;
+  const unrelated = makeEl('SPAN', { role: 'slider', 'aria-valuenow': '70', 'aria-valuemin': '22', 'aria-valuemax': '100' });
+  const status = makeEl('SPAN', { role: 'status' });
+  status.textContent = '即时，第 1 档，共 5 档';
+  const fakeDoc = {
+    querySelectorAll(selector) {
+      if (selector === '[data-reasoning-slider="true"]') return [wrap];
+      if (selector === '[role="slider"]') return [unrelated, innerSlider];
+      if (selector === '[role="status"]') return [status];
+      return [];
+    },
+  };
+  const helpers = new Function('document', `${ChatGptBridge.menuPageHelpers()}
+    const slider = __sliders()[0];
+    const statusText = __statusEl()?.textContent || '';
+    return {
+      value: Number(slider?.getAttribute('aria-valuenow')),
+      min: Number(slider?.getAttribute('aria-valuemin')),
+      max: Number(slider?.getAttribute('aria-valuemax')),
+      count: __countFromStatus(statusText),
+      label: __labelFromStatus(statusText),
+    };`)(fakeDoc);
+  assert.deepEqual(helpers, { value: 1, min: 0, max: 4, count: 5, label: '即时' });
+});
+
 test('applyChatModelAndPower switches model + power, picks older models via hover, and fails explicitly on unavailable model', async () => {
   // Simulate Radix model menu state machine at the method seam (unit-testing orchestration, not DOM).
   const b = new ChatGptBridge();
