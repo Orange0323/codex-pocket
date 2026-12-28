@@ -64,7 +64,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   const state = {
     socket: null, authenticated: false, ready: false, backend: { connected: false },
     workspaces: [], threads: [], models: [], requests: new Map(), pending: new Map(),
-    chatThreads: [], chatModels: [], chatProjects: [], collapsedChatProjects: new Set(), chatLoading: false, chatError: '', chatLoadedAt: 0,
+    chatThreads: [], chatModels: [], chatProjects: [], expandedChatProjects: new Set(), chatLoading: false, chatError: '', chatLoadedAt: 0,
     thread: null, meta: null, viewKind: 'codex', selectedId: readSavedThreadId(), optimistic: [], activeTurnId: null,
     requestSequence: 0, openSequence: 0, reconnectAttempt: 0, reconnectTimer: null,
     loggingOut: false, sending: false, stopBusy: false, creating: false, compacting: new Set(), readOnly: true, account: null,
@@ -1481,12 +1481,12 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     return thread?.gizmoId ? state.chatProjects.find((project) => project.id === thread.gizmoId) || null : null;
   }
   function toggleChatProject(projectId) {
-    if (state.collapsedChatProjects.has(projectId)) state.collapsedChatProjects.delete(projectId);
-    else state.collapsedChatProjects.add(projectId);
+    if (state.expandedChatProjects.has(projectId)) state.expandedChatProjects.delete(projectId);
+    else state.expandedChatProjects.add(projectId);
     renderThreads();
   }
   function renderChatProjectSection(project, rows, { searching = false } = {}) {
-    const collapsed = !searching && state.collapsedChatProjects.has(project.id);
+    const collapsed = !searching && !state.expandedChatProjects.has(project.id);
     const node = el('section', 'chat-project-section');
     node.dataset.chatProjectId = project.id;
     const toggle = el('button', 'chat-project-toggle');
@@ -2215,7 +2215,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     state.needsHandoff = false;
     state.nextHistoryCursor = null;
     state.meta = state.chatThreads.find((t) => t.id === threadId) || state.meta || { id: threadId, kind: 'chat' };
-    if (state.meta?.gizmoId) state.collapsedChatProjects.delete(state.meta.gizmoId);
+    if (state.meta?.gizmoId) state.expandedChatProjects.add(state.meta.gizmoId);
     state.viewKind = 'chat';
     state.activeTurnId = null;
     state.nodes.clear();
@@ -2229,7 +2229,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       state.needsHandoff = false;
       state.nextHistoryCursor = result.nextCursor || null;
       state.meta = result.meta || state.chatThreads.find((t) => t.id === threadId);
-      if (state.meta?.gizmoId) state.collapsedChatProjects.delete(state.meta.gizmoId);
+      if (state.meta?.gizmoId) state.expandedChatProjects.add(state.meta.gizmoId);
       state.viewKind = 'chat';
       ++preferenceSaveSequence;
       applyThreadPreferences(state.meta);

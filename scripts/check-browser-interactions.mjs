@@ -895,9 +895,16 @@ try {
   // ChatGPT web history bridge regression (isolated bridge, never touches Codex backend for chat turns).
   const codexTurnStartBeforeChat = backend.calls.filter((c) => c.method === 'turn/start').length;
   await evaluate(`document.getElementById('codex-view-mode').click(); document.getElementById('chat-view-mode').click()`);
-  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('ChatGPT历史甲')) && document.querySelectorAll('.chat-project-section').length === 2`));
+  await until(() => evaluate(`document.querySelectorAll('.chat-project-section').length === 2`));
   assert.equal(await evaluate(`document.getElementById('history-filter').value`), 'chat-all');
   assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.chat-project-name')).map(e=>e.textContent)`), ['自我提问', 'Codes']);
+  // Projects start collapsed like the official sidebar, so every group name stays visible.
+  assert.equal(await evaluate(`document.querySelectorAll('.chat-project-body').length`), 0);
+  assert.equal(await evaluate(`Array.from(document.querySelectorAll('.chat-project-toggle')).every(e=>e.getAttribute('aria-expanded') === 'false')`), true);
+  await evaluate(`document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-toggle').click()`);
+  await until(() => evaluate(`document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-toggle').getAttribute('aria-expanded') === 'true' && document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-body')?.textContent.includes('ChatGPT历史甲')`));
+  await evaluate(`document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-toggle').click()`);
+  await until(() => evaluate(`document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-body')?.textContent.includes('超长会话')`));
   assert.equal(await evaluate(`document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-body').textContent.includes('ChatGPT历史甲')`), true);
   assert.equal(await evaluate(`document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-body').textContent.includes('超长会话')`), true);
   assert.equal(await evaluate(`document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-body').textContent.includes('已归档的 ChatGPT 对话')`), false);
@@ -908,7 +915,7 @@ try {
   await until(() => evaluate(`document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-body')?.textContent.includes('ChatGPT历史甲')`));
   // Search matches project names as well as conversation titles.
   await evaluate(`(()=>{const s=document.getElementById('thread-search');s.value='Codes';s.dispatchEvent(new Event('input',{bubbles:true}));})()`);
-  await until(() => evaluate(`document.querySelectorAll('.chat-project-section').length === 1 && document.querySelector('.chat-project-name')?.textContent === 'Codes'`));
+  await until(() => evaluate(`document.querySelectorAll('.chat-project-section').length === 1 && document.querySelector('.chat-project-name')?.textContent === 'Codes' && document.querySelector('.chat-project-body')?.textContent.includes('超长会话')`));
   await evaluate(`(()=>{const s=document.getElementById('thread-search');s.value='';s.dispatchEvent(new Event('input',{bubbles:true}));})()`);
   await until(() => evaluate(`document.querySelectorAll('.chat-project-section').length === 2`));
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('ChatGPT历史甲')).click()`);
