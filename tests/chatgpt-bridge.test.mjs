@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ChatGptBridge,
+  chatSendEvidence,
   chatConversationTargetPath,
   conversationIdFromChatPath,
   parseConversationSse,
@@ -124,6 +125,25 @@ test('slugFromModelLabel converts visible model labels to stable slugs', () => {
   assert.equal(slugFromModelLabel('GPT-6.3 Astra'), 'gpt-6.3-astra');
   assert.equal(slugFromModelLabel('GPT-6.2 Sol'), 'gpt-6.2-sol');
   assert.equal(slugFromModelLabel('Default'), 'default');
+});
+
+test('chatSendEvidence never mistakes a pre-existing thread id for proof that a new message was sent', () => {
+  const existing = '11111111-2222-3333-4444-555555555555';
+  const baseline = { composerText: '草稿', userCount: 2, lastUserText: '旧问题' };
+  assert.equal(chatSendEvidence({
+    path: `/c/${existing}`,
+    matched: 0,
+    dom: { composerText: '新的两万字草稿', userCount: 2, lastUserText: '旧问题', stopVisible: false },
+  }, { existingThread: true, baseline, sentText: '新的两万字草稿' }), '');
+  assert.equal(chatSendEvidence({ path: `/c/${existing}`, matched: 1 }, { existingThread: true }), 'request');
+  assert.equal(chatSendEvidence({ path: `/c/${existing}`, matched: 0, earlyText: 'data: {}' }, { existingThread: true }), 'stream');
+  assert.equal(chatSendEvidence({ path: `/c/${existing}`, matched: 0, dom: { userCount: 3, lastUserText: '新的两万字草稿' } }, {
+    existingThread: true, baseline, sentText: '新的两万字草稿',
+  }), 'user-message');
+  assert.equal(chatSendEvidence({ path: `/c/${existing}`, matched: 0, dom: { composerText: '', stopVisible: true } }, {
+    existingThread: true, baseline, sentText: '新的两万字草稿',
+  }), 'stop-button');
+  assert.equal(chatSendEvidence({ path: `/c/${existing}`, matched: 0 }, { existingThread: false }), 'route');
 });
 
 test('ChatGPT conversation path helpers support project routes, regular routes and query suffixes', () => {
@@ -660,6 +680,61 @@ test('draft turn emits real conversation id on every stream/completion event and
   assert.equal(completed[1].turn.status, 'completed');
 });
 
+test('stream refresh is emitted before terminal completion so queued turns cannot be overwritten', async () => {
+  const convId = '22222222-3333-4444-5555-666666666666';
+  const b = makeMockBridge({
+    convId,
+    sseChunks: [sseLines([{ type: 'message_stream_complete', conversation_id: convId }])],
+  });
+  b.refreshAttempts = 2;
+  b.refreshDelayMs = 5;
+  const events = [];
+  const run = b.startTurn({
+    threadId: null,
+    draftId: 'draft-order',
+    text: '顺序测试',
+    displayText: '顺序测试',
+    onEvent: (method, params) => events.push([method, params]),
+  });
+  await run.readyPromise;
+  await run.promise;
+  const refreshed = events.findIndex(([method]) => method === 'chat/thread/refreshed');
+  const completed = events.findIndex(([method]) => method === 'turn/completed');
+  assert.ok(refreshed >= 0, 'must publish authoritative refreshed history');
+  assert.ok(completed > refreshed, 'turn completion must follow refreshed history');
+});
+
+test('startTurn never reports success when the final history is still in progress and completion is unconfirmed', async () => {
+  const convId = '33333333-4444-5555-6666-777777777777';
+  const b = makeMockBridge({
+    convId,
+    sseChunks: [sseLines([
+      { message: { id: 'a-progress', conversation_id: convId, author: { role: 'assistant' }, channel: 'final', content: { content_type: 'text', parts: ['还在生成'] }, status: 'in_progress' } },
+    ])],
+  });
+  b.refreshAttempts = 2;
+  b.refreshDelayMs = 5;
+  b.getThread = async (id) => ({
+    thread: { id, turns: [{ id: 'turn-progress', status: 'inProgress', items: [{ id: 'a-progress', type: 'agentMessage', text: '还在生成' }] }] },
+    meta: { id, title: '进行中', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: Date.now() },
+  });
+  const events = [];
+  const run = b.startTurn({
+    threadId: null,
+    draftId: 'draft-unconfirmed',
+    text: '未确认完成',
+    displayText: '未确认完成',
+    onEvent: (method, params) => events.push([method, params]),
+  });
+  await run.readyPromise;
+  await run.promise;
+  const error = events.find(([method]) => method === 'error');
+  assert.match(error?.[1]?.error?.message || '', /最终历史仍显示进行中/);
+  const completed = events.find(([method]) => method === 'turn/completed');
+  assert.equal(completed?.[1]?.turn?.status, 'failed');
+  assert.equal(events.some(([method]) => method === 'chat/thread/refreshed'), false);
+});
+
 test('startTurn rejects readyPromise explicitly and emits error (never fake success with null id) when no conversation id arrives', async () => {
   const b = makeMockBridge({ convId: null, sseChunks: [] });
   // Override URL check so location stays '/' after clicking Send
@@ -698,6 +773,129 @@ test('startTurn rejects readyPromise explicitly and emits error (never fake succ
   assert.ok(events.some(([m]) => m === 'error'));
   assert.equal(events.some(([m]) => m === 'turn/completed'), false);
   assert.equal(b.isRunning('draft-stuck'), false);
+});
+
+test('startTurn on an existing conversation fails explicitly when the click produces no send evidence', async () => {
+  const existing = '33333333-4444-5555-6666-777777777777';
+  const b = makeMockBridge({ convId: existing, sseChunks: [] });
+  b._state.path = `/c/${existing}`;
+  b.sendClickGraceMs = 20;
+  b.sendConfirmTimeoutMs = 90;
+  let clicks = 0;
+  b.cdpMouseClickPoint = async () => { clicks++; };
+  const events = [];
+  const run = b.startTurn({
+    threadId: existing,
+    text: '这条消息不应被误判成已经发送',
+    displayText: '这条消息不应被误判成已经发送',
+    model: 'auto',
+    onEvent: (method, params) => events.push([method, params]),
+  });
+  await assert.rejects(run.readyPromise, (error) => {
+    assert.equal(error.code, 'CHATGPT_SEND_NOT_CONFIRMED');
+    assert.match(error.message, /原文仍保留在输入框/);
+    return true;
+  });
+  await run.promise;
+  assert.equal(clicks, 1, 'must click Send once before deciding it failed');
+  assert.equal(events.some(([method]) => method === 'chat/thread/started'), false);
+  assert.equal(events.some(([method]) => method === 'turn/completed'), false);
+  assert.equal(b.isRunning(existing), false);
+});
+
+test('startTurn presses Enter at most once when the Send click has no request evidence', async () => {
+  const existing = '44444444-5555-6666-7777-888888888888';
+  const b = makeMockBridge({ convId: existing, sseChunks: [] });
+  b._state.path = `/c/${existing}`;
+  b.sendClickGraceMs = 0;
+  b.sendConfirmTimeoutMs = 180;
+  let clicks = 0;
+  let enters = 0;
+  b.cdpMouseClickPoint = async () => { clicks++; };
+  const baseCall = b.callInPage;
+  b.callInPage = async (body) => {
+    if (body.includes('canPressEnter')) return { canPressEnter: true };
+    return await baseCall(body);
+  };
+  const basePress = b.cdpPressKey;
+  b.cdpPressKey = async (key, code, vk) => {
+    if (key === 'Enter') {
+      enters++;
+      b._state.clickedSend = true;
+    }
+    return await basePress(key, code, vk);
+  };
+  const events = [];
+  const run = b.startTurn({
+    threadId: existing,
+    text: '用 Enter 兜底发送',
+    displayText: '用 Enter 兜底发送',
+    model: 'auto',
+    onEvent: (method, params) => events.push([method, params]),
+  });
+  const started = await run.readyPromise;
+  await run.promise;
+  assert.equal(started.conversationId, existing);
+  assert.equal(clicks, 1);
+  assert.equal(enters, 1);
+  assert.ok(events.some(([method, params]) => method === 'turn/completed' && params.turn.status === 'completed'));
+});
+
+test('a confirmed ChatGPT request with no stream times out with an explicit failed terminal event', async () => {
+  const existing = '55555555-6666-7777-8888-999999999999';
+  const b = makeMockBridge({ convId: existing, sseChunks: [] });
+  b._state.path = `/c/${existing}`;
+  b.sendClickGraceMs = 10;
+  b.sendConfirmTimeoutMs = 150;
+  b.noStreamTimeoutMs = 10;
+  b.streamTimeoutMs = 600;
+  let clicks = 0;
+  b.cdpMouseClickPoint = async () => { clicks++; b._state.clickedSend = true; b._state.path = `/c/${existing}`; };
+  const baseCall = b.callInPage;
+  b.callInPage = async (body) => {
+    if (body.includes('seenBlocks: cap.seenBlocks')) {
+      return { status: 200, error: '', done: false, seenBlocks: 0, text: '' };
+    }
+    return await baseCall(body);
+  };
+  const events = [];
+  const run = b.startTurn({
+    threadId: existing,
+    text: '请求已发出但没有回复流',
+    displayText: '请求已发出但没有回复流',
+    model: 'auto',
+    onEvent: (method, params) => events.push([method, params]),
+  });
+  await run.readyPromise;
+  await run.promise;
+  assert.equal(clicks, 1);
+  const failure = events.find(([method, params]) => method === 'error' && /没有开始回复/.test(params.error.message));
+  assert.ok(failure, 'must emit a visible error event');
+  const completed = events.find(([method]) => method === 'turn/completed');
+  assert.equal(completed?.[1]?.turn?.status, 'failed');
+  assert.equal(b.isRunning(existing), false);
+});
+
+test('cdpClickElementByJs picks a visible hit-tested point for an editor taller than the viewport', async () => {
+  const b = new ChatGptBridge();
+  const editor = {
+    scrollIntoView() {},
+    getBoundingClientRect() { return { left: 500, top: -4100, width: 600, height: 8996, right: 1100, bottom: 4896 }; },
+    contains(node) { return node === editor || node?._insideEditor === true; },
+  };
+  const hitChild = { _insideEditor: true };
+  const doc = {
+    querySelectorAll() { return [editor]; },
+    elementFromPoint() { return hitChild; },
+  };
+  let clicked = null;
+  b.callInPage = async (body) => await new Function('document', 'innerWidth', 'innerHeight', `return (${body})();`)(doc, 1706, 642);
+  b.cdpMouseClickPoint = async (x, y) => { clicked = { x, y }; };
+  assert.equal(await b.cdpClickElementByJs(`() => document.querySelectorAll('[contenteditable="true"]')[0]`), true);
+  assert.ok(clicked.x >= 1 && clicked.x <= 1705);
+  assert.ok(clicked.y >= 1 && clicked.y <= 641);
+  assert.equal(clicked.x, 800);
+  assert.equal(clicked.y, 321);
 });
 
 test('startTurn rejects immediately with explicit HTTP status when ChatGPT returns 403 on f/conversation', async () => {

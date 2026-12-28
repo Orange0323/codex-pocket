@@ -162,6 +162,7 @@ class SharedFakeBackend extends EventEmitter {
   threads = new Map();
   sequence = 0;
   steerError = null;
+  steerHook = null;
   constructor() {
     super();
     const t = {
@@ -202,6 +203,7 @@ class SharedFakeBackend extends EventEmitter {
     }
     if (method === 'turn/steer') {
       if (this.steerError) throw new Error(this.steerError);
+      if (this.steerHook) await this.steerHook(params);
       return { turnId: params.expectedTurnId };
     }
     if (method === 'thread/compact/start') return {};
@@ -253,7 +255,7 @@ async function makeSharedGateway(t) {
   });
   await rpc('bootstrap');
   t.after(() => ws.close());
-  return { rpc, backend, ws };
+  return { rpc, backend, ws, root, dataDir, gateway };
 }
 
 test('shared mode resumes desktop threads without handoff, never forks, never unsubscribes on release', async t => {
@@ -483,4 +485,78 @@ test('shared mode accepts model changes while a turn is running', async t => {
   assert.deepEqual(values, { model: 'model-pocket', effort: 'ultra', fast: false });
   assert.equal(thread.model, 'model-pocket');
   assert.equal(thread.reasoningEffort, 'ultra');
+});
+
+test('accepted Pocket steering survives a page refresh until delivered and reports undelivered steers', async t => {
+  const { rpc, backend, dataDir } = await makeSharedGateway(t);
+  await rpc('thread/open', { threadId: 'desktop-shared-1' });
+  const thread = backend.threads.get('desktop-shared-1');
+  thread.turns.push({ id: 'turn-live-1', status: 'inProgress', items: [] });
+  backend.emit('notification', { method: 'turn/started', params: { threadId: thread.id, turn: { id: 'turn-live-1', status: 'inProgress', items: [] } } });
+
+  const first = await rpc('turn/steer', {
+    threadId: thread.id,
+    expectedTurnId: 'turn-live-1',
+    text: '刷新后仍应看到的引导',
+    clientMessageId: 'steer-refresh-1',
+  });
+  assert.equal(first.pendingSteer.status, 'accepted');
+  const reopened = await rpc('thread/open', { threadId: thread.id });
+  assert.deepEqual(reopened.pendingSteers.map((item) => ({
+    id: item.id, expectedTurnId: item.expectedTurnId, text: item.text, status: item.status,
+  })), [{
+    id: 'steer-refresh-1',
+    expectedTurnId: 'turn-live-1',
+    text: '刷新后仍应看到的引导',
+    status: 'accepted',
+  }]);
+  const persisted = JSON.parse(await readFile(path.join(dataDir, 'pending-steers.json'), 'utf8'));
+  assert.ok(persisted.some((item) => item.id === 'steer-refresh-1'));
+
+  const delivered = { id: 'u-steer-1', type: 'userMessage', content: [{ type: 'text', text: '刷新后仍应看到的引导' }] };
+  backend.emit('notification', { method: 'item/completed', params: { threadId: thread.id, turnId: 'turn-live-1', item: delivered } });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const afterDelivery = await rpc('thread/open', { threadId: thread.id });
+  assert.deepEqual(afterDelivery.pendingSteers, []);
+
+  thread.turns.push({ id: 'turn-live-2', status: 'inProgress', items: [] });
+  backend.emit('notification', { method: 'turn/started', params: { threadId: thread.id, turn: { id: 'turn-live-2', status: 'inProgress', items: [] } } });
+  await rpc('turn/steer', {
+    threadId: thread.id,
+    expectedTurnId: 'turn-live-2',
+    text: '没有进入回合的引导',
+    clientMessageId: 'steer-missing-2',
+  });
+  thread.turns.at(-1).status = 'completed';
+  backend.emit('notification', { method: 'turn/completed', params: { threadId: thread.id, turn: { id: 'turn-live-2', status: 'completed', items: [] } } });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const completed = await rpc('thread/open', { threadId: thread.id });
+  assert.equal(completed.pendingSteers.find((item) => item.id === 'steer-missing-2')?.status, 'notDelivered');
+});
+
+test('a steer userMessage arriving before the RPC response is not re-added as pending', async t => {
+  const { rpc, backend } = await makeSharedGateway(t);
+  await rpc('thread/open', { threadId: 'desktop-shared-1' });
+  const thread = backend.threads.get('desktop-shared-1');
+  thread.turns.push({ id: 'turn-early-item', status: 'inProgress', items: [] });
+  backend.emit('notification', { method: 'turn/started', params: { threadId: thread.id, turn: { id: 'turn-early-item', status: 'inProgress', items: [] } } });
+  backend.steerHook = async (params) => {
+    backend.emit('notification', {
+      method: 'item/completed',
+      params: {
+        threadId: params.threadId,
+        turnId: params.expectedTurnId,
+        item: { id: 'u-early-steer', type: 'userMessage', content: [{ type: 'text', text: '比 RPC 先到的引导' }] },
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  };
+  await rpc('turn/steer', {
+    threadId: thread.id,
+    expectedTurnId: 'turn-early-item',
+    text: '比 RPC 先到的引导',
+    clientMessageId: 'steer-early-item',
+  });
+  const opened = await rpc('thread/open', { threadId: thread.id });
+  assert.deepEqual(opened.pendingSteers, []);
 });

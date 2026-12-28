@@ -513,12 +513,16 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     $('goal-button').hidden = chat;
     $('goal-button').disabled = !canWork() || state.needsHandoff || state.goalBusy || archived || state.ownershipBusy;
     renderGoal();
-    const voiceReady = chat && !steering && !state.sending && !$('message-input').value.trim() && !currentAttachments().length && !state.activeTurnId;
-    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || openingChat || state.autoContinuing || state.ownershipBusy || (!voiceReady && !$('message-input').value.trim() && !currentAttachments().length) || state.sending || (chat && Boolean(state.activeTurnId)) || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
+    const inputText = $('message-input').value.trim();
+    const hasComposerContent = Boolean(inputText || currentAttachments().length);
+    const chatQueueReady = chat && Boolean(state.activeTurnId) && !state.sending && hasComposerContent;
+    const voiceReady = chat && !steering && !state.sending && !hasComposerContent && !state.activeTurnId;
+    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || openingChat || state.autoContinuing || state.ownershipBusy || (!voiceReady && !hasComposerContent) || state.sending || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
     $('send-button').classList.toggle('voice-ready', voiceReady);
-    $('send-button').setAttribute('aria-label', voiceReady ? '语音对话' : chat ? '发送消息到 ChatGPT' : steering ? '引导当前任务' : '发送消息');
-    $('send-button').title = chat && state.activeTurnId ? 'ChatGPT 正在回答中，请先点停止' : steering ? '发送以引导当前任务' : '发送消息';
-    $('message-input').placeholder = chat ? (state.activeTurnId ? 'ChatGPT 正在回答，可点「停止」结束后再发…' : '询问 ChatGPT') : steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
+    $('send-button').classList.toggle('queue-ready', chatQueueReady);
+    $('send-button').setAttribute('aria-label', voiceReady ? '语音对话' : chatQueueReady ? '加入 ChatGPT 排队' : chat ? '发送消息到 ChatGPT' : steering ? '引导当前任务' : '发送消息');
+    $('send-button').title = chatQueueReady ? '当前回答结束后自动发送' : chat && state.activeTurnId ? 'ChatGPT 正在回答中，可点停止' : steering ? '发送以引导当前任务' : '发送消息';
+    $('message-input').placeholder = chat ? (state.activeTurnId ? '继续输入并发送，会排队在当前回答结束后自动发送…' : '询问 ChatGPT') : steering ? '补充要求或调整方向，消息会引导当前任务…' : compacting ? '正在整理上下文，完成后可继续发送…' : '描述你的想法，或输入 / 使用命令与技能…';
     $('stop-button').hidden = !state.activeTurnId;
     $('stop-button').disabled = !canWork() || state.stopBusy;
     $('model-select').disabled = !canWork() || modelBusy;
@@ -559,7 +563,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       guidance.replaceChildren(el('span', '', '正在整理上下文，完成后可继续发送；不会启动新的模型回合。'));
       guidance.hidden = false;
     } else if (state.activeTurnId || state.sending) {
-      guidance.replaceChildren(el('span', '', chat ? 'ChatGPT 正在回答…（也可连按 Esc 两次停止）' : '可直接输入来引导当前任务；连按 Esc 两次停止。'), (() => {
+      guidance.replaceChildren(el('span', '', chat ? 'ChatGPT 正在回答…；发送新消息会排队，回答结束后自动发送。' : '可直接输入来引导当前任务；连按 Esc 两次停止。'), (() => {
         const stop = el('button', 'button secondary', state.stopBusy ? '正在停止…' : '停止当前任务');
         stop.type = 'button';
         stop.disabled = !canWork() || !state.activeTurnId || state.stopBusy;
@@ -2232,6 +2236,24 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       toast(errorMessage(error), true);
     }
   }
+  function syncQueuedChatMessages(threadId, items, { render = false } = {}) {
+    state.optimistic = state.optimistic.filter((pending) => !(pending.threadId === threadId && pending.queuedForChat));
+    const knownTurnIds = state.thread?.id === threadId ? (state.thread.turns || []).map((turn) => turn.id) : [];
+    for (const item of items || []) {
+      state.optimistic.push({
+        id: `optimistic-${item.clientMessageId || item.id}`,
+        threadId,
+        steering: false,
+        queuedForChat: true,
+        accepted: item.status !== 'failed',
+        queueFailed: item.status === 'failed',
+        queueError: item.error || '',
+        text: item.text,
+        knownTurnIds,
+      });
+    }
+    if (render && state.selectedId === threadId) { renderMessages(true); updateComposer(); }
+  }
   async function openChatThread(threadId, { reconnect = false } = {}) {
     if (state.openingChatId === threadId && state.selectedId === threadId) return true;
     const sequence = ++state.openSequence;
@@ -2273,6 +2295,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         p.failed = p.failed || false;
         return true;
       });
+      syncQueuedChatMessages(threadId, result.queuedMessages || []);
       state.nodes.clear();
       if (!sameThread) $('message-input').value = state.drafts.get(threadId) || '';
       updateTitle(); renderThreads(); renderMessages(true); renderRequests(); updateComposer(); resizeInput(); closeSidebar();
@@ -2367,9 +2390,27 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         const delivered = (state.thread.turns || []).some((turn) =>
           (pending.steering ? turn.id === pending.expectedTurnId : pending.turnId ? turn.id === pending.turnId : !pending.knownTurnIds?.includes(turn.id)) &&
           (turn.items || []).some((item) => item.type === 'userMessage' && userText(item) === pending.text));
-        if (!delivered) pending.uncertain = true;
+        if (!delivered && !pending.persisted) pending.uncertain = true;
         return !delivered;
       });
+      for (const steer of result.pendingSteers || []) {
+        const clientMessageId = steer.clientMessageId || steer.id;
+        const id = `optimistic-${clientMessageId}`;
+        const hydrated = {
+          id,
+          threadId,
+          steering: true,
+          expectedTurnId: steer.expectedTurnId || null,
+          text: steer.text,
+          accepted: steer.status === 'accepted',
+          uncertain: steer.status === 'uncertain' || steer.status === 'sending',
+          notDelivered: steer.status === 'notDelivered',
+          persisted: true,
+        };
+        const existing = state.optimistic.find((pending) => pending.id === id);
+        if (existing) Object.assign(existing, hydrated, { uncertain: false, failed: false });
+        else state.optimistic.push(hydrated);
+      }
       state.nodes.clear();
       if (!sameThread) $('message-input').value = state.drafts.get(threadId) || '';
       updateTitle(); renderThreads(); renderMessages(true); renderRequests(); updateComposer(); resizeInput(); closeSidebar();
@@ -2499,19 +2540,25 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     if (item.type === 'userMessage') state.optimistic = state.optimistic.filter((pending) => pending.threadId !== state.selectedId || pending.text !== userText(item));
   }
   function handleEvent(method, params) {
+    if (method === 'chat/queue/changed') {
+      if (params.threadId) syncQueuedChatMessages(params.threadId, params.items || [], { render: true });
+      return;
+    }
     if (method === 'chat/thread/refreshed') {
       if (params.meta) {
         state.chatThreads = [params.meta, ...state.chatThreads.filter((t) => t.id !== params.meta.id)];
       }
       if (state.selectedId === params.threadId) {
-        state.thread = { id: params.threadId, turns: params.turns || [] };
+        const refreshedTurns = params.turns || [];
+        const lastTurn = refreshedTurns[refreshedTurns.length - 1];
+        state.thread = { id: params.threadId, turns: refreshedTurns };
         if (params.meta) {
           const keepModel = state.meta?.model;
           state.meta = { ...state.meta, ...params.meta, model: keepModel || params.meta.model };
           applyThreadPreferences(state.meta);
         }
-        state.activeTurnId = null;
-        state.optimistic = state.optimistic.filter((p) => p.threadId !== params.threadId);
+        state.activeTurnId = lastTurn?.status === 'inProgress' ? lastTurn.id : null;
+        state.optimistic = state.optimistic.filter((p) => p.threadId !== params.threadId || p.queuedForChat);
         state.nodes.clear();
         renderMessages(true); updateTitle(); renderThreads(); updateComposer();
       }
@@ -2591,6 +2638,14 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       }
     } else if (method === 'item/started' || method === 'item/completed') {
       upsertItem(params.turnId, params.item);
+      if (params.item?.type === 'userMessage') {
+        const incomingText = userText(params.item);
+        state.optimistic = state.optimistic.filter((pending) => !(
+          pending.threadId === state.selectedId
+          && pending.text === incomingText
+          && (!pending.steering || !pending.expectedTurnId || pending.expectedTurnId === params.turnId)
+        ));
+      }
       if (!state.messageQuestions && (params.item?.questions?.length || params.item?.type === 'userMessage')) renderRequests();
       if (params.item?.type === 'userMessage') scheduleRender();
       else scheduleRender(params.turnId, params.item?.id);
@@ -2749,16 +2804,39 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     state.nodes.set(key, figure);
     return figure;
   }
-  function chatActionIcon(pathData) {
+  const CHAT_ACTION_ICONS = {
+    copy: {
+      viewBox: '0 0 21 21',
+      paths: ['M13.468 11.1216C13.468 10.4107 13.468 9.91717 13.4367 9.53369C13.4137 9.25191 13.3758 9.0622 13.3244 8.91846L13.2687 8.78858C13.1148 8.48652 12.8803 8.23344 12.593 8.05713L12.466 7.98584C12.308 7.90546 12.0963 7.84854 11.7209 7.81787C11.3374 7.78656 10.8439 7.78662 10.133 7.78662H7.29999C6.58895 7.78662 6.09562 7.78654 5.7121 7.81787C5.43015 7.84091 5.24064 7.87872 5.09686 7.93018L4.96698 7.98584C4.66487 8.13977 4.41184 8.37419 4.23554 8.66162L4.16522 8.78858C4.08477 8.94657 4.02794 9.15811 3.99725 9.53369C3.96594 9.91718 3.96503 10.4107 3.96503 11.1216V13.9546C3.96503 14.6656 3.96592 15.159 3.99725 15.5425C4.02796 15.9182 4.08471 16.1296 4.16522 16.2876L4.23554 16.4136C4.41185 16.7012 4.66472 16.9353 4.96698 17.0894L5.09686 17.146C5.24061 17.1974 5.43024 17.2343 5.7121 17.2573C6.09562 17.2887 6.58895 17.2896 7.29999 17.2896H10.133C10.8439 17.2896 11.3374 17.2886 11.7209 17.2573C12.0965 17.2266 12.308 17.1698 12.466 17.0894L12.593 17.019C12.8804 16.8427 13.1148 16.5897 13.2687 16.2876L13.3244 16.1577C13.3759 16.0139 13.4137 15.8244 13.4367 15.5425C13.468 15.159 13.468 14.6656 13.468 13.9546V11.1216ZM14.798 13.1196C15.2528 13.118 15.6011 13.1147 15.8879 13.0913C16.2634 13.0606 16.475 13.0038 16.633 12.9233L16.759 12.8521C17.0466 12.6757 17.2808 12.4228 17.4348 12.1206L17.4914 11.9907C17.5428 11.847 17.5797 11.6572 17.6027 11.3755C17.634 10.992 17.6349 10.4985 17.6349 9.7876V6.95459C17.6349 6.24355 17.6341 5.75022 17.6027 5.3667C17.5797 5.08484 17.5428 4.89522 17.4914 4.75147L17.4348 4.62158C17.2807 4.31933 17.0466 4.06645 16.759 3.89014L16.633 3.81982C16.475 3.73932 16.2636 3.68256 15.8879 3.65186C15.5044 3.62052 15.011 3.61963 14.3 3.61963H11.467C10.7561 3.61963 10.2626 3.62054 9.87909 3.65186C9.59738 3.67487 9.40759 3.71179 9.26386 3.76318L9.13397 3.81982C8.83175 3.97382 8.57885 4.20802 8.40253 4.49561L8.33124 4.62158C8.25079 4.77957 8.19396 4.99114 8.16327 5.3667C8.13984 5.65352 8.13561 6.00178 8.13397 6.45654H10.133C10.822 6.45654 11.3791 6.4559 11.8293 6.49268C12.2873 6.5301 12.6937 6.6093 13.0705 6.80127L13.2883 6.92334C13.7839 7.22739 14.1878 7.66313 14.4533 8.18408L14.5197 8.32666C14.6642 8.66318 14.7291 9.02433 14.7619 9.42529C14.7987 9.8755 14.798 10.4326 14.798 11.1216V13.1196ZM18.965 9.7876C18.965 10.4766 18.9657 11.0337 18.9289 11.4839C18.8961 11.8848 18.8311 12.246 18.6867 12.5825L18.6203 12.7251C18.3548 13.246 17.9509 13.6818 17.4553 13.9858L17.2365 14.1079C16.8599 14.2998 16.4541 14.3791 15.9963 14.4165C15.6592 14.444 15.2624 14.4481 14.7951 14.4497C14.7935 14.917 14.7894 15.3138 14.7619 15.6509C14.7292 16.0516 14.664 16.4122 14.5197 16.7485L14.4533 16.8911C14.1878 17.4122 13.7841 17.8487 13.2883 18.1528L13.0705 18.2749C12.6937 18.4669 12.2873 18.5461 11.8293 18.5835C11.3791 18.6203 10.822 18.6196 10.133 18.6196H7.29999C6.6109 18.6196 6.05394 18.6203 5.6037 18.5835C5.20305 18.5508 4.84233 18.4855 4.50604 18.3413L4.36347 18.2749C3.84243 18.0094 3.40584 17.6056 3.10175 17.1099L2.97968 16.8911C2.78787 16.5145 2.70849 16.1087 2.67108 15.6509C2.6343 15.2006 2.63495 14.6437 2.63495 13.9546V11.1216C2.63495 10.4326 2.63431 9.8755 2.67108 9.42529C2.7085 8.96729 2.78771 8.56084 2.97968 8.18408L3.10175 7.96631C3.40585 7.47049 3.84235 7.06679 4.36347 6.80127L4.50604 6.73486C4.84236 6.59059 5.20302 6.52542 5.6037 6.49268C5.9405 6.46516 6.33707 6.4601 6.80389 6.4585C6.8055 5.99167 6.81056 5.5951 6.83807 5.2583C6.87549 4.80047 6.95482 4.39471 7.14667 4.01807L7.26874 3.79932C7.5728 3.30371 8.00855 2.89973 8.52948 2.63428L8.67206 2.56787C9.00854 2.42345 9.36978 2.35844 9.77069 2.32568C10.2209 2.28891 10.778 2.28955 11.467 2.28955H14.3C14.9891 2.28955 15.546 2.2889 15.9963 2.32568C16.4541 2.3631 16.8599 2.44247 17.2365 2.63428L17.4553 2.75635C17.951 3.06044 18.3548 3.49703 18.6203 4.01807L18.6867 4.16065C18.8309 4.49694 18.8962 4.85765 18.9289 5.2583C18.9657 5.70854 18.965 6.2655 18.965 6.95459V9.7876Z'],
+    },
+    feedback: {
+      viewBox: '0 0 16 16',
+      paths: ['M12.438 5.813c.4 0 .724 0 1 .012.274.025.524.075.762.2.375.188.675.488.863.863.124.237.174.487.2.762.012.275.012.6.012 1V9.7c0 .425.012.725-.063 1a1.97 1.97 0 0 1-1.387 1.388c-.275.075-.587.062-1 .062-.1 0-.212.063-.262.163l-1.688 2.95-.037.062a.55.55 0 0 1-.488.2l-.212-.025c-1.213-.163-2-1.375-1.638-2.538l.25-.812h-.762a.53.53 0 0 1-.513-.538.53.53 0 0 1 .538-.512h1.45a.54.54 0 0 1 .5.688L9.5 13.275c-.15.5.15 1.025.65 1.15l1.5-2.637c.15-.263.387-.463.65-.575v-2.95c0-.488 0-.625-.025-.725a.95.95 0 0 0-.65-.65c-.1-.025-.238-.025-.725-.025a.53.53 0 0 1-.525-.525c0-.288.237-.525.525-.525zm.687 1.05c.075.137.125.262.163.4.074.275.062.587.062 1V11.1c.1 0 .15-.012.2-.025a.95.95 0 0 0 .65-.65c.025-.1.025-.238.025-.725V8.65c0-.413 0-.7-.012-.913-.013-.212-.05-.312-.088-.375a.9.9 0 0 0-.4-.4c-.062-.037-.162-.062-.375-.087-.062 0-.137 0-.225-.013M5.663.475l.212.038c1.213.15 2 1.362 1.638 2.524l-.25.813c.15 0 .275.012.387.025.3.012.575.062.825.2.513.262.875.75 1 1.312.063.275.038.55-.012.85-.063.288-.15.638-.275 1.063l-.213.8c-.15.563-.262 1-.512 1.325-.213.275-.5.487-.813.625-.387.15-.825.137-1.412.137H3.575c-.4 0-.725 0-1-.012-.262-.025-.525-.075-.762-.2a1.92 1.92 0 0 1-.863-.862 1.76 1.76 0 0 1-.187-.763c-.025-.275-.025-.6-.025-.987V6.3c0-.412 0-.725.062-1 .188-.675.713-1.2 1.4-1.387.263-.076.575-.063.988-.063a.29.29 0 0 0 .262-.163L5.138.737l.05-.062a.56.56 0 0 1 .475-.2m-1.3 3.738c-.15.262-.376.462-.65.575v2.95c0 .487 0 .625.024.725a.94.94 0 0 0 .663.65c.1.025.237.025.712.025h1.125c.675 0 .863 0 1.013-.063a.95.95 0 0 0 .375-.287c.1-.125.15-.3.338-.963l.212-.8c.125-.45.213-.75.25-.987.05-.238.038-.35.025-.425A.89.89 0 0 0 7.988 5c-.075-.037-.175-.062-.413-.087C7.338 4.9 7.013 4.9 6.563 4.9a.55.55 0 0 1-.425-.212.58.58 0 0 1-.088-.475l.463-1.475c.15-.513-.15-1.038-.638-1.163zm-1.7.687c-.088.013-.15.013-.2.025a.95.95 0 0 0-.65.65c-.025.1-.025.238-.025.725v1.063c0 .412 0 .687.012.9.025.212.05.312.088.375a.9.9 0 0 0 .4.4.9.9 0 0 0 .375.087c.075 0 .137.013.225.013a2.2 2.2 0 0 1-.163-.4c-.062-.275-.062-.588-.062-1z'],
+    },
+    speak: {
+      viewBox: '0 0 20 20',
+      paths: ['M9.75122 4.09203C9.75122 3.61482 9.21964 3.35044 8.84399 3.60277L8.77173 3.66039L6.55396 5.69262C6.05931 6.14604 5.43173 6.42255 4.7688 6.48461L4.48267 6.49828C3.52474 6.49851 2.74829 7.27565 2.74829 8.23363V11.7668C2.74829 12.7248 3.52474 13.501 4.48267 13.5012C5.24935 13.5012 5.98874 13.7889 6.55396 14.3069L8.77173 16.3401L8.84399 16.3967C9.21966 16.6493 9.75122 16.3858 9.75122 15.9084V4.09203ZM17.2483 10.0002C17.2483 8.67623 16.9128 7.43233 16.3235 6.34691L17.4924 5.71215C18.1849 6.9875 18.5784 8.4491 18.5784 10.0002C18.5783 11.5143 18.2033 12.9429 17.5413 14.1965C17.3697 14.5212 16.9675 14.6453 16.6428 14.4739C16.3182 14.3023 16.194 13.9001 16.3655 13.5754C16.9288 12.5086 17.2483 11.2927 17.2483 10.0002ZM13.9182 10.0002C13.9182 9.1174 13.6268 8.30445 13.135 7.64965L14.1985 6.85082C14.8574 7.72804 15.2483 8.81952 15.2483 10.0002L15.2336 10.3938C15.166 11.3044 14.8657 12.1515 14.3918 12.8743L14.3069 12.9797C14.0889 13.199 13.7396 13.2418 13.4709 13.0657C13.164 12.8643 13.0784 12.4528 13.2795 12.1457L13.4231 11.9084C13.6935 11.4246 13.8643 10.8776 13.9075 10.2942L13.9182 10.0002ZM13.2678 6.71801C13.5615 6.49772 13.978 6.55727 14.1985 6.85082L13.135 7.64965C12.9144 7.35599 12.9742 6.93858 13.2678 6.71801ZM16.5911 5.44555C16.9138 5.27033 17.3171 5.38949 17.4924 5.71215L16.3235 6.34691C16.1483 6.02419 16.2684 5.62081 16.5911 5.44555ZM11.0813 15.9084C11.0813 17.5226 9.22237 18.3912 7.9895 17.4202L7.87231 17.3205L5.65552 15.2873C5.33557 14.9941 4.91667 14.8313 4.48267 14.8313C2.7902 14.8311 1.41821 13.4594 1.41821 11.7668V8.23363C1.41821 6.54111 2.7902 5.16843 4.48267 5.1682L4.64478 5.16039C5.02003 5.12526 5.37552 4.96881 5.65552 4.71215L7.87231 2.67992L7.9895 2.58031C9.22237 1.60902 11.0813 2.47773 11.0813 4.09203V15.9084Z'],
+    },
+    share: {
+      viewBox: '0 0 16 16',
+      paths: ['M13.338 8.137c.287 0 .525.238.525.525V11.2c0 1.463-1.2 2.663-2.663 2.663H4.8A2.673 2.673 0 0 1 2.138 11.2V8.663c0-.288.237-.526.525-.526.3 0 .525.238.525.525V11.2c0 .888.725 1.613 1.612 1.613h6.4c.888 0 1.613-.726 1.613-1.613V8.663a.52.52 0 0 1 .525-.526', 'M7.463 2.475a.83.83 0 0 1 1.075 0l.074.063L11.2 5.125a.52.52 0 0 1 0 .75c-.2.2-.537.2-.737 0L8.524 3.938V9.5a.53.53 0 0 1-.525.525.53.53 0 0 1-.525-.525V3.938L5.537 5.875c-.2.2-.537.2-.737 0a.52.52 0 0 1 0-.75l2.587-2.587z'],
+    },
+    more: {
+      viewBox: '0 0 16 16',
+      paths: ['M3.338 6.813a1.187 1.187 0 1 1 0 2.375A1.19 1.19 0 0 1 2.138 8a1.19 1.19 0 0 1 1.2-1.187M8 6.813A1.18 1.18 0 0 1 9.188 8 1.18 1.18 0 0 1 8 9.188 1.18 1.18 0 0 1 6.813 8 1.18 1.18 0 0 1 8 6.813M12.663 6.813c.662 0 1.2.525 1.2 1.187a1.19 1.19 0 0 1-1.2 1.188 1.187 1.187 0 1 1 0-2.376'],
+    },
+    files: {
+      viewBox: '0 0 16 16',
+      paths: ['M3 2.5h3.4c1 0 1.6.8 1.6 1.8v9.2c0-1-.6-1.8-1.6-1.8H3V2.5Zm10 0H9.6C8.6 2.5 8 3.3 8 4.3v9.2c0-1 .6-1.8 1.6-1.8H13V2.5Z'],
+    },
+  };
+  function chatActionIcon(name) {
+    const spec = CHAT_ACTION_ICONS[name];
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '1.6');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('viewBox', spec.viewBox);
+    svg.setAttribute('fill', 'currentColor');
     svg.setAttribute('aria-hidden', 'true');
-    for (const d of pathData) {
+    for (const d of spec.paths) {
       const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
       p.setAttribute('d', d);
       svg.append(p);
@@ -2767,30 +2845,26 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   }
   function chatMessageActions(item, articleNode) {
     const bar = el('div', 'chat-message-actions');
-    const makeBtn = (label, iconPaths, handler) => {
+    const makeBtn = (label, iconName, handler) => {
       const btn = el('button', 'chat-action-btn');
       btn.type = 'button';
       btn.title = label;
       btn.setAttribute('aria-label', label);
-      if (iconPaths) btn.append(chatActionIcon(iconPaths));
+      if (iconName) btn.append(chatActionIcon(iconName));
       btn.addEventListener('click', (event) => { event.stopPropagation(); handler(btn); });
       bar.append(btn);
       return btn;
     };
-    makeBtn('复制', ['M8 8h11a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z', 'M16 8V5a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h3'], async () => {
+    makeBtn('复制', 'copy', async () => {
       try { await navigator.clipboard.writeText(articleNode._text || item.text || ''); toast('已复制'); }
       catch { toast('浏览器不允许复制，请手动选择文本复制。', true); }
     });
-    makeBtn('有帮助', ['M7 11v9H4V11h3Zm3 9h7a2 2 0 0 0 2-1.6l1.2-6A2 2 0 0 0 18 10h-4V6a2 2 0 0 0-2-2l-2 7'], (btn) => {
-      bar.querySelectorAll('.chat-action-btn').forEach(b => b.removeAttribute('data-active'));
-      btn.dataset.active = 'true';
-    });
-    makeBtn('没帮助', ['M7 13V4h3v9H7Zm3-9h7a2 2 0 0 1 2 1.6l1.2 6A2 2 0 0 1 18 14h-4v4a2 2 0 0 1-2 2l-2-7'], (btn) => {
+    makeBtn('反馈', 'feedback', (btn) => {
       bar.querySelectorAll('.chat-action-btn').forEach(b => b.removeAttribute('data-active'));
       btn.dataset.active = 'true';
     });
     let speaking = false;
-    makeBtn('朗读', ['M11 5 6 9H3v6h3l5 4V5Zm4.5 3.5a5 5 0 0 1 0 7M18 6a8.5 8.5 0 0 1 0 12'], (btn) => {
+    makeBtn('朗读', 'speak', (btn) => {
       if (!('speechSynthesis' in window)) { toast('当前浏览器不支持语音朗读。', true); return; }
       if (speaking) { window.speechSynthesis.cancel(); speaking = false; btn.dataset.active = 'false'; return; }
       window.speechSynthesis.cancel();
@@ -2801,14 +2875,14 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       speaking = true; btn.dataset.active = 'true';
       window.speechSynthesis.speak(utter);
     });
-    makeBtn('在新窗口打开', ['M7 17 17 7M9 7h8v8'], () => {
+    makeBtn('分享（在官方 ChatGPT 打开）', 'share', () => {
       if (state.selectedId) window.open(`https://chatgpt.com/c/${encodeURIComponent(state.selectedId)}`, '_blank', 'noopener,noreferrer');
     });
-    makeBtn('会话附件', ['M4 5.5A2.5 2.5 0 0 1 6.5 3H11v18H6.5A2.5 2.5 0 0 1 4 18.5v-13ZM20 5.5A2.5 2.5 0 0 0 17.5 3H13v18h4.5a2.5 2.5 0 0 0 2.5-2.5v-13Z'], () => {
+    makeBtn('会话附件', 'files', () => {
       $('files-button').click();
     });
     const moreWrap = el('div', 'chat-more-wrap');
-    const moreBtn = makeBtn('更多', ['M6 12h.01M12 12h.01M18 12h.01'], () => {
+    const moreBtn = makeBtn('更多', 'more', () => {
       const open = moreMenu.hidden;
       document.querySelectorAll('.chat-more-menu').forEach((m) => { m.hidden = true; });
       moreMenu.hidden = !open;
@@ -2976,7 +3050,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       children.push(generatedImageNode(`generated:${image.name}`, image)); count++;
     }
     for (const pending of state.optimistic.filter((p) => p.threadId === state.selectedId)) {
-      children.push(itemNode(pending.id, { type: 'userMessage', content: [{ type: 'text', text: pending.text }] }, pending.uncertain ? '发送状态待核对' : pending.failed ? '发送未成功' : pending.notDelivered ? '任务已结束，引导未显示' : pending.accepted ? '已排队，等待引导' : pending.steering ? '引导发送中' : '发送中')); count++;
+      children.push(itemNode(pending.id, { type: 'userMessage', content: [{ type: 'text', text: pending.text }] }, pending.queueFailed ? `排队发送失败${pending.queueError ? `：${pending.queueError}` : ''}` : pending.queuedForChat ? '已排队，当前回答结束后发送' : pending.uncertain ? '发送状态待核对' : pending.failed ? '发送未成功' : pending.notDelivered ? '任务已结束，引导未显示' : pending.accepted ? '已排队，等待引导' : pending.steering ? '引导发送中' : '发送中')); count++;
     }
     $('welcome').hidden = count > 0;
     $('welcome').classList.toggle('loading', state.viewKind === 'chat' && Boolean(state.selectedId) && state.openingChatId === state.selectedId);
@@ -3260,14 +3334,11 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     const inChatView = state.viewKind === 'chat' || state.meta?.kind === 'chat';
     if (inChatView) {
       if (!text && !attachments.length) return;
-      if (state.sending || state.uploading || state.activeTurnId) {
-        if (state.activeTurnId) toast('ChatGPT 正在回答这条对话，请先点「停止」或等它说完。', true);
-        return;
-      }
+      if (state.sending || state.uploading) return;
       if (state.meta?.archived) { toast('已归档的 ChatGPT 对话请先取消归档再发送。', true); return; }
       if (text.startsWith('/') && parseSlashText(text)) { toast('聊天页直接输入问题即可，不需要斜杠命令。', true); return; }
-      const draftKey = state.selectedId || 'draft:chat';
-      let threadIdFallback = state.selectedId;
+      const queuedForChat = Boolean(state.activeTurnId);
+      let pending = null;
       state.sending = true;
       updateComposer();
       try {
@@ -3280,16 +3351,20 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
           }
         }
         const threadId = state.selectedId;
-        threadIdFallback = threadId;
         const clientMessageId = crypto.randomUUID();
         const pendingText = [text || '请查看附加文件。', attachments.length ? '附件：' + attachments.map((f) => f.name).join('、') : ''].filter(Boolean).join('\n');
-        const pending = { id: `optimistic-${clientMessageId}`, threadId, steering: false, text: pendingText, knownTurnIds: (state.thread?.turns || []).map((t) => t.id) };
+        pending = { id: `optimistic-${clientMessageId}`, threadId, steering: false, queuedForChat, text: pendingText, knownTurnIds: (state.thread?.turns || []).map((t) => t.id) };
         state.optimistic.push(pending);
         $('message-input').value = ''; state.drafts.set(threadId, ''); state.attachments.delete(threadId);
         resizeInput(); renderMessages(true); renderAttachments();
         const model = $('model-select').value || state.meta?.model || 'auto';
-        const result = await rpc('turn/send', { threadId, text, clientMessageId, attachments: attachments.map((f) => f.path), model, chatSource: 'chatgpt' }, 120000);
-        state.optimistic = state.optimistic.filter((p) => p !== pending);
+        const result = await rpc('turn/send', { threadId, text, clientMessageId, attachments: attachments.map((f) => f.path), model, chatSource: 'chatgpt', queue: queuedForChat }, 120000);
+        if (result.queued) {
+          pending.accepted = true;
+          pending.queuedForChat = true;
+        } else {
+          state.optimistic = state.optimistic.filter((p) => p !== pending);
+        }
         if (result.replacedDraftId) {
           state.chatThreads = state.chatThreads.filter((t) => t.id !== result.replacedDraftId);
           state.drafts.delete(result.replacedDraftId);
@@ -3303,7 +3378,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
             state.chatThreads = [result.meta, ...state.chatThreads.filter((t) => t.id !== newId)];
           }
         }
-        if (result.turn && result.turn.items?.length) {
+        if (!result.queued && result.turn && result.turn.items?.length) {
           const turn = ensureTurn(result.turn.id);
           if (turn) mergeTurn(turn, result.turn);
           // Keep the user message visible under turn-... until canonical refresh arrives
@@ -3312,11 +3387,11 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
             state.thread.turns.push({ id: userTurnId, status: 'completed', items: result.items.filter((i) => i.type === 'userMessage') });
           }
         }
-        state.activeTurnId = result.turn?.status === 'inProgress' ? result.turn.id : null;
+        if (!result.queued) state.activeTurnId = result.turn?.status === 'inProgress' ? result.turn.id : null;
         updateTitle(); renderThreads(); renderMessages(true); updateComposer();
       } catch (error) {
-        state.optimistic = state.optimistic.filter((p) => p !== pending && p.threadId !== threadIdFallback);
-        state.activeTurnId = null;
+        state.optimistic = state.optimistic.filter((p) => p !== pending);
+        if (!queuedForChat) state.activeTurnId = null;
         if (error.uncertain) toast('网络等待超时，请检查对话是否已开始回复（不会自动重发）。', true);
         else {
           toast(errorMessage(error), true);

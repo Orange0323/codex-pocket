@@ -203,6 +203,8 @@ const chatGptBridge = {
     }],
   ]),
   running: new Map(),
+  holdNext: false,
+  held: null,
   getThreadDelay: 0,
   calls: [],
   projects: [
@@ -249,24 +251,44 @@ const chatGptBridge = {
     entry.turns.push({ id: 'turn-' + turnId, status: 'inProgress', items: structuredClone(userItems) });
     this.threads.set(realId, entry);
     const self = this;
+    const hold = this.holdNext;
+    this.holdNext = false;
     const ready = Promise.resolve({ conversationId: realId, turnId, meta, items: structuredClone(userItems) });
     const promise = (async () => {
       await ready;
       self.running.set(realId, { id: turnId, status: 'inProgress', items: structuredClone(userItems) });
       params.onEvent('chat/thread/started', { threadId: realId, ...(params.draftId ? { draftId: params.draftId } : {}), turnId, meta, items: structuredClone(userItems) });
+      if (hold) {
+        self.held = { realId, turnId, meta, entry, params, userItems };
+        return;
+      }
       await pause(450);
       if (!self.running.has(realId)) return;
       params.onEvent('item/agentMessage/delta', { threadId: realId, turnId, itemId: 'agent-' + turnId, delta: '流式第一句 ' });
       await pause(450);
       params.onEvent('item/agentMessage/delta', { threadId: realId, turnId, itemId: 'agent-' + turnId, delta: '完整回答' });
+      entry.turns[entry.turns.length - 1].status = 'completed';
       entry.turns[entry.turns.length - 1].items.push({ id: 'agent-' + turnId, type: 'agentMessage', text: '流式第一句 完整回答' });
       params.onEvent('item/completed', { threadId: realId, turnId, item: { id: 'agent-' + turnId, type: 'agentMessage', text: '流式第一句 完整回答' } });
-      params.onEvent('turn/completed', { threadId: realId, turn: { id: turnId, status: 'completed', items: entry.turns[entry.turns.length - 1].items } });
-      self.running.delete(realId);
       params.onEvent('chat/thread/refreshed', { threadId: realId, turns: structuredClone(entry.turns), meta: { ...meta, title: params.threadId ? meta.title : 'ChatGPT自动标题' } });
+      self.running.delete(realId);
+      params.onEvent('turn/completed', { threadId: realId, turn: { id: entry.turns[entry.turns.length - 1].id, status: 'completed', items: entry.turns[entry.turns.length - 1].items } });
     })();
     promise.catch(() => {});
     return { turnId, readyPromise: ready, promise };
+  },
+  async finishHeld(answer = '首答完成') {
+    const held = this.held;
+    if (!held) throw new Error('no held ChatGPT turn');
+    this.held = null;
+    const { realId, turnId, meta, entry, params, userItems } = held;
+    params.onEvent('item/agentMessage/delta', { threadId: realId, turnId, itemId: 'agent-' + turnId, delta: answer });
+    const items = [...structuredClone(userItems), { id: 'agent-' + turnId, type: 'agentMessage', text: answer }];
+    entry.turns[entry.turns.length - 1] = { id: 'turn-' + turnId, status: 'completed', items };
+    params.onEvent('item/completed', { threadId: realId, turnId, item: { id: 'agent-' + turnId, type: 'agentMessage', text: answer } });
+    params.onEvent('chat/thread/refreshed', { threadId: realId, turns: structuredClone(entry.turns), meta });
+    this.running.delete(realId);
+    params.onEvent('turn/completed', { threadId: realId, turn: { id: entry.turns[entry.turns.length - 1].id, status: 'completed', items } });
   },
 };
 const gateway = createGateway({ root, dataDir, history, handoffRunner: fakeHandoffRunner, password: 'browser-fixture-password', backend, chatgptBridge: chatGptBridge, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', defaultModel: 'new-model', defaultEffort: 'ultra', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
@@ -703,6 +725,7 @@ try {
   await until(() => evaluate(`!document.getElementById('thread-lock-toggle').hidden && document.getElementById('thread-lock-toggle').getAttribute('aria-checked')==='true'`));
   console.log(JSON.stringify({ phase: 'thread-lock-switch', mobile, visibleForPocketThread: true, checked: true }));
   const activeTurn = { id: 'browser-steer-turn', status: 'inProgress', items: [] };
+  backend.thread.turns.push(activeTurn);
   backend.emit('notification', { method: 'turn/started', params: { threadId: backend.thread.id, turn: activeTurn } });
   await until(() => evaluate(`!document.getElementById('composer-guidance').hidden && !document.getElementById('stop-button').hidden`));
   assert.equal(await evaluate(`document.getElementById('model-select').disabled`), false);
@@ -733,6 +756,10 @@ try {
   assert.match(steer.params.input[0].text, /^调整当前任务方向/);
   assert.match(steer.params.input[0].text, /pasted-image/);
   await until(() => evaluate(`document.querySelector('.pending-message .message-label')?.textContent.includes('已排队，等待引导')`));
+  await cdp('Page.reload', { ignoreCache: true });
+  await until(() => evaluate(`document.querySelector('.pending-message .message-label')?.textContent.includes('已排队，等待引导') && document.getElementById('messages').textContent.includes('调整当前任务方向')`), { timeout: 10000 });
+  await until(() => evaluate(`!document.getElementById('stop-button').hidden`));
+  assert.equal(backend.calls.some(call => call.method === 'thread/fork'), false, 'refreshing a pending steer must not fork the conversation');
   backend.emit('notification', { method: 'item/started', params: { threadId: backend.thread.id, turnId: activeTurn.id, item: { id: 'browser-steer-user', type: 'userMessage', content: [{ type: 'text', text: steer.params.input[0].text }] } } });
   await until(() => evaluate(`!document.querySelector('.pending-message')`));
   await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' });
@@ -996,7 +1023,7 @@ try {
   await until(() => evaluate(`document.getElementById('messages').textContent.includes('流式第一句 完整回答') && document.getElementById('stop-button').hidden`), { timeout: 10000 }).catch(() => {});
   for (let i = 0; i < 50 && !(await evaluate(`document.getElementById('stop-button').hidden && document.getElementById('messages').textContent.includes('流式第一句 完整回答')`)); i++) await pause(100);
   assert.equal(await evaluate(`document.getElementById('stop-button').hidden`), true);
-  assert.equal(await evaluate(`document.querySelectorAll('.chat-message-actions .chat-action-btn').length`), 7);
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.message:not(.user) .chat-message-actions')).map(bar => bar.querySelectorAll('.chat-action-btn').length)`), [6, 6]);
   assert.equal(await evaluate(`document.querySelector('.chat-more-menu') !== null`), true);
   assert.equal(backend.calls.filter((c) => c.method === 'turn/start').length, codexTurnStartBeforeChat);
 
@@ -1025,8 +1052,33 @@ try {
   assert.equal(draftHandoffState.hasSending, false);
   assert.equal(draftHandoffState.hasReply, true);
 
+  // ChatGPT follow-up while an answer is running: visible queue, survives refresh, auto-sends after completion.
+  chatGptBridge.holdNext = true;
+  const startsBeforeQueue = chatGptBridge.calls.filter((c) => Array.isArray(c) && c[0] === 'startTurn').length;
+  await setComposer('先发一条需要等待的回答');
+  await click('#send-button');
+  await until(() => chatGptBridge.calls.filter((c) => Array.isArray(c) && c[0] === 'startTurn').length > startsBeforeQueue, { timeout: 8000 });
+  await until(() => evaluate(`!document.getElementById('stop-button').hidden && document.getElementById('message-input').placeholder.includes('回答结束后自动发送')`));
+  await setComposer('排队追问：回答完成后再发');
+  assert.equal(await evaluate(`document.getElementById('send-button').disabled`), false);
+  assert.equal(await evaluate(`document.getElementById('send-button').classList.contains('queue-ready')`), true);
+  await click('#send-button');
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('排队追问：回答完成后再发') && document.querySelector('.pending-message .message-label')?.textContent.includes('已排队，当前回答结束后发送')`));
+  const startsWhileHeld = chatGptBridge.calls.filter((c) => Array.isArray(c) && c[0] === 'startTurn').length;
+  assert.equal(startsWhileHeld, startsBeforeQueue + 1, 'queued follow-up must wait for the active answer');
+  await cdp('Page.reload', { ignoreCache: true });
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('排队追问：回答完成后再发') && document.querySelector('.pending-message .message-label')?.textContent.includes('已排队，当前回答结束后发送') && !document.getElementById('stop-button').hidden`), { timeout: 10000 });
+  await chatGptBridge.finishHeld('首答完成');
+  await until(() => chatGptBridge.calls.filter((c) => Array.isArray(c) && c[0] === 'startTurn').length > startsWhileHeld, { timeout: 8000 });
+  const autoQueuedCall = chatGptBridge.calls.filter((c) => Array.isArray(c) && c[0] === 'startTurn').at(-1)[1];
+  assert.match(autoQueuedCall.text, /排队追问：回答完成后再发/);
+  await until(() => evaluate(`document.getElementById('messages').textContent.includes('流式第一句 完整回答') && document.getElementById('stop-button').hidden`), { timeout: 12000 });
+  await until(() => evaluate(`!document.querySelector('.pending-message')`), { timeout: 5000 });
+  console.log(JSON.stringify({ phase: 'chatgpt-active-queue', mobile, queued: true, refreshRestored: true, autoSent: true }));
+
   // Return to codex view is still clean; also test failure toast restores input in chat view without stuck activeTurnId.
   await evaluate(`document.getElementById('chat-view-mode').click()`);
+  await evaluate(`(() => { const button = document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-toggle'); if (button?.getAttribute('aria-expanded') === 'false') button.click(); })()`);
   await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('ChatGPT历史甲'))`));
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('ChatGPT历史甲')).click()`);
   await until(() => evaluate(`document.getElementById('thread-title').textContent==='ChatGPT历史甲'`));

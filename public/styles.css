@@ -1346,6 +1346,7 @@ html body .activity { color: #4f4f4f; background: #f7f7f7; border-color: #e1e1e1
 html body .turn-note.error,
 html body .inline-error { color: #a11b12 !important; }
 html body .activity-dots { color: #303030; }
+html[data-theme="dark"] body .activity-dots { color: #d4d4d4 !important; }
 html body .bottom-area { background: #ffffff; padding-bottom: 14px; }
 html body .composer {
   color: #0d0d0d;
@@ -2301,6 +2302,8 @@ html[data-theme="dark"] body .starter:hover { border-color: #D97757 !important; 
 html[data-theme="dark"] body .starter > span { color: #E89A7D !important; }
 html[data-theme="dark"] body .starter small { color: #B5ABA2 !important; }
 html[data-theme="dark"] body .tool-item,
+html[data-theme="dark"] body .turn-note,
+html[data-theme="dark"] body .activity,
 html[data-theme="dark"] body .usage-window,
 html[data-theme="dark"] body .handoff-banner,
 html[data-theme="dark"] body .connection-banner,
@@ -3499,7 +3502,7 @@ html #app-view[data-view-kind="chat"] .chatgpt-icon-button {
   color: var(--chat-ink);
 }
 html #app-view[data-view-kind="chat"] .chatgpt-plus-button svg,
-html #app-view[data-view-kind="chat"] .chatgpt-icon-button svg { width: 22px; height: 22px; }
+html #app-view[data-view-kind="chat"] .chatgpt-icon-button svg { width: 16px; height: 16px; }
 html #app-view[data-view-kind="chat"] .chatgpt-plus-button:hover:not(:disabled),
 html #app-view[data-view-kind="chat"] .chatgpt-icon-button:hover:not(:disabled),
 html #app-view[data-view-kind="chat"] .chatgpt-icon-button[aria-pressed="true"] { background: var(--chat-hover); }
@@ -3558,7 +3561,7 @@ html #app-view[data-view-kind="chat"] .send-button.voice-ready:hover:not(:disabl
 html #app-view[data-view-kind="chat"] .send-button.voice-ready .send-arrow { display: none; }
 html #app-view[data-view-kind="chat"] .send-button.voice-ready .send-voice-wave { display: block; }
 html #app-view[data-view-kind="chat"] .send-button .send-voice-wave { display: none; width: 20px; height: 20px; }
-html #app-view[data-view-kind="chat"] .send-button .send-arrow { font-size: 20px; line-height: 1; }
+html #app-view[data-view-kind="chat"] .send-button .send-arrow { display: block; width: 20px; height: 20px; }
 html #app-view[data-view-kind="chat"] .send-button:disabled:not(.voice-ready) { opacity: .45 !important; }
 html #app-view[data-view-kind="chat"] .stop-button {
   height: 36px !important;
@@ -3569,6 +3572,7 @@ html #app-view[data-view-kind="chat"] .stop-button {
   color: var(--chat-ink) !important;
 }
 html #app-view[data-view-kind="chat"] .stop-button:not([hidden]) ~ .send-button { display: none !important; }
+html #app-view[data-view-kind="chat"] .stop-button:not([hidden]) ~ .send-button.queue-ready { display: grid !important; }
 
 /* Message action bar (matches ChatGPT icon row under assistant replies) */
 html #app-view[data-view-kind="chat"] .chat-message-actions {

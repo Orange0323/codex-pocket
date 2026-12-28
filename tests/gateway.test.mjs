@@ -284,6 +284,7 @@ class FakeChatGptBridge {
   }
   async stop(id) { this.calls.push(['stop', id]); this.running.delete(id); }
   startTurn(params) {
+    this.onEvent = params.onEvent;
     this.calls.push(['startTurn', {
       threadId: params.threadId,
       text: params.text,
@@ -322,9 +323,10 @@ class FakeChatGptBridge {
     run.promise.then(() => { self.running.delete(realId); });
     return run;
   }
+  emit(method, params) { this.onEvent?.(method, params); }
 }
 
-async function fixture(t, { clash = null, workspaceStore = null, historyEnabled = false, defaultModel, defaultEffort, handoffRunner = null, chatgptBridge = null } = {}) {
+async function fixture(t, { clash = null, workspaceStore = null, historyEnabled = false, defaultModel, defaultEffort, handoffRunner = null, chatgptBridge = null, preloadChatQueue = null } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'codex-pocket-gateway-'));
   await mkdir(path.join(root, 'public'));
   await mkdir(path.join(root, '.data'));
@@ -332,6 +334,9 @@ async function fixture(t, { clash = null, workspaceStore = null, historyEnabled 
   for (const file of ['index.html', 'app.js', 'styles.css']) await writeFile(path.join(root, 'public', file), file === 'index.html' ? '<html>Codex Pocket</html>' : '');
   await writeFile(path.join(root, '.data', 'private.json'), 'PRIVATE_FILE_CANARY');
   await writeFile(path.join(root, 'config.json'), 'PRIVATE_CONFIG_CANARY');
+  if (preloadChatQueue) {
+    await writeFile(path.join(root, '.data', 'chatgpt-queue.json'), JSON.stringify(preloadChatQueue), { mode: 0o600 });
+  }
   const backend = new FakeBackend();
   const config = { host: '127.0.0.1', port: 0, publicOrigin: '', sandbox: 'read-only', ...(defaultModel ? { defaultModel } : {}), ...(defaultEffort ? { defaultEffort } : {}), workspaces: [{ id: 'default', name: 'Test workspace', path: path.join(root, 'workspace') }] };
   let history = null;
@@ -2117,6 +2122,86 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   assert.ok(newSent.conversationId.startsWith('cg-real-'));
   assert.equal(newSent.replacedDraftId, draft.thread.id);
   assert.equal(f.backend.calls.filter((c) => c.method === 'turn/start').length, 0);
+});
+
+test('ChatGPT follow-ups sent during an active answer are durable and auto-send after completion', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  f.cgFake.threads.set('cg-queue-1', {
+    meta: { id: 'cg-queue-1', title: '排队测试', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 5000 },
+    turns: [],
+  });
+  await client.rpc('thread/open', { threadId: 'cg-queue-1', metaSource: 'chatgpt' });
+  const first = await client.rpc('turn/send', {
+    threadId: 'cg-queue-1', chatSource: 'chatgpt', text: '第一问', clientMessageId: 'queue-first', model: 'auto',
+  });
+  assert.equal(first.conversationId, 'cg-queue-1');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const startsBefore = f.cgFake.calls.filter((call) => call[0] === 'startTurn').length;
+  f.cgFake.running.set('cg-queue-1', { id: 'turn-active', status: 'inProgress', items: [] });
+
+  const queued = await client.rpc('turn/send', {
+    threadId: 'cg-queue-1', chatSource: 'chatgpt', text: '回答中发的追问', clientMessageId: 'queue-1', model: 'auto', queue: true,
+  });
+  assert.equal(queued.queued, true);
+  assert.equal(queued.queuedMessage.text, '回答中发的追问');
+  assert.equal(f.cgFake.calls.filter((call) => call[0] === 'startTurn').length, startsBefore, 'queueing must not start a competing browser turn');
+
+  const reopened = await client.rpc('thread/open', { threadId: 'cg-queue-1', metaSource: 'chatgpt' });
+  assert.deepEqual(reopened.queuedMessages.map((item) => item.text), ['回答中发的追问']);
+  const persisted = JSON.parse(await readFile(path.join(f.root, '.data', 'chatgpt-queue.json'), 'utf8'));
+  assert.equal(persisted[0].id, 'queue-1');
+
+  f.cgFake.running.delete('cg-queue-1');
+  f.cgFake.emit('turn/completed', { threadId: 'cg-queue-1', turn: { id: 'turn-active', status: 'completed', items: [] } });
+  for (let i = 0; i < 50 && f.cgFake.calls.filter((call) => call[0] === 'startTurn').length <= startsBefore; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const startsAfter = f.cgFake.calls.filter((call) => call[0] === 'startTurn');
+  assert.equal(startsAfter.length, startsBefore + 1);
+  assert.equal(startsAfter.at(-1)[1].text, '回答中发的追问');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const afterDrain = await client.rpc('thread/open', { threadId: 'cg-queue-1', metaSource: 'chatgpt' });
+  assert.deepEqual(afterDrain.queuedMessages, []);
+});
+
+test('ChatGPT queue recovers uncertain sends after restart and skips a failed head to send the next message', async t => {
+  const f = await fixture(t, {
+    preloadChatQueue: [
+      {
+        id: 'queue-crashed',
+        threadId: 'cg-recover-queue',
+        displayText: '发送中服务重启',
+        params: { threadId: 'cg-recover-queue', clientMessageId: 'queue-crashed', chatSource: 'chatgpt', text: '发送中服务重启', model: 'auto' },
+        status: 'sending',
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: 'queue-next',
+        threadId: 'cg-recover-queue',
+        displayText: '重启后继续发送',
+        params: { threadId: 'cg-recover-queue', clientMessageId: 'queue-next', chatSource: 'chatgpt', text: '重启后继续发送', model: 'auto' },
+        status: 'queued',
+        createdAt: 2,
+        updatedAt: 2,
+      },
+    ],
+  });
+  f.cgFake.threads.set('cg-recover-queue', {
+    meta: { id: 'cg-recover-queue', title: '排队恢复', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 5000 },
+    turns: [],
+  });
+  const client = await f.connect();
+  await client.rpc('thread/open', { threadId: 'cg-recover-queue', metaSource: 'chatgpt' });
+  for (let i = 0; i < 80 && !f.cgFake.calls.some((call) => call[0] === 'startTurn' && call[1].text === '重启后继续发送'); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const starts = f.cgFake.calls.filter((call) => call[0] === 'startTurn');
+  assert.deepEqual(starts.map((call) => call[1].text), ['重启后继续发送']);
+  const opened = await client.rpc('thread/open', { threadId: 'cg-recover-queue', metaSource: 'chatgpt' });
+  assert.deepEqual(opened.queuedMessages.map((item) => [item.text, item.status]), [['发送中服务重启', 'failed']]);
+  assert.match(opened.queuedMessages[0].error, /状态无法确认/);
 });
 
 test('ChatGPT project route is lazily resolved for old cached threads opened before chatgpt/list', async t => {
