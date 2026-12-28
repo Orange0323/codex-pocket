@@ -2798,7 +2798,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       });
       moreMenu.append(item);
     };
-    const threadRef = state.chatThreads.find((t) => t.id === state.selectedId) || { id: state.selectedId, title: state.meta?.title || '', kind: 'chat', chatSource: 'chatgpt', archived: Boolean(state.meta?.archived), gizmoId: state.meta?.gizmoId || null };
+    const threadRef = state.chatThreads.find((t) => t.id === state.selectedId) || { id: state.selectedId, title: state.meta?.title || '', kind: 'chat', chatSource: 'chatgpt', archived: Boolean(state.meta?.archived), gizmoId: state.meta?.gizmoId || null, projectRoute: state.meta?.projectRoute || '' };
     addMoreItem('重命名', () => {
       state.renamingThreadId = threadRef.id;
       renderThreads();
@@ -2810,7 +2810,8 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     addMoreItem('在官方 ChatGPT 中打开', () => {
       if (!state.selectedId) return;
       const project = chatProjectForThread(threadRef);
-      const path = project ? `/g/${encodeURIComponent(project.id)}/c/${encodeURIComponent(state.selectedId)}` : `/c/${encodeURIComponent(state.selectedId)}`;
+      const route = threadRef.projectRoute || project?.shortUrl || project?.id;
+      const path = route ? `/g/${encodeURIComponent(route)}/c/${encodeURIComponent(state.selectedId)}` : `/c/${encodeURIComponent(state.selectedId)}`;
       window.open(`https://chatgpt.com${path}`, '_blank', 'noopener,noreferrer');
     });
     bar.append(moreWrap);

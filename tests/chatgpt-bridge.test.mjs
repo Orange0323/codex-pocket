@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ChatGptBridge, parseConversationSse, slugFromModelLabel } from '../lib/chatgpt-bridge.mjs';
+import {
+  ChatGptBridge,
+  chatConversationTargetPath,
+  conversationIdFromChatPath,
+  parseConversationSse,
+  slugFromModelLabel,
+} from '../lib/chatgpt-bridge.mjs';
 
 function sseLines(lines) {
   return lines.map((obj) => 'data: ' + JSON.stringify(obj) + '\n\n').join('');
@@ -18,6 +24,7 @@ function makeMockBridge({ convId = 'conv-real-0001-aaaa-bbbb-cccccccccccc', sseC
     ceText: '',
     clickedSend: false,
     pollCount: 0,
+    navigations: [],
   };
   b.ensurePage = async () => ({
     send: async (method, params) => {
@@ -51,7 +58,18 @@ function makeMockBridge({ convId = 'conv-real-0001-aaaa-bbbb-cccccccccccc', sseC
     if (body.includes('__pocketCaptureInstalled')) return true;
     if (body.includes('const targetPath =') && body.includes('const isHere')) {
       const m = body.match(/const targetPath = (".*?");/);
-      if (m) state.path = JSON.parse(m[1]);
+      if (m) {
+        const target = JSON.parse(m[1]);
+        const targetId = conversationIdFromChatPath(target);
+        const currentId = conversationIdFromChatPath(state.path);
+        const isHere = targetId
+          ? currentId === targetId
+          : (String(state.path || '').replace(/\/+$/, '') || '/') === '/';
+        if (!isHere) {
+          state.navigations.push({ from: state.path, to: target });
+          state.path = target;
+        }
+      }
       return state.path;
     }
     if (body.includes('ready: Boolean(el)') && body.includes('path: location.pathname')) {
@@ -106,6 +124,21 @@ test('slugFromModelLabel converts visible model labels to stable slugs', () => {
   assert.equal(slugFromModelLabel('GPT-6.3 Astra'), 'gpt-6.3-astra');
   assert.equal(slugFromModelLabel('GPT-6.2 Sol'), 'gpt-6.2-sol');
   assert.equal(slugFromModelLabel('Default'), 'default');
+});
+
+test('ChatGPT conversation path helpers support project routes, regular routes and query suffixes', () => {
+  assert.equal(conversationIdFromChatPath('/c/conv-plain'), 'conv-plain');
+  assert.equal(conversationIdFromChatPath('/g/g-p-test-work/c/conv-project/'), 'conv-project');
+  assert.equal(conversationIdFromChatPath('/g/g-p-test-work/c/conv-query?model=auto#turn'), 'conv-query');
+  assert.equal(conversationIdFromChatPath('/g/g-p-test-work'), null);
+
+  assert.equal(chatConversationTargetPath('conv-project', 'g-p-test-work'), '/g/g-p-test-work/c/conv-project');
+  assert.equal(chatConversationTargetPath('conv-project', '/g/g-p-test-work/'), '/g/g-p-test-work/c/conv-project');
+  assert.equal(chatConversationTargetPath('conv-project', 'https://chatgpt.com/g/g-p-test-work'), '/g/g-p-test-work/c/conv-project');
+  assert.equal(chatConversationTargetPath('conv-project', '../escape'), '/c/conv-project');
+  assert.equal(chatConversationTargetPath('conv-project', 'g-p-test-work/c/old'), '/c/conv-project');
+  assert.equal(chatConversationTargetPath('conv-plain'), '/c/conv-plain');
+  assert.equal(chatConversationTargetPath(null, 'g-p-test-work'), '/');
 });
 
 test('listProjects paginates the ChatGPT project sidebar and strips private metadata', async () => {
@@ -720,6 +753,35 @@ test('new chat never piggybacks on an already-open /c/<other> conversation page'
   assert.equal(navigations[0].to, '/');
   assert.equal(started.conversationId, convId);
   assert.ok(events.some(([m, p]) => m === 'chat/thread/started' && p.threadId === convId));
+});
+
+test('startTurn navigates to the canonical project conversation route and accepts an already-open project route', async () => {
+  const convId = '77777777-8888-9999-aaaa-bbbbbbbbbbbb';
+  const projectRoute = 'g-p-694a0dc618948191926443e9bba4e043-gong-zuo';
+  const chunks = [sseLines([{ type: 'message_stream_complete', conversation_id: convId }])];
+
+  const fromHome = makeMockBridge({ convId, sseChunks: chunks });
+  fromHome.threadsCache.set(convId, { id: convId, projectRoute: 'g-p-stale-route' });
+  const run1 = fromHome.startTurn({
+    threadId: convId, text: '继续', displayText: '继续', model: 'auto', powerIndex: 0, projectRoute, onEvent: () => {},
+  });
+  const started1 = await run1.readyPromise;
+  await run1.promise;
+  assert.equal(started1.conversationId, convId);
+  assert.deepEqual(fromHome._state.navigations, [{
+    from: '/',
+    to: `/g/${projectRoute}/c/${convId}`,
+  }]);
+  assert.equal(started1.meta.projectRoute, projectRoute, 'current route must override a stale cached route');
+
+  const alreadyThere = makeMockBridge({ convId, sseChunks: chunks });
+  alreadyThere._state.path = `/g/${projectRoute}/c/${convId}`;
+  const run2 = alreadyThere.startTurn({
+    threadId: convId, text: '继续', displayText: '继续', model: 'auto', powerIndex: 0, projectRoute, onEvent: () => {},
+  });
+  await run2.readyPromise;
+  await run2.promise;
+  assert.deepEqual(alreadyThere._state.navigations, [], 'must not navigate away from an equivalent project conversation URL');
 });
 
 test('withUiLock serializes concurrent UI operations without deadlock on rejection', async () => {

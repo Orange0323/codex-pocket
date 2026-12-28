@@ -284,10 +284,25 @@ class FakeChatGptBridge {
   }
   async stop(id) { this.calls.push(['stop', id]); this.running.delete(id); }
   startTurn(params) {
-    this.calls.push(['startTurn', { threadId: params.threadId, text: params.text, displayText: params.displayText, model: params.model, effort: params.effort }]);
+    this.calls.push(['startTurn', {
+      threadId: params.threadId,
+      text: params.text,
+      displayText: params.displayText,
+      model: params.model,
+      effort: params.effort,
+      powerIndex: params.powerIndex,
+      projectRoute: params.projectRoute,
+    }]);
     const realId = params.threadId || 'cg-real-' + Math.random().toString(36).slice(2, 10);
     const turnId = 'cg-turn-' + Math.random().toString(36).slice(2, 8);
-    const meta = { id: realId, title: (params.displayText || params.text).slice(0, 48), kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: Date.now() };
+    const previousMeta = this.threads.get(realId)?.meta || {};
+    const meta = {
+      ...previousMeta,
+      id: realId,
+      title: (params.displayText || params.text).slice(0, 48),
+      kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: Date.now(),
+      ...(params.projectRoute ? { projectRoute: params.projectRoute } : {}),
+    };
     const userItems = [{ id: 'u-' + turnId, type: 'userMessage', content: [{ type: 'text', text: params.displayText || params.text }] }];
     this.threads.set(realId, { meta, turns: [{ id: 'turn-' + turnId, status: 'inProgress', items: [...structuredClone(userItems), { id: 'agent-' + turnId, type: 'agentMessage', text: 'CHAT_REPLY_OK' }] }] });
     const ready = Promise.resolve({ conversationId: realId, turnId, meta, items: structuredClone(userItems) });
@@ -2001,7 +2016,15 @@ test('ChatGPT bridge ensurePage is single-flight and never aborts a CONNECTING s
 test('ChatGPT chat view lists real conversations, streams replies, isolates Codex threads and supports stop/archive/rename', async t => {
   const f = await fixture(t);
   f.cgFake.projects = [
-    { id: 'g-p-test', name: '测试项目', description: '项目分组验证', emoji: '🧪', archived: false, starred: false },
+    {
+      id: 'g-p-test',
+      name: '测试项目',
+      description: '项目分组验证',
+      emoji: '🧪',
+      shortUrl: 'g-p-test-project-route',
+      archived: false,
+      starred: false,
+    },
   ];
   f.cgFake.threads.set('cg-existing-1', {
     meta: { id: 'cg-existing-1', title: '历史 ChatGPT 会话', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: 2000, gizmoId: 'g-p-test' },
@@ -2013,6 +2036,7 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   assert.equal(listed.threads[0].id, 'cg-existing-1');
   assert.equal(listed.threads[0].chatSource, 'chatgpt');
   assert.equal(listed.threads[0].gizmoId, 'g-p-test');
+  assert.equal(listed.threads[0].projectRoute, 'g-p-test-project-route');
   assert.deepEqual(listed.projects.map((project) => project.name), ['测试项目']);
   assert.ok(listed.models.some((m) => m.model === 'auto'));
 
@@ -2020,6 +2044,7 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   const codexCallsBefore = f.backend.calls.length;
   const opened = await client.rpc('thread/open', { threadId: 'cg-existing-1', metaSource: 'chatgpt' });
   assert.equal(opened.meta.chatSource, 'chatgpt');
+  assert.equal(opened.meta.projectRoute, 'g-p-test-project-route');
   assert.equal(opened.thread.turns.length, 1);
   assert.equal(f.backend.calls.length, codexCallsBefore);
 
@@ -2038,7 +2063,40 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   assert.equal(sent.conversationId, 'cg-existing-1');
   await done;
   assert.equal(f.backend.calls.filter((c) => c.method === 'turn/start').length, 0);
-  assert.ok(f.cgFake.calls.some((c) => c[0] === 'startTurn' && c[1].threadId === 'cg-existing-1' && c[1].model === 'gpt-6'));
+  assert.ok(f.cgFake.calls.some((c) => c[0] === 'startTurn' && c[1].threadId === 'cg-existing-1' && c[1].model === 'gpt-6' && c[1].projectRoute === 'g-p-test-project-route'));
+
+  // Project routes are persisted so the next send still uses the canonical project URL even if project metadata is temporarily unavailable.
+  f.cgFake.projects = [];
+  const listedWithoutProjects = await client.rpc('chatgpt/list');
+  assert.equal(listedWithoutProjects.threads.find((thread) => thread.id === 'cg-existing-1').projectRoute, 'g-p-test-project-route');
+  f.cgFake.projects = [
+    {
+      id: 'g-p-test', name: '测试项目', description: '项目分组验证', emoji: '🧪',
+      shortUrl: 'g-p-test-project-route', archived: false, starred: false,
+    },
+  ];
+  f.cgFake.projects[0].shortUrl = 'g-p-test-project-route-v2';
+  assert.equal(f.cgFake.threads.get('cg-existing-1').meta.gizmoId, 'g-p-test');
+  const relisted = await client.rpc('chatgpt/list');
+  assert.equal(relisted.projects[0].shortUrl, 'g-p-test-project-route-v2');
+  assert.equal(relisted.threads.find((thread) => thread.id === 'cg-existing-1').projectRoute, 'g-p-test-project-route-v2');
+  const reopenedWithNewRoute = await client.rpc('thread/open', { threadId: 'cg-existing-1', metaSource: 'chatgpt' });
+  assert.equal(reopenedWithNewRoute.meta.projectRoute, 'g-p-test-project-route-v2');
+  const doneAfterRouteUpdate = new Promise((resolve) => {
+    const handler = (outer) => {
+      const params = outer?.params || outer;
+      if (outer?.method === 'turn/completed' && params?.threadId === 'cg-existing-1') resolve(params);
+    };
+    client.notifications.on('codex/event', handler);
+  });
+  await client.rpc('turn/send', {
+    threadId: 'cg-existing-1', chatSource: 'chatgpt', text: '项目改名后继续',
+    model: 'gpt-6', clientMessageId: 'msg-route-v2',
+  });
+  await doneAfterRouteUpdate;
+  assert.ok(f.cgFake.calls.some((call) =>
+    call[0] === 'startTurn' && call[1].text === '项目改名后继续' && call[1].projectRoute === 'g-p-test-project-route-v2'));
+  await new Promise((resolve) => setTimeout(resolve, 10));
 
   // Rename and archive round-trip through bridge, never Codex backend.
   await client.rpc('thread/rename', { threadId: 'cg-existing-1', name: '改名后的 ChatGPT 对话' });
@@ -2059,6 +2117,31 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   assert.ok(newSent.conversationId.startsWith('cg-real-'));
   assert.equal(newSent.replacedDraftId, draft.thread.id);
   assert.equal(f.backend.calls.filter((c) => c.method === 'turn/start').length, 0);
+});
+
+test('ChatGPT project route is lazily resolved for old cached threads opened before chatgpt/list', async t => {
+  const f = await fixture(t);
+  f.cgFake.projects = [{
+    id: 'g-p-legacy', name: '旧缓存项目', description: '', emoji: '📁',
+    shortUrl: 'g-p-legacy-project-route', archived: false, starred: false,
+  }];
+  f.cgFake.threads.set('cg-legacy-project', {
+    meta: {
+      id: 'cg-legacy-project', title: '旧缓存项目会话', kind: 'chat', chatSource: 'chatgpt',
+      archived: false, updatedAt: 3000, gizmoId: 'g-p-legacy',
+    },
+    turns: [],
+  });
+  const client = await f.connect();
+  const opened = await client.rpc('thread/open', { threadId: 'cg-legacy-project', metaSource: 'chatgpt' });
+  assert.equal(opened.meta.projectRoute, 'g-p-legacy-project-route');
+  await client.rpc('turn/send', {
+    threadId: 'cg-legacy-project', chatSource: 'chatgpt', text: '旧缓存继续',
+    model: 'auto', clientMessageId: 'msg-legacy-route',
+  });
+  assert.ok(f.cgFake.calls.some((call) =>
+    call[0] === 'startTurn' && call[1].text === '旧缓存继续' && call[1].projectRoute === 'g-p-legacy-project-route'));
+  await new Promise((resolve) => setTimeout(resolve, 10));
 });
 
 test('ChatGPT history opens only the newest turn and pages older turns in batches of 5 without refetching through thread/open', async t => {
