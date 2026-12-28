@@ -39,7 +39,13 @@ input,textarea,select{color:var(--ink)}
 .boot-view{height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--muted);font-size:13px;gap:12px}
 .app-shell{height:100dvh;display:grid;grid-template-columns:260px minmax(0,1fr)}
 .sidebar{background:var(--sidebar);border-right:1px solid var(--line);padding:29px 16px 18px;display:flex;flex-direction:column;min-height:0}
-.wordmark{display:flex;gap:10px;align-items:center;text-decoration:none;color:var(--ink);font-size:21px;font-weight:650;letter-spacing:-.5px;padding:0 9px}
+.wordmark{display:flex;gap:10px;align-items:center;text-decoration:none;color:var(--ink);font-size:21px;font-weight:650;letter-spacing:-.5px;padding:0 9px;border:0;background:transparent;cursor:pointer;font-family:inherit}
+.mode-switcher-wrap{position:relative;min-width:0}
+.mode-menu{position:absolute;top:calc(100% + 8px);left:0;z-index:90;min-width:176px;padding:6px;border:1px solid var(--line);border-radius:12px;background:var(--paper);box-shadow:0 10px 28px rgba(0,0,0,.22);backdrop-filter:blur(14px)}
+.mode-option{display:flex;align-items:center;justify-content:space-between;width:100%;min-height:38px;padding:8px 12px;border:0;border-radius:8px;background:transparent;color:var(--ink);font-size:14px;text-align:left}
+.mode-option:hover,.mode-option:focus-visible{background:var(--soft-green);outline:none}
+.mode-option[aria-checked="true"]{background:var(--soft-green);font-weight:600}
+.mode-option[aria-checked="true"]::after{content:"✓";color:var(--muted);font-size:12px}
 .wordmark-sub{font-size:9px;font-weight:500;letter-spacing:2px;display:block;color:var(--muted);margin-top:2px}
 .new-thread{margin-top:32px;background:rgba(36, 36, 36, .62);border-color:rgba(183, 183, 183, .14);justify-content:flex-start;padding:11px 14px;font-size:13px;box-shadow:0 2px 2px rgba(5, 5, 5, .26)}
 .new-thread>span:first-child{font-size:20px;font-weight:400}
@@ -136,8 +142,12 @@ input,textarea,select{color:var(--ink)}
 .model-controls select{border:0;background:transparent;color:#a9a9a9;font-size:10px;padding:5px 2px;max-width:100%;cursor:pointer}
 .control-divider{height:12px;width:1px;background:rgba(36, 36, 36, .62);flex-shrink:0}
 .send-controls{display:flex;align-items:center;gap:9px}
-.send-button{width:32px;height:32px;border:0;border-radius:10px;background:var(--green);color:#a9a9a9;font-size:22px;line-height:1;display:grid;place-items:center}
-.send-button:hover{background:var(--green-hover)}
+.send-button{width:36px;height:36px;border:0;border-radius:9999px;background:var(--pocket-action,var(--green));color:#FFFFFF;font-size:22px;line-height:1;display:grid;place-items:center}
+.send-button:hover{background:var(--pocket-action-hover,var(--green-hover))}
+.send-button svg{width:20px;height:20px}
+.send-button .send-voice-wave{display:none}
+.send-button.voice-ready .send-arrow{display:none}
+.send-button.voice-ready .send-voice-wave{display:block}
 .stop-button{border:1px solid rgba(183, 183, 183, .14);background:rgba(36, 36, 36, .62);color:#a9a9a9;font-size:11px;border-radius:8px;padding:7px 9px;white-space:nowrap}
 .stop-button span{font-size:8px;margin-right:3px}
 .composer-footnote{display:flex;justify-content:space-between;font-size:9px;color:#a9a9a9;padding:10px 6px 0;gap:10px}
@@ -3735,4 +3745,157 @@ html #app-view[data-view-kind="chat"] .chat-project-empty {
 html #app-view[data-view-kind="chat"] .chat-group-caption {
   margin-top: 7px;
   border-top: 1px solid var(--chat-line);
+}
+
+/* Codex view: same composer language as ChatGPT, with Codex-only controls kept below */
+html #app-view[data-view-kind="codex"] .composer {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 8px 10px 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 26px;
+  background: var(--paper);
+  box-shadow: 0 2px 14px rgba(0, 0, 0, .08);
+}
+html #app-view[data-view-kind="codex"] .composer:focus-within {
+  border-color: var(--line-strong, var(--line));
+  box-shadow: 0 2px 16px rgba(0, 0, 0, .12);
+}
+html #app-view[data-view-kind="codex"] .composer > #attachments { order: 0; flex: 1 0 100%; }
+html #app-view[data-view-kind="codex"] .composer > #upload-status { order: 1; flex: 1 0 100%; padding: 0; font-size: 12px; }
+html #app-view[data-view-kind="codex"] .composer > #chatgpt-tools-wrap {
+  order: 2;
+  position: relative;
+  flex: 0 0 auto;
+  align-self: center;
+}
+html #app-view[data-view-kind="codex"] .composer > #slash-menu {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: calc(100% + 10px);
+  z-index: 70;
+}
+html #app-view[data-view-kind="codex"] .composer > textarea {
+  order: 3;
+  flex: 1 1 180px;
+  width: auto;
+  min-width: 0;
+  min-height: 36px;
+  height: 36px;
+  max-height: 160px;
+  padding: 7px 4px;
+  font-size: 16px;
+  line-height: 22px;
+}
+html #app-view[data-view-kind="codex"] .composer > .composer-toolbar {
+  order: 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+}
+html #app-view[data-view-kind="codex"] .composer > #composer-tools {
+  order: 5;
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 4px 8px;
+  margin: 0;
+  padding: 2px 0 0;
+  border: 0;
+  background: transparent;
+}
+html #app-view[data-view-kind="codex"] #composer-tools #attach-button,
+html #app-view[data-view-kind="codex"] #composer-tools #files-button { display: none !important; }
+html #app-view[data-view-kind="codex"] #composer-tools :is(.text-button, select) {
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 9px;
+  color: var(--muted);
+  font-size: 12px;
+}
+html #app-view[data-view-kind="codex"] #composer-tools :is(.text-button, select):hover { background: var(--pocket-fill, var(--soft-green)); color: var(--ink); }
+html #app-view[data-view-kind="codex"] .chatgpt-plus-button {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink);
+}
+html #app-view[data-view-kind="codex"] .chatgpt-plus-button svg { width: 16px; height: 16px; }
+html #app-view[data-view-kind="codex"] .chatgpt-plus-button:hover:not(:disabled) { background: var(--pocket-fill, var(--soft-green)); }
+html #app-view[data-view-kind="codex"] .chatgpt-plus-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 12px);
+  z-index: 80;
+  min-width: 180px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--paper);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, .18);
+}
+html #app-view[data-view-kind="codex"] .chatgpt-plus-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 38px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 14px;
+}
+html #app-view[data-view-kind="codex"] .chatgpt-plus-item:hover { background: var(--pocket-fill, var(--soft-green)); }
+html #app-view[data-view-kind="codex"] .chatgpt-plus-item svg { width: 18px; height: 18px; color: var(--muted); }
+html #app-view[data-view-kind="codex"] .model-controls { gap: 2px; }
+html #app-view[data-view-kind="codex"] .model-controls select {
+  height: 36px;
+  max-width: 190px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+}
+html #app-view[data-view-kind="codex"] .model-controls select:hover { background: var(--pocket-fill, var(--soft-green)); color: var(--ink); }
+html #app-view[data-view-kind="codex"] .control-divider { display: none; }
+html #app-view[data-view-kind="codex"] .fast-control span { border-radius: 999px; padding: 7px 10px; }
+html #app-view[data-view-kind="codex"] .send-controls { display: flex !important; align-items: center; margin: 0 !important; }
+html #app-view[data-view-kind="codex"] .stop-button {
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+}
+@media (max-width: 760px) {
+  html #app-view[data-view-kind="codex"] .composer { padding: 8px; border-radius: 24px; }
+  html #app-view[data-view-kind="codex"] .composer > .composer-toolbar {
+    order: 5;
+    flex: 1 0 100%;
+    justify-content: flex-end;
+  }
+  html #app-view[data-view-kind="codex"] .composer > #composer-tools { order: 6; }
+  html #app-view[data-view-kind="codex"] #composer:not(.tools-open) > #composer-tools { display: none !important; }
+  html #app-view[data-view-kind="codex"] .model-controls { flex: 1; min-width: 0; }
+  html #app-view[data-view-kind="codex"] .model-controls select { max-width: 44vw; }
 }

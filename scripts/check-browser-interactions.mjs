@@ -331,6 +331,18 @@ try {
   assert.equal(await evaluate(`document.getElementById('effort-select').value`), 'ultra');
   assert.equal(await evaluate(`document.querySelector('.sidebar .wordmark-text')?.textContent`), 'Codex');
   assert.equal(await evaluate(`Boolean(document.querySelector('.sidebar .brand-mark'))`), false);
+  assert.equal(await evaluate(`document.querySelectorAll('.thread-modes').length`), 0);
+  await evaluate(`document.getElementById('mode-switcher').click()`);
+  assert.equal(await evaluate(`document.getElementById('mode-menu').hidden`), false);
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#mode-menu .mode-option')).map(e=>e.textContent.trim())`), ['Codex', 'ChatGPT']);
+  await evaluate(`document.getElementById('mode-switcher').click()`);
+  assert.equal(await evaluate(`document.getElementById('mode-menu').hidden`), true);
+  assert.equal(await evaluate(`document.getElementById('chatgpt-tools-wrap').hidden`), false);
+  assert.equal(await evaluate(`document.getElementById('chatgpt-plus-goal').hidden`), false);
+  assert.equal(await evaluate(`getComputedStyle(document.querySelector('#send-button .send-arrow')).display !== 'none'`), true);
+  assert.equal(await evaluate(`getComputedStyle(document.querySelector('#send-button .send-voice-wave')).display`), 'none');
+  assert.ok(await evaluate(`document.getElementById('send-button').getBoundingClientRect().width >= 34`));
+  assert.equal(await evaluate(`getComputedStyle(document.getElementById('attach-button')).display`), 'none');
   assert.equal(await evaluate(`Boolean(document.querySelector('#boot-view .boot-spinner'))`), true);
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
   await until(() => evaluate(`document.getElementById('thread-title').textContent==='交互验证' && document.getElementById('model-select').value==='new-model'`));
@@ -926,6 +938,7 @@ try {
   const codexTurnStartBeforeChat = backend.calls.filter((c) => c.method === 'turn/start').length;
   await evaluate(`document.getElementById('codex-view-mode').click(); document.getElementById('chat-view-mode').click()`);
   await until(() => evaluate(`document.querySelectorAll('.chat-project-section').length === 2`));
+  assert.equal(await evaluate(`document.querySelectorAll('.chat-project-icon').length`), 0);
   assert.equal(await evaluate(`document.getElementById('history-filter').value`), 'chat-all');
   assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.chat-project-name')).map(e=>e.textContent)`), ['自我提问', 'Codes']);
   // Projects start collapsed like the official sidebar, so every group name stays visible.

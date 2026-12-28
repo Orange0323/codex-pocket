@@ -1189,6 +1189,13 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     if (kind === 'chat' && (!state.chatLoadedAt || Date.now() - state.chatLoadedAt > 20_000)) loadChatGptThreads({ silent: true });
     if (kind === 'chat' && !mobileLayout.matches) $('message-input').focus();
   }
+  function setModeMenu(open) {
+    const menu = $('mode-menu');
+    if (!menu) return;
+    menu.hidden = !open;
+    $('mode-switcher').setAttribute('aria-expanded', String(open));
+    $('mode-switcher').classList.toggle('open', open);
+  }
   function startNewConversation() {
     if (state.viewKind === 'codex') return showNewThreadDialog();
     showEmptyConversation('chat', true);
@@ -1530,7 +1537,6 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     toggle.title = project.description || project.name || '项目';
     toggle.append(
       el('span', 'chat-project-chevron', collapsed ? '▸' : '▾'),
-      el('span', 'chat-project-icon', project.emoji || '▱'),
       el('span', 'chat-project-name', project.name || '未命名项目'),
       el('span', 'chat-project-count', String(rows.length)),
     );
@@ -1861,14 +1867,16 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     document.body.dataset.viewKind = chat ? 'chat' : 'codex';
     const wordmark = document.querySelector('.sidebar .wordmark-text');
     if (wordmark) wordmark.textContent = chat ? 'ChatGPT' : 'Codex';
-    const wordmarkLink = document.querySelector('.sidebar .wordmark');
-    if (wordmarkLink) wordmarkLink.setAttribute('aria-label', chat ? 'ChatGPT 首页' : 'Codex 首页');
+    const modeSwitcher = $('mode-switcher');
+    if (modeSwitcher) modeSwitcher.setAttribute('aria-label', `切换工作台模式（当前：${chat ? 'ChatGPT' : 'Codex'}）`);
     const meta = (chat ? state.chatThreads.find((t) => t.id === state.selectedId) : state.threads.find((t) => t.id === state.selectedId)) || state.meta;
     $('thread-title').textContent = state.thread ? meta?.title || state.thread.name || '新会话' : chat ? 'ChatGPT' : '开始一件新事情';
     const workspace = state.workspaces.find((w) => w.id === meta?.workspaceId);
     $('thread-subtitle').textContent = chat ? (state.chatError ? 'ChatGPT 连接异常' : 'ChatGPT 网页版 · 家里浏览器实时接入') : state.thread ? workspace?.name || '个人工作区' : '你的想法，在家里的电脑上继续';
     $('chat-view-mode').setAttribute('aria-pressed', String(chat));
     $('codex-view-mode').setAttribute('aria-pressed', String(!chat));
+    $('chat-view-mode').setAttribute('aria-checked', String(chat));
+    $('codex-view-mode').setAttribute('aria-checked', String(!chat));
     $('new-thread-label').textContent = chat ? '新建聊天' : '新建会话';
     const openingChat = chat && Boolean(state.selectedId) && state.openingChatId === state.selectedId;
     $('welcome-title').textContent = openingChat ? '正在读取会话…' : chat ? '今天想聊点什么？' : '今天，想一起做点什么？';
@@ -1966,9 +1974,11 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   function renderChatModelPicker({ preserveMenuFocus = false } = {}) {
     const chat = state.viewKind === 'chat' || state.meta?.kind === 'chat';
     $('chatgpt-model-picker').hidden = !chat;
-    $('chatgpt-tools-wrap').hidden = !chat;
+    $('chatgpt-tools-wrap').hidden = false;
     $('chatgpt-voice-controls').hidden = !chat;
     $('native-model-control').hidden = chat;
+    $('chatgpt-plus-goal').hidden = chat;
+    $('chatgpt-plus-files-label').textContent = chat ? '会话附件' : '工作区文件';
     if (!chat) { closeChatModelMenu(); return; }
     const selected = $('model-select').value || 'auto';
     const powerIndex = state.chatPowerIndex || 0;
@@ -3972,8 +3982,15 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     catch (error) { state.loggingOut = false; toast(errorMessage(error), true); $('logout').disabled = false; }
   });
   $('new-thread').addEventListener('click', startNewConversation);
+  $('mode-switcher').addEventListener('click', (event) => {
+    event.stopPropagation();
+    setModeMenu($('mode-menu').hidden);
+  });
   for (const kind of ['codex', 'chat']) {
-    $(`${kind}-view-mode`).addEventListener('click', () => { if (state.viewKind !== kind) showEmptyConversation(kind); });
+    $(`${kind}-view-mode`).addEventListener('click', () => {
+      if (state.viewKind !== kind) showEmptyConversation(kind);
+      setModeMenu(false);
+    });
   }
   $('new-thread-form').addEventListener('submit', (event) => { event.preventDefault(); createThread(); });
   $('close-dialog').addEventListener('click', () => $('new-thread-dialog').close());
@@ -4120,6 +4137,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     setChatPlusMenu(false);
     if (action === 'upload') chooseFiles();
     else if (action === 'files') $('files-button').click();
+    else if (action === 'goal') $('goal-button').click();
   });
   async function startVoiceInput(autoSend = false) {
     if (state.recognizingVoice) return;
@@ -4170,6 +4188,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     }
   });
   document.addEventListener('pointerdown', (event) => {
+    if (!$('mode-menu').hidden && !event.target.closest('.mode-switcher-wrap')) setModeMenu(false);
     if (!$('chatgpt-model-picker').hidden && !$('chatgpt-model-picker').contains(event.target)) closeChatModelMenu();
     if (state.chatPlusMenuOpen && !$('chatgpt-tools-wrap').contains(event.target)) setChatPlusMenu(false);
     if (!event.target.closest('.chat-more-wrap')) document.querySelectorAll('.chat-more-menu').forEach((m) => { m.hidden = true; });
@@ -4271,6 +4290,12 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     previousMessagesHeight = height;
   }).observe(messages);
   document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !$('mode-menu').hidden) {
+      event.preventDefault();
+      setModeMenu(false);
+      $('mode-switcher').focus();
+      return;
+    }
     if (event.key === 'Escape' && !$('chatgpt-model-menu').hidden) {
       event.preventDefault();
       closeChatModelMenu({ focusButton: true });
