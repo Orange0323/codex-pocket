@@ -249,6 +249,7 @@ class FakeChatGptBridge {
     this.threads = new Map();
     this.projects = [];
     this.running = new Map();
+    this.generating = new Set();
     this.calls = [];
     this.cdp = { close: () => {} };
   }
@@ -273,6 +274,7 @@ class FakeChatGptBridge {
     return { thread: { id, turns: structuredClone(t.turns || []) }, meta: { ...t.meta } };
   }
   isRunning(id) { return this.running.has(id); }
+  async isThreadGenerating(id) { return this.generating.has(id); }
   getRunningTurn(id) { return this.running.get(id) || null; }
   async renameThread(id, title) {
     this.calls.push(['renameThread', id, title]);
@@ -2163,6 +2165,33 @@ test('ChatGPT follow-ups sent during an active answer are durable and auto-send 
   await new Promise((resolve) => setTimeout(resolve, 30));
   const afterDrain = await client.rpc('thread/open', { threadId: 'cg-queue-1', metaSource: 'chatgpt' });
   assert.deepEqual(afterDrain.queuedMessages, []);
+});
+
+test('ChatGPT turn/send auto-queues when the remote page is still generating after restart', async t => {
+  const f = await fixture(t);
+  const client = await f.connect();
+  f.cgFake.threads.set('cg-autoqueue', {
+    meta: { id: 'cg-autoqueue', title: '自动排队', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 5000 },
+    turns: [],
+  });
+  await client.rpc('thread/open', { threadId: 'cg-autoqueue', metaSource: 'chatgpt' });
+  f.cgFake.generating.add('cg-autoqueue');
+  const startsBefore = f.cgFake.calls.filter((call) => call[0] === 'startTurn').length;
+  const queued = await client.rpc('turn/send', {
+    threadId: 'cg-autoqueue', chatSource: 'chatgpt', text: '页面仍在生成时的补充', clientMessageId: 'autoq-1', model: 'auto',
+  });
+  assert.equal(queued.queued, true);
+  assert.equal(queued.queuedMessage.text, '页面仍在生成时的补充');
+  assert.equal(f.cgFake.calls.filter((call) => call[0] === 'startTurn').length, startsBefore, 'busy detection must queue instead of starting a second turn');
+  const persisted = JSON.parse(await readFile(path.join(f.root, '.data', 'chatgpt-queue.json'), 'utf8'));
+  assert.equal(persisted[0].id, 'autoq-1');
+  f.cgFake.generating.delete('cg-autoqueue');
+  for (let i = 0; i < 100 && f.cgFake.calls.filter((call) => call[0] === 'startTurn').length <= startsBefore; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const starts = f.cgFake.calls.filter((call) => call[0] === 'startTurn');
+  assert.equal(starts.length, startsBefore + 1);
+  assert.equal(starts.at(-1)[1].text, '页面仍在生成时的补充');
 });
 
 test('ChatGPT queue recovers uncertain sends after restart and skips a failed head to send the next message', async t => {

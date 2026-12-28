@@ -1067,7 +1067,7 @@ try {
   const startsWhileHeld = chatGptBridge.calls.filter((c) => Array.isArray(c) && c[0] === 'startTurn').length;
   assert.equal(startsWhileHeld, startsBeforeQueue + 1, 'queued follow-up must wait for the active answer');
   await cdp('Page.reload', { ignoreCache: true });
-  await until(() => evaluate(`document.getElementById('messages').textContent.includes('排队追问：回答完成后再发') && document.querySelector('.pending-message .message-label')?.textContent.includes('已排队，当前回答结束后发送') && !document.getElementById('stop-button').hidden`), { timeout: 10000 });
+  await until(() => evaluate(`document.getElementById('messages')?.textContent.includes('排队追问：回答完成后再发') && document.querySelector('.pending-message .message-label')?.textContent.includes('已排队，当前回答结束后发送') && document.getElementById('stop-button') && !document.getElementById('stop-button').hidden`), { timeout: 10000 });
   await chatGptBridge.finishHeld('首答完成');
   await until(() => chatGptBridge.calls.filter((c) => Array.isArray(c) && c[0] === 'startTurn').length > startsWhileHeld, { timeout: 8000 });
   const autoQueuedCall = chatGptBridge.calls.filter((c) => Array.isArray(c) && c[0] === 'startTurn').at(-1)[1];

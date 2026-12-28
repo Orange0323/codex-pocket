@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   ChatGptBridge,
   COMPOSER_EDITOR_SELECTOR,
+  buildTurns,
   chatSendEvidence,
   chatConversationTargetPath,
   conversationIdFromChatPath,
@@ -52,10 +53,22 @@ function makeMockBridge({ convId = 'conv-real-0001-aaaa-bbbb-cccccccccccc', sseC
   b.ensureChatGptMode = async () => { calls.push(['ensureChatGptMode']); return true; };
   b.selectChatModel = async (model) => { calls.push(['selectChatModel', model]); return true; };
   b._applyChatModelAndPowerUnlocked = async (model, powerIndex) => { calls.push(['applyModelPower', model, powerIndex]); return { powerIndex: powerIndex ?? 0, powerLabel: 'Instant', label: '即时', pill: '即时', effort: 'none' }; };
-  b.getThread = async (id) => ({
-    thread: { id, turns: [{ id: 't-final', status: 'completed', items: [{ id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'hi' }] }, { id: 'a1', type: 'agentMessage', text: b._lastEmittedForTest || '模拟回答全文' }] }] },
-    meta: { id, title: '模拟会话', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: Date.now() },
-  });
+  b.getThread = async (id) => {
+    const sentText = state.sentText || '';
+    const turn = state.clickedSend
+      ? { id: 't-final', status: 'completed', items: [
+          { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: sentText || 'hi' }] },
+          { id: 'a1', type: 'agentMessage', text: b._lastEmittedForTest || '模拟回答全文' },
+        ] }
+      : { id: 't-baseline', status: 'completed', items: [
+          { id: 'u0', type: 'userMessage', content: [{ type: 'text', text: '上一轮' }] },
+          { id: 'a0', type: 'agentMessage', text: '上一轮回答' },
+        ] };
+    return {
+      thread: { id, turns: [turn] },
+      meta: { id, title: '模拟会话', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: Date.now() },
+    };
+  };
 
   b.callInPage = async (body) => {
     calls.push(['eval', body.slice(0, 60)]);
@@ -110,7 +123,10 @@ function makeMockBridge({ convId = 'conv-real-0001-aaaa-bbbb-cccccccccccc', sseC
     const c = await origEnsure();
     const origSend = c.send;
     c.send = async (method, params) => {
-      if (method === 'Input.insertText') state.ceText = params.text;
+      if (method === 'Input.insertText') {
+        state.ceText = params.text;
+        state.sentText = params.text;
+      }
       return origSend(method, params);
     };
     return c;
@@ -802,6 +818,98 @@ test('startTurn resolves the Ask ChatGPT composer instead of the first visible c
   assert.ok(composerLookups.length >= 4, `expected main composer lookups, got ${composerLookups.length}`);
   assert.equal(bodies.some((body) => body.includes("querySelectorAll('[contenteditable=\"true\"]')].find")), false);
   assert.ok(clickExpressions.includes('() => pickMainComposer(document)'));
+});
+
+test('buildTurns keeps asynchronous tasks inProgress until a final assistant reply exists', () => {
+  const conversation = {
+    current_node: 'm4',
+    mapping: {
+      m1: { id: 'm1', parent: null, children: ['m2'], message: { id: 'm1', author: { role: 'user' }, content: { content_type: 'text', parts: ['整理文件并发 Gmail'] } } },
+      m2: { id: 'm2', parent: 'm1', children: ['m3'], message: { id: 'm2', author: { role: 'assistant' }, channel: 'commentary', content: { content_type: 'text', parts: ['正在整理文档'] } } },
+      m3: { id: 'm3', parent: 'm2', children: ['m4'], message: { id: 'm3', author: { role: 'assistant' }, channel: 'commentary', content: { content_type: 'text', parts: ['正在发送附件'] } } },
+      m4: { id: 'm4', parent: 'm3', children: [], message: { id: 'm4', author: { role: 'assistant' }, channel: 'final', content: { content_type: 'text', parts: ['已完成并发送'] } } },
+    },
+  };
+  const pending = buildTurns({ ...conversation, current_node: 'm3' });
+  assert.equal(pending.turns.length, 1);
+  assert.equal(pending.turns[0].status, 'inProgress');
+  assert.equal(pending.turns[0].items.length, 1, 'commentary progress must not be shown as a final bubble');
+  const finished = buildTurns(conversation);
+  assert.equal(finished.turns[0].status, 'completed');
+  assert.equal(finished.turns[0].items.at(-1).text, '已完成并发送');
+});
+
+test('startTurn waits through metadata-only async tasks and emits the final reply', async () => {
+  const convId = '77777777-8888-9999-aaaa-bbbbbbbbbbbb';
+  const asyncChunk = sseLines([{ type: 'conversation_detail_metadata', conversation_id: convId }]) + 'data: [DONE]\n\n';
+  const b = makeMockBridge({ convId, sseChunks: [asyncChunk] });
+  b.asyncPollMs = 10;
+  b.asyncIdleGraceMs = 1500;
+  let postSendPolls = 0;
+  b.getThread = async (id) => {
+    if (!b._state.clickedSend) {
+      return {
+        thread: { id, turns: [{ id: 't-baseline', status: 'completed', items: [
+          { id: 'u0', type: 'userMessage', content: [{ type: 'text', text: '上一轮' }] },
+          { id: 'a0', type: 'agentMessage', text: '上一轮回答' },
+        ] }] },
+        meta: { id, title: '异步任务', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: Date.now() },
+      };
+    }
+    postSendPolls++;
+    const items = [{ id: 'u-new', type: 'userMessage', content: [{ type: 'text', text: b._state.sentText || '异步任务消息' }] }];
+    if (postSendPolls >= 3) items.push({ id: 'a-final', type: 'agentMessage', text: '已整理完成并通过 Gmail 发出' });
+    return {
+      thread: { id, turns: [{ id: 't-new', status: 'completed', items }] },
+      meta: { id, title: '异步任务', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: Date.now() },
+    };
+  };
+  const events = [];
+  const run = b.startTurn({ threadId: convId, text: '异步任务消息', displayText: '异步任务消息', model: 'auto', powerIndex: 0, onEvent: (method, params) => events.push([method, params]) });
+  const started = await run.readyPromise;
+  assert.equal(started.conversationId, convId);
+  await run.promise;
+  assert.ok(postSendPolls >= 3, `expected history polling until the async reply, got ${postSendPolls}`);
+  const completed = events.filter(([method]) => method === 'turn/completed');
+  assert.equal(completed.length, 1);
+  assert.equal(completed[0][1].turn.status, 'completed');
+  const finalItem = completed[0][1].turn.items.find((item) => item.type === 'agentMessage');
+  assert.match(finalItem?.text || '', /Gmail/);
+  const refreshed = events.findIndex(([method]) => method === 'chat/thread/refreshed');
+  const completedIndex = events.findIndex(([method]) => method === 'turn/completed');
+  assert.ok(refreshed >= 0 && completedIndex > refreshed);
+});
+
+test('startTurn reports active generation clearly instead of send button unavailable', async () => {
+  const convId = '88888888-9999-aaaa-bbbb-cccccccccccc';
+  const b = makeMockBridge({ convId, sseChunks: [] });
+  b._state.path = `/c/${convId}`;
+  b.pageGeneratingState = async () => ({ generating: true, path: `/c/${convId}`, stopLabel: 'Stop streaming' });
+  const run = b.startTurn({ threadId: convId, text: '稍后发送', displayText: '稍后发送', model: 'auto', onEvent: () => {} });
+  await assert.rejects(run.readyPromise, (error) => {
+    assert.equal(error.code, 'CHATGPT_GENERATING');
+    assert.match(error.message, /正在回复/);
+    return true;
+  });
+  await run.promise;
+  assert.equal(b._state.ceText || '', '', 'must not overwrite the composer while ChatGPT is generating');
+  assert.equal(b._state.clickedSend, false);
+});
+
+test('isThreadGenerating checks visible Stop on the active page and history status elsewhere', async () => {
+  const b = new ChatGptBridge();
+  b.pageGeneratingState = async () => ({ generating: true, path: '/c/conv-a', stopLabel: 'Stop streaming' });
+  const freshReads = [];
+  b.getThread = async (id, options = {}) => {
+    freshReads.push([id, options]);
+    return { thread: { id, turns: [{ id: 't', status: id === 'conv-b' ? 'inProgress' : 'completed', items: [] }] }, meta: {} };
+  };
+  assert.equal(await b.isThreadGenerating('conv-a'), true);
+  assert.equal(await b.isThreadGenerating('conv-b'), true);
+  assert.deepEqual(freshReads, [['conv-b', { fresh: true }]], 'non-active threads must bypass cached generation state');
+  b.pageGeneratingState = async () => ({ generating: false, path: '/c/conv-a' });
+  b.getThread = async (id) => ({ thread: { id, turns: [{ id: 't', status: 'completed', items: [] }] }, meta: {} });
+  assert.equal(await b.isThreadGenerating('conv-a'), false);
 });
 
 test('normalizeOfficialModelSlug maps backend model slugs to picker slugs', () => {
