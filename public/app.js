@@ -5,6 +5,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   const $ = (id) => document.getElementById(id);
   const mobileLayout = matchMedia('(max-width:680px)');
   const selectedThreadKey = 'codex-pocket:selected-thread';
+  const viewKindKey = 'codex-pocket:view-kind';
   const automaticNode = 'CODEX-Pocket-Auto';
   const nodeLabel = name => name === automaticNode ? '自动优选' : name;
   const themeKey = 'codex-pocket:theme';
@@ -48,6 +49,24 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     try { if (id) localStorage.setItem(selectedThreadKey, id); else localStorage.removeItem(selectedThreadKey); }
     catch { /* Storage may be disabled in a restricted browser. */ }
   }
+  function normalizeViewKind(kind) {
+    return kind === 'chat' ? 'chat' : kind === 'codex' ? 'codex' : null;
+  }
+  function readSavedViewKind() {
+    let kind = null;
+    try { kind = sessionStorage.getItem(viewKindKey); } catch { /* Fall back to the shared choice. */ }
+    if (!kind) try { kind = localStorage.getItem(viewKindKey); } catch { /* Storage may be unavailable. */ }
+    const normalized = normalizeViewKind(kind);
+    if (normalized) try { sessionStorage.setItem(viewKindKey, normalized); } catch { /* The current tab can still use the in-memory kind. */ }
+    return { kind: normalized || 'codex', restored: Boolean(normalized) };
+  }
+  function rememberViewKind(kind) {
+    const normalized = normalizeViewKind(kind);
+    try { if (normalized) sessionStorage.setItem(viewKindKey, normalized); else sessionStorage.removeItem(viewKindKey); }
+    catch { /* The current tab still keeps its view in memory. */ }
+    try { if (normalized) localStorage.setItem(viewKindKey, normalized); else localStorage.removeItem(viewKindKey); }
+    catch { /* Storage may be disabled in a restricted browser. */ }
+  }
   function readPendingWorkspace() {
     try {
       const request = JSON.parse(sessionStorage.getItem(pendingWorkspaceKey) || 'null');
@@ -61,11 +80,12 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       else sessionStorage.removeItem(pendingWorkspaceKey);
     } catch { /* Keep the request in memory if browser storage is unavailable. */ }
   }
+  const initialViewKind = readSavedViewKind();
   const state = {
     socket: null, authenticated: false, ready: false, backend: { connected: false },
     workspaces: [], threads: [], models: [], requests: new Map(), pending: new Map(),
     chatThreads: [], chatModels: [], chatProjects: [], expandedChatProjects: new Set(), chatLoading: false, chatError: '', chatLoadedAt: 0,
-    thread: null, meta: null, viewKind: 'codex', selectedId: readSavedThreadId(), optimistic: [], activeTurnId: null,
+    thread: null, meta: null, viewKind: initialViewKind.kind, selectedId: readSavedThreadId(), optimistic: [], activeTurnId: null,
     requestSequence: 0, openSequence: 0, reconnectAttempt: 0, reconnectTimer: null,
     loggingOut: false, sending: false, stopBusy: false, creating: false, compacting: new Set(), readOnly: true, account: null,
     defaultPermission: 'read-only', permissionChoice: null, permissionSaving: false, goals: new Map(), goalBusy: false, goalVersions: new Map(),
@@ -193,7 +213,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         applyWorkspaceData(data);
         state.threads = Array.isArray(data.threads) ? data.threads : [];
         state.history = data.history || { enabled: false };
-        reconcileSelection();
+        reconcileSelection({ beforeChatList: true });
         state.models = Array.isArray(data.models) ? data.models : [];
         state.backend = data.backend || { connected: true };
         state.account = data.account || null;
@@ -211,12 +231,20 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         updateStatus();
         loadWeeklyUsage();
         loadClashStatus();
-        loadChatGptThreads({ silent: true }).then(() => {
+        const chatListReady = loadChatGptThreads({ silent: true });
+        chatListReady.then(() => {
           if (state.viewKind === 'chat') renderModels();
         });
         if (state.selectedId && state.backend.connected) {
-          if (state.viewKind === 'chat') openThread(state.selectedId, { reconnect: true });
-          else openThread(state.selectedId, { reconnect: true });
+          if (!initialViewKind.restored && state.viewKind === 'codex') {
+            await chatListReady;
+            if (state.chatThreads.some((thread) => thread.id === state.selectedId)) {
+              state.viewKind = 'chat';
+              rememberViewKind('chat');
+            }
+            reconcileSelection();
+          }
+          if (state.selectedId) openThread(state.selectedId, { reconnect: true });
         }
       } catch (error) {
         if (state.socket !== socket) return;
@@ -1081,8 +1109,9 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     const sameDay = date.toDateString() === new Date().toDateString();
     return date.toLocaleString('zh-CN', sameDay ? { hour: '2-digit', minute: '2-digit' } : { month: 'short', day: 'numeric' });
   }
-  function reconcileSelection() {
+  function reconcileSelection({ beforeChatList = false } = {}) {
     if (!state.selectedId || state.threads.some((thread) => thread.id === state.selectedId) || state.chatThreads.some((thread) => thread.id === state.selectedId)) return;
+    if (beforeChatList && !initialViewKind.restored && state.viewKind === 'codex') return;
     if (state.viewKind === 'chat') return;
     resetSelection();
     updateTitle(); renderMessages(true);
@@ -1149,6 +1178,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     state.drafts.set(state.selectedId || `draft:${state.viewKind}`, $('message-input').value);
     resetSelection();
     state.viewKind = kind;
+    rememberViewKind(kind);
     $('message-input').value = newChat ? '' : state.drafts.get(`draft:${kind}`) || '';
     renderModels();
     updateTitle(); renderThreads(); renderMessages(true); renderRequests(); resizeInput(); updateComposer();
@@ -2217,6 +2247,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     state.meta = state.chatThreads.find((t) => t.id === threadId) || state.meta || { id: threadId, kind: 'chat' };
     if (state.meta?.gizmoId) state.expandedChatProjects.add(state.meta.gizmoId);
     state.viewKind = 'chat';
+    rememberViewKind('chat');
     state.activeTurnId = null;
     state.nodes.clear();
     updateTitle(); renderThreads(); renderMessages(true); updateComposer();
@@ -2312,6 +2343,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       state.nextHistoryCursor = result.nextCursor || null;
       state.meta = result.meta || state.threads.find((t) => t.id === threadId);
       state.viewKind = state.meta?.kind === 'chat' ? 'chat' : 'codex';
+      rememberViewKind(state.viewKind);
       expandSectionForThread(state.meta || state.thread);
       ++preferenceSaveSequence;
       applyThreadPreferences(state.meta);
@@ -2389,6 +2421,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       state.thread = result.thread;
       state.meta = result.meta || { id: result.thread.id, workspaceId, title: '新会话' };
       state.viewKind = kind;
+      rememberViewKind(kind);
       expandSectionForThread(state.meta || state.thread);
       ++preferenceSaveSequence;
       applyThreadPreferences(state.meta);
@@ -3860,7 +3893,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   });
   $('logout').addEventListener('click', async () => {
     state.loggingOut = true; $('logout').disabled = true;
-    try { await api('/api/logout', { method: 'POST', body: '{}' }); rememberSelectedThread(null); location.reload(); }
+    try { await api('/api/logout', { method: 'POST', body: '{}' }); rememberSelectedThread(null); rememberViewKind(null); location.reload(); }
     catch (error) { state.loggingOut = false; toast(errorMessage(error), true); $('logout').disabled = false; }
   });
   $('new-thread').addEventListener('click', startNewConversation);

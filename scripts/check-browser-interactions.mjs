@@ -360,11 +360,14 @@ try {
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
   await until(() => evaluate(`document.getElementById('thread-title').textContent==='交互验证'`));
   assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:selected-thread')`), backend.thread.id);
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:view-kind')`), 'codex');
+  assert.equal(await evaluate(`localStorage.getItem('codex-pocket:view-kind')`), 'codex');
   await evaluate(`localStorage.setItem('codex-pocket:selected-thread', 'desktop-1')`);
-  await cdp('Page.reload');
+  await cdp('Page.reload', { ignoreCache: true });
   await until(() => evaluate(`document.getElementById('connection-text').textContent==='已连接' && document.getElementById('thread-title').textContent==='交互验证'`));
   assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:selected-thread')`), backend.thread.id);
   assert.equal(await evaluate(`localStorage.getItem('codex-pocket:selected-thread')`), backend.thread.id);
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:view-kind')`), 'codex');
   console.log(JSON.stringify({ phase: 'refresh-selection-isolation', mobile, stayedInTab: true }));
   await evaluate(`document.querySelector('.thread-button.active')?.closest('.thread-row')?.querySelector('.thread-rename').click()`);
   await until(() => evaluate(`!!document.querySelector('.thread-rename-input')`));
@@ -920,6 +923,22 @@ try {
   await until(() => evaluate(`document.querySelectorAll('.chat-project-section').length === 2`));
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('ChatGPT历史甲')).click()`);
   await until(() => evaluate(`document.getElementById('thread-title').textContent==='ChatGPT历史甲' && document.getElementById('messages').textContent.includes('这是来自 ChatGPT 网页的真实回答。')`));
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:selected-thread')`), 'cg-1');
+  assert.equal(await evaluate(`localStorage.getItem('codex-pocket:selected-thread')`), 'cg-1');
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:view-kind')`), 'chat');
+  assert.equal(await evaluate(`localStorage.getItem('codex-pocket:view-kind')`), 'chat');
+  await evaluate(`sessionStorage.removeItem('codex-pocket:view-kind'); localStorage.removeItem('codex-pocket:view-kind')`);
+  await cdp('Page.reload', { ignoreCache: true });
+  await until(() => evaluate(`document.getElementById('connection-text')?.textContent==='已连接' && document.getElementById('chat-view-mode')?.getAttribute('aria-pressed')==='true' && document.getElementById('thread-title')?.textContent==='ChatGPT历史甲'`), { timeout: 30000 });
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:view-kind')`), 'chat');
+  assert.equal(await evaluate(`localStorage.getItem('codex-pocket:view-kind')`), 'chat');
+  console.log(JSON.stringify({ phase: 'chat-selection-migration', mobile, restoredMode: 'chat', restoredThread: true }));
+  await cdp('Page.reload', { ignoreCache: true });
+  await until(() => evaluate(`document.getElementById('connection-text')?.textContent==='已连接' && document.getElementById('chat-view-mode')?.getAttribute('aria-pressed')==='true' && document.getElementById('thread-title')?.textContent==='ChatGPT历史甲' && document.getElementById('messages')?.textContent.includes('这是来自 ChatGPT 网页的真实回答。')`), { timeout: 30000 });
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:view-kind')`), 'chat');
+  assert.equal(await evaluate(`localStorage.getItem('codex-pocket:view-kind')`), 'chat');
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:selected-thread')`), 'cg-1');
+  console.log(JSON.stringify({ phase: 'chat-mode-hard-refresh-restore', mobile, restoredMode: 'chat', restoredThread: true }));
   assert.equal(await evaluate(`document.getElementById('model-select').value`), 'auto');
   assert.equal(await evaluate(`Array.from(document.getElementById('model-select').options).some(o=>o.value==='new-model')`), false);
   assert.match(await evaluate(`document.getElementById('thread-subtitle').textContent`), /ChatGPT 网页版/);
@@ -1029,7 +1048,19 @@ try {
 
   // Long ChatGPT history: one turn first, then auto-load 5 older turns when scrolling up.
   await evaluate(`document.getElementById('chat-view-mode').click()`);
+  await until(() => evaluate(`document.querySelectorAll('.chat-project-section').length === 2`));
+  await evaluate(`(() => { const button = document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-toggle'); if (button?.getAttribute('aria-expanded') === 'false') button.click(); })()`);
   await until(() => evaluate(`document.getElementById('history-filter').value === 'chat-all' && Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('超长会话'))`));
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:view-kind')`), 'chat');
+  assert.equal(await evaluate(`localStorage.getItem('codex-pocket:view-kind')`), 'chat');
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:selected-thread')`), null);
+  await cdp('Page.reload', { ignoreCache: true });
+  await until(() => evaluate(`document.getElementById('connection-text')?.textContent==='已连接' && document.getElementById('chat-view-mode')?.getAttribute('aria-pressed')==='true' && document.getElementById('history-filter')?.value === 'chat-all' && document.querySelectorAll('.chat-project-section').length === 2`), { timeout: 30000 });
+  await evaluate(`(() => { const button = document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-toggle'); if (button?.getAttribute('aria-expanded') === 'false') button.click(); })()`);
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('超长会话'))`));
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:view-kind')`), 'chat');
+  assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:selected-thread')`), null);
+  console.log(JSON.stringify({ phase: 'chat-mode-empty-hard-refresh-restore', mobile, restoredMode: 'chat' }));
   chatGptBridge.getThreadDelay = 500;
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e => e.textContent.includes('超长会话')).click()`);
   await until(() => evaluate(`document.getElementById('welcome-title').textContent === '正在读取会话…' && document.getElementById('welcome').classList.contains('loading')`));
