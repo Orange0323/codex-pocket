@@ -181,15 +181,15 @@ function fakeHandoffRunner({ manifestPath, requestDir }) {
 const chatGptBridge = {
   threads: new Map([
     ['cg-1', {
-      meta: { id: 'cg-1', title: 'ChatGPT历史甲', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 3000 },
+      meta: { id: 'cg-1', title: 'ChatGPT历史甲', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 3000, gizmoId: 'g-p-self' },
       turns: [
         { id: 'turn-u1', status: 'completed', items: [{ id: 'u1', type: 'userMessage', content: [{ type: 'text', text: '你好 ChatGPT' }] }] },
         { id: 'turn-a1', status: 'completed', items: [{ id: 'a1', type: 'agentMessage', text: '这是来自 ChatGPT 网页的真实回答。' }] },
       ],
     }],
-    ['cg-2', { meta: { id: 'cg-2', title: '已归档的 ChatGPT 对话', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: true, updatedAt: 2000 }, turns: [] }],
+    ['cg-2', { meta: { id: 'cg-2', title: '已归档的 ChatGPT 对话', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: true, updatedAt: 2000, gizmoId: 'g-p-codes' }, turns: [] }],
     ['cg-long', {
-      meta: { id: 'cg-long', title: '超长会话', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 4000 },
+      meta: { id: 'cg-long', title: '超长会话', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 4000, gizmoId: 'g-p-codes' },
       turns: Array.from({ length: 45 }, (_, index) => ({
         id: `cg-long-turn-${index}`,
         status: 'completed',
@@ -205,8 +205,13 @@ const chatGptBridge = {
   running: new Map(),
   getThreadDelay: 0,
   calls: [],
+  projects: [
+    { id: 'g-p-self', name: '自我提问', description: '持续探索问题', emoji: '🧠', archived: false, starred: true, updatedAt: 5000 },
+    { id: 'g-p-codes', name: 'Codes', description: '编程项目', emoji: '⌘', archived: false, starred: false, updatedAt: 4000 },
+  ],
   cdp: { close() {} },
   async listThreads() { this.calls.push('listThreads'); return [...this.threads.values()].map((x) => ({ ...x.meta })); },
+  async listProjects() { this.calls.push('listProjects'); return this.projects.map((project) => ({ ...project })); },
   async getModels() { return [
     { id: 'auto', model: 'auto', displayName: 'Default（默认模型）', menuLabel: 'Default', isDefault: true, older: false, supportedReasoningEfforts: [] },
     { id: 'gpt-6.3-astra', model: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', menuLabel: 'GPT-6.3 Astra', older: false, supportedReasoningEfforts: [] },
@@ -890,8 +895,22 @@ try {
   // ChatGPT web history bridge regression (isolated bridge, never touches Codex backend for chat turns).
   const codexTurnStartBeforeChat = backend.calls.filter((c) => c.method === 'turn/start').length;
   await evaluate(`document.getElementById('codex-view-mode').click(); document.getElementById('chat-view-mode').click()`);
-  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('ChatGPT历史甲'))`));
+  await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('ChatGPT历史甲')) && document.querySelectorAll('.chat-project-section').length === 2`));
   assert.equal(await evaluate(`document.getElementById('history-filter').value`), 'chat-all');
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.chat-project-name')).map(e=>e.textContent)`), ['自我提问', 'Codes']);
+  assert.equal(await evaluate(`document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-body').textContent.includes('ChatGPT历史甲')`), true);
+  assert.equal(await evaluate(`document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-body').textContent.includes('超长会话')`), true);
+  assert.equal(await evaluate(`document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-body').textContent.includes('已归档的 ChatGPT 对话')`), false);
+  // Project groups are collapsible without removing their conversations from their project.
+  await evaluate(`document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-toggle').click()`);
+  await until(() => evaluate(`document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-toggle').getAttribute('aria-expanded') === 'false' && !document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-body')`));
+  await evaluate(`document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-toggle').click()`);
+  await until(() => evaluate(`document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-body')?.textContent.includes('ChatGPT历史甲')`));
+  // Search matches project names as well as conversation titles.
+  await evaluate(`(()=>{const s=document.getElementById('thread-search');s.value='Codes';s.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await until(() => evaluate(`document.querySelectorAll('.chat-project-section').length === 1 && document.querySelector('.chat-project-name')?.textContent === 'Codes'`));
+  await evaluate(`(()=>{const s=document.getElementById('thread-search');s.value='';s.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await until(() => evaluate(`document.querySelectorAll('.chat-project-section').length === 2`));
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('ChatGPT历史甲')).click()`);
   await until(() => evaluate(`document.getElementById('thread-title').textContent==='ChatGPT历史甲' && document.getElementById('messages').textContent.includes('这是来自 ChatGPT 网页的真实回答。')`));
   assert.equal(await evaluate(`document.getElementById('model-select').value`), 'auto');

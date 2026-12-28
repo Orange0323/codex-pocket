@@ -247,6 +247,7 @@ class Client {
 class FakeChatGptBridge {
   constructor() {
     this.threads = new Map();
+    this.projects = [];
     this.running = new Map();
     this.calls = [];
     this.cdp = { close: () => {} };
@@ -260,6 +261,10 @@ class FakeChatGptBridge {
       { id: 'auto', model: 'auto', displayName: 'Auto（自动选择）', isDefault: true, supportedReasoningEfforts: [] },
       { id: 'gpt-6', model: 'gpt-6', displayName: 'GPT-6', isDefault: false, supportedReasoningEfforts: [] },
     ];
+  }
+  async listProjects() {
+    this.calls.push(['listProjects']);
+    return this.projects.map((project) => ({ ...project }));
   }
   async getThread(id) {
     this.calls.push(['getThread', id]);
@@ -1995,8 +2000,11 @@ test('ChatGPT bridge ensurePage is single-flight and never aborts a CONNECTING s
 
 test('ChatGPT chat view lists real conversations, streams replies, isolates Codex threads and supports stop/archive/rename', async t => {
   const f = await fixture(t);
+  f.cgFake.projects = [
+    { id: 'g-p-test', name: '测试项目', description: '项目分组验证', emoji: '🧪', archived: false, starred: false },
+  ];
   f.cgFake.threads.set('cg-existing-1', {
-    meta: { id: 'cg-existing-1', title: '历史 ChatGPT 会话', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: 2000 },
+    meta: { id: 'cg-existing-1', title: '历史 ChatGPT 会话', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: 2000, gizmoId: 'g-p-test' },
     turns: [{ id: 'turn-old', status: 'completed', items: [{ id: 'u-old', type: 'userMessage', content: [{ type: 'text', text: '老问题' }] }, { id: 'a-old', type: 'agentMessage', text: '老回答' }] }],
   });
   const client = await f.connect();
@@ -2004,6 +2012,8 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   assert.equal(listed.threads.length, 1);
   assert.equal(listed.threads[0].id, 'cg-existing-1');
   assert.equal(listed.threads[0].chatSource, 'chatgpt');
+  assert.equal(listed.threads[0].gizmoId, 'g-p-test');
+  assert.deepEqual(listed.projects.map((project) => project.name), ['测试项目']);
   assert.ok(listed.models.some((m) => m.model === 'auto'));
 
   // Opening an existing ChatGPT thread returns its turns and never resumes Codex.

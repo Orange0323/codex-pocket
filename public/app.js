@@ -64,7 +64,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   const state = {
     socket: null, authenticated: false, ready: false, backend: { connected: false },
     workspaces: [], threads: [], models: [], requests: new Map(), pending: new Map(),
-    chatThreads: [], chatModels: [], chatLoading: false, chatError: '', chatLoadedAt: 0,
+    chatThreads: [], chatModels: [], chatProjects: [], collapsedChatProjects: new Set(), chatLoading: false, chatError: '', chatLoadedAt: 0,
     thread: null, meta: null, viewKind: 'codex', selectedId: readSavedThreadId(), optimistic: [], activeTurnId: null,
     requestSequence: 0, openSequence: 0, reconnectAttempt: 0, reconnectTimer: null,
     loggingOut: false, sending: false, stopBusy: false, creating: false, compacting: new Set(), readOnly: true, account: null,
@@ -1113,6 +1113,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       const drafts = state.chatThreads.filter((t) => t.draft && (t.id === state.selectedId));
       state.chatThreads = [...(result.threads || []), ...drafts.filter((d) => !(result.threads || []).some((t) => t.id === d.id))];
       state.chatModels = Array.isArray(result.models) && result.models.length ? result.models : state.chatModels;
+      state.chatProjects = Array.isArray(result.projects) ? result.projects : state.chatProjects;
       state.chatLoadedAt = Date.now();
       state.chatError = '';
       renderModels();
@@ -1476,6 +1477,76 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       toast('已删除分区，会话已移到未分区。');
     } catch (error) { toast(errorMessage(error), true); }
   }
+  function chatProjectForThread(thread) {
+    return thread?.gizmoId ? state.chatProjects.find((project) => project.id === thread.gizmoId) || null : null;
+  }
+  function toggleChatProject(projectId) {
+    if (state.collapsedChatProjects.has(projectId)) state.collapsedChatProjects.delete(projectId);
+    else state.collapsedChatProjects.add(projectId);
+    renderThreads();
+  }
+  function renderChatProjectSection(project, rows, { searching = false } = {}) {
+    const collapsed = !searching && state.collapsedChatProjects.has(project.id);
+    const node = el('section', 'chat-project-section');
+    node.dataset.chatProjectId = project.id;
+    const toggle = el('button', 'chat-project-toggle');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.setAttribute('aria-label', `${collapsed ? '展开' : '折叠'}项目 ${project.name || '未命名项目'}`);
+    toggle.title = project.description || project.name || '项目';
+    toggle.append(
+      el('span', 'chat-project-chevron', collapsed ? '▸' : '▾'),
+      el('span', 'chat-project-icon', project.emoji || '▱'),
+      el('span', 'chat-project-name', project.name || '未命名项目'),
+      el('span', 'chat-project-count', String(rows.length)),
+    );
+    toggle.addEventListener('click', () => toggleChatProject(project.id));
+    node.append(toggle);
+    if (!collapsed) {
+      const body = el('div', 'chat-project-body');
+      if (rows.length) {
+        for (const thread of rows) body.append(renderThreadRow(thread, true));
+      } else {
+        body.append(el('p', 'chat-project-empty', searching ? '没有匹配的聊天。' : '这个项目里还没有已加载的聊天。'));
+      }
+      node.append(body);
+    }
+    return node;
+  }
+  function renderChatThreadGroups(list, threads, query, sourceThreads) {
+    const projects = Array.isArray(state.chatProjects) ? state.chatProjects : [];
+    if (!projects.length) return false;
+    const grouped = new Map(projects.map((project) => [project.id, []]));
+    const ungrouped = [];
+    for (const thread of threads) {
+      if (thread.gizmoId && grouped.has(thread.gizmoId)) grouped.get(thread.gizmoId).push(thread);
+      else ungrouped.push(thread);
+    }
+    const needle = query.toLocaleLowerCase();
+    const sections = [];
+    for (const project of projects) {
+      const projectText = `${project.name || ''} ${project.description || ''}`.toLocaleLowerCase();
+      const nameMatches = Boolean(needle) && projectText.includes(needle);
+      let rows = grouped.get(project.id) || [];
+      if (needle && nameMatches && !rows.length) {
+        rows = sourceThreads.filter((thread) => thread.kind === 'chat' && !thread.archived && thread.gizmoId === project.id);
+      }
+      if (needle && !nameMatches && !rows.length) continue;
+      sections.push({ project, rows });
+    }
+    if (!sections.length && !ungrouped.length) return false;
+    if (sections.length) {
+      list.append(el('div', 'chat-project-caption', '项目'));
+      for (const { project, rows } of sections) {
+        list.append(renderChatProjectSection(project, rows, { searching: Boolean(needle) }));
+      }
+    }
+    if (ungrouped.length) {
+      if (sections.length) list.append(el('div', 'chat-group-caption', '其他聊天'));
+      for (const thread of ungrouped) list.append(renderThreadRow(thread, true));
+    }
+    return true;
+  }
   function renderThreads() {
     pruneOwnershipPending();
     const chat = state.viewKind === 'chat';
@@ -1518,6 +1589,8 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     const newSection = $('new-section-button');
     newSection.hidden = chat || !state.sectionsSupported;
     newSection.disabled = !canWork() || state.autoContinuing || state.ownershipBusy;
+    const chatGrouped = chat && filter !== 'archived' && state.chatProjects.length > 0;
+    if (chatGrouped && renderChatThreadGroups(list, threads, query, sourceThreads)) return;
     if (!threads.length) {
       list.append(el('p', 'thread-empty', query ? '没有找到匹配的会话。' : chat ? state.chatLoading ? '正在读取你的 ChatGPT 历史会话…' : state.chatError || '这里还没有 ChatGPT 对话，直接输入问题开始第一段吧。' : '这里会留下你的想法。\n开始第一段会话吧。'));
       return;
@@ -2142,6 +2215,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     state.needsHandoff = false;
     state.nextHistoryCursor = null;
     state.meta = state.chatThreads.find((t) => t.id === threadId) || state.meta || { id: threadId, kind: 'chat' };
+    if (state.meta?.gizmoId) state.collapsedChatProjects.delete(state.meta.gizmoId);
     state.viewKind = 'chat';
     state.activeTurnId = null;
     state.nodes.clear();
@@ -2155,6 +2229,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       state.needsHandoff = false;
       state.nextHistoryCursor = result.nextCursor || null;
       state.meta = result.meta || state.chatThreads.find((t) => t.id === threadId);
+      if (state.meta?.gizmoId) state.collapsedChatProjects.delete(state.meta.gizmoId);
       state.viewKind = 'chat';
       ++preferenceSaveSequence;
       applyThreadPreferences(state.meta);
@@ -2723,7 +2798,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       });
       moreMenu.append(item);
     };
-    const threadRef = state.chatThreads.find((t) => t.id === state.selectedId) || { id: state.selectedId, title: state.meta?.title || '', kind: 'chat', chatSource: 'chatgpt', archived: Boolean(state.meta?.archived) };
+    const threadRef = state.chatThreads.find((t) => t.id === state.selectedId) || { id: state.selectedId, title: state.meta?.title || '', kind: 'chat', chatSource: 'chatgpt', archived: Boolean(state.meta?.archived), gizmoId: state.meta?.gizmoId || null };
     addMoreItem('重命名', () => {
       state.renamingThreadId = threadRef.id;
       renderThreads();
@@ -2733,7 +2808,10 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     });
     addMoreItem(threadRef.archived ? '取消归档' : '归档', () => toggleArchive(threadRef));
     addMoreItem('在官方 ChatGPT 中打开', () => {
-      if (state.selectedId) window.open(`https://chatgpt.com/c/${encodeURIComponent(state.selectedId)}`, '_blank', 'noopener,noreferrer');
+      if (!state.selectedId) return;
+      const project = chatProjectForThread(threadRef);
+      const path = project ? `/g/${encodeURIComponent(project.id)}/c/${encodeURIComponent(state.selectedId)}` : `/c/${encodeURIComponent(state.selectedId)}`;
+      window.open(`https://chatgpt.com${path}`, '_blank', 'noopener,noreferrer');
     });
     bar.append(moreWrap);
     moreWrap.append(moreBtn, moreMenu);

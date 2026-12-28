@@ -108,6 +108,99 @@ test('slugFromModelLabel converts visible model labels to stable slugs', () => {
   assert.equal(slugFromModelLabel('Default'), 'default');
 });
 
+test('listProjects paginates the ChatGPT project sidebar and strips private metadata', async () => {
+  const bridge = new ChatGptBridge();
+  const calls = [];
+  const pages = {
+    '': {
+      items: [{
+        gizmo: {
+          gizmo: {
+            id: 'g-p-self',
+            display: {
+              name: '自我提问',
+              description: '持续探索问题',
+              emoji: '🧠',
+              theme: '#2f8df4',
+              short_url: 'self-questions',
+              is_archived: false,
+              updated_at: 1700000000,
+            },
+            author: { email: 'private@example.com', id: 'private-user' },
+          },
+          is_starred: true,
+          internal_notes: 'must-not-leak',
+        },
+      }],
+      cursor: 'page-2',
+    },
+    'page-2': {
+      items: [{
+        gizmo: {
+          id: 'g-p-codes',
+          name: 'Codes',
+          description: '编程项目',
+          emoji: 'terminal',
+          updated_at: 1800000000,
+        },
+      }],
+    },
+  };
+  bridge.callInPage = async (body) => {
+    assert.match(body, /\/backend-api\/gizmos\/snorlax\/sidebar/);
+    const api = async (url) => {
+      calls.push(url);
+      const cursor = new URL(url, 'https://chatgpt.com').searchParams.get('cursor') || '';
+      assert.equal(new URL(url, 'https://chatgpt.com').searchParams.get('owned_only'), 'false');
+      assert.equal(new URL(url, 'https://chatgpt.com').searchParams.get('conversations_per_gizmo'), '0');
+      return { ok: true, json: async () => pages[cursor] };
+    };
+    return await new Function('api', `return (${body})()`)(api);
+  };
+
+  const projects = await bridge.listProjects();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(projects.map((project) => project.id), ['g-p-codes', 'g-p-self']);
+  assert.deepEqual(projects[0], {
+    id: 'g-p-codes',
+    name: 'Codes',
+    description: '编程项目',
+    emoji: '>_',
+    theme: '',
+    shortUrl: '',
+    archived: false,
+    starred: false,
+    updatedAt: 1800000000000,
+  });
+  assert.equal(projects[1].name, '自我提问');
+  assert.equal(projects[1].emoji, '🧠');
+  assert.equal(projects[1].starred, true);
+  assert.equal(projects[1].updatedAt, 1700000000000);
+  assert.equal(JSON.stringify(projects).includes('private@example.com'), false);
+  assert.equal(JSON.stringify(projects).includes('must-not-leak'), false);
+});
+
+test('conversation metadata preserves project ownership without confusing built-in templates', async () => {
+  const bridge = new ChatGptBridge();
+  const projectMeta = bridge.toMeta({ id: 'conv-project', title: '项目会话', gizmo_id: 'g-p-self', create_time: 1, update_time: 2 });
+  assert.equal(projectMeta.gizmoId, 'g-p-self');
+  assert.equal(bridge.toMeta({ id: 'conv-template', conversation_template_id: 'g-p-code' }).gizmoId, 'g-p-code');
+  assert.equal(bridge.toMeta({ id: 'conv-built-in', conversation_template_id: 'g-builtin' }).gizmoId, null);
+
+  bridge.callInPage = async () => ({
+    title: '项目详情会话',
+    update_time: 3,
+    is_archived: false,
+    gizmo_id: 'g-p-detail',
+    current_node: 'node-1',
+    mapping: {
+      'node-1': { id: 'node-1', parent: null, children: [], message: { id: 'node-1', author: { role: 'user' }, content: { content_type: 'text', parts: ['你好'] } } },
+    },
+  });
+  const fetched = await bridge.fetchThread('conv-detail');
+  assert.equal(fetched.meta.gizmoId, 'g-p-detail');
+});
+
 function makeModelMenuBridge({ expanded = false, labels = ['Default', 'GPT-6.3 Astra', 'GPT-6.2 Sol', 'GPT-6.1 Terra', 'GPT-6 Luna'] } = {}) {
   // Minimal DOM simulator that executes the REAL modelMenuState() page script (regexes + ancestor-hidden checks).
   const sim = {
