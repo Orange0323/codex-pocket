@@ -5,10 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ChatGptBridge,
+  COMPOSER_EDITOR_SELECTOR,
   chatSendEvidence,
   chatConversationTargetPath,
   conversationIdFromChatPath,
   parseConversationSse,
+  pickMainComposer,
+  pickMainSendButton,
   slugFromModelLabel,
 } from '../lib/chatgpt-bridge.mjs';
 
@@ -76,8 +79,8 @@ function makeMockBridge({ convId = 'conv-real-0001-aaaa-bbbb-cccccccccccc', sseC
     if (body.includes('ready: Boolean(el)') && body.includes('path: location.pathname')) {
       return { ready: true, path: threadPath(state) };
     }
-    if (body.includes('ceText') && body.includes('send-button')) {
-      return { ceText: state.ceText, found: true, disabled: false, x: 100, y: 200 };
+    if (body.includes('ceText') && body.includes('pickMainSendButton')) {
+      return { ceText: state.ceText, composerFound: true, found: true, disabled: false, x: 100, y: 200 };
     }
     if (body.includes('window.__pocketChatRun =')) {
       state.clickedSend = false;
@@ -96,7 +99,7 @@ function makeMockBridge({ convId = 'conv-real-0001-aaaa-bbbb-cccccccccccc', sseC
       state.pollCount++;
       return { status, error: '', done: idx === sseChunks.length - 1, seenBlocks: 2, text: piece };
     }
-    if (body.includes('const el = [...document.querySelectorAll(\'[contenteditable="true"]\')].find(e => e.getBoundingClientRect().width > 0);\n          el.focus()')) {
+    if (body.includes('el.focus()') && body.includes('pickMainComposer(document)')) {
       return true;
     }
     return {};
@@ -120,6 +123,134 @@ function makeMockBridge({ convId = 'conv-real-0001-aaaa-bbbb-cccccccccccc', sseC
 function threadPath(state) {
   return state.path.startsWith('/c/') ? state.path : state.path;
 }
+
+function makeComposerDom({ composerMarkers = true } = {}) {
+  const rect = { width: 200, height: 40, left: 10, top: 10, right: 210, bottom: 50 };
+  function splitSelectorChain(selector) {
+    const parts = [];
+    let current = '';
+    let depth = 0;
+    let quote = '';
+    for (const ch of selector.trim()) {
+      if (quote) {
+        current += ch;
+        if (ch === quote) quote = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        current += ch;
+        continue;
+      }
+      if (ch === '[') depth++;
+      if (ch === ']') depth--;
+      if (/\s/.test(ch) && depth === 0) {
+        if (current) { parts.push(current); current = ''; }
+      } else {
+        current += ch;
+      }
+    }
+    if (current) parts.push(current);
+    return parts;
+  }
+  function matchesSimple(el, selector) {
+    const tag = (selector.match(/^([a-zA-Z]+)/) || [])[1];
+    if (tag && el.tagName.toUpperCase() !== tag.toUpperCase()) return false;
+    const classes = [...selector.matchAll(/\.([A-Za-z0-9_-]+)/g)].map((match) => match[1]);
+    const elClasses = String(el.getAttribute('class') || '').split(/\s+/).filter(Boolean);
+    if (classes.some((cls) => !elClasses.includes(cls))) return false;
+    for (const [, name, value] of selector.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)) {
+      if (value === undefined ? !el.hasAttribute(name) : el.getAttribute(name) !== value) return false;
+    }
+    return true;
+  }
+  function matches(el, selector) {
+    return selector.split(',').some((part) => {
+      const chain = splitSelectorChain(part);
+      if (!chain.length || !matchesSimple(el, chain[chain.length - 1])) return false;
+      let cursor = el.parentElement;
+      for (let i = chain.length - 2; i >= 0; i--) {
+        while (cursor && !matchesSimple(cursor, chain[i])) cursor = cursor.parentElement;
+        if (!cursor) return false;
+        cursor = cursor.parentElement;
+      }
+      return true;
+    });
+  }
+  function makeEl(tagName, attrs = {}, parent = null) {
+    const el = {
+      tagName,
+      attrs,
+      parentElement: parent,
+      children: [],
+      innerText: '',
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); },
+      getBoundingClientRect() { return rect; },
+      closest(selector) {
+        let cursor = this;
+        while (cursor) {
+          if (matches(cursor, selector)) return cursor;
+          cursor = cursor.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(selector) {
+        const out = [];
+        const walk = (node) => {
+          for (const child of node.children) {
+            if (matches(child, selector)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
+    };
+    if (parent) parent.children.push(el);
+    return el;
+  }
+  const root = makeEl('DIV');
+  const readingWrap = makeEl('DIV', { class: 'lPlIeYV0 writing-block-editor' }, root);
+  const writingEditor = makeEl('DIV', {
+    contenteditable: 'true',
+    'aria-label': 'Start writing',
+  }, readingWrap);
+  const form = makeEl('FORM', { 'data-chatgpt-composer': '' }, root);
+  const composerAttrs = { contenteditable: 'true' };
+  if (composerMarkers) {
+    composerAttrs['data-composer-markdown'] = '';
+    composerAttrs['aria-label'] = 'Ask ChatGPT';
+  }
+  const mainEditor = makeEl('DIV', composerAttrs, form);
+  const voiceButton = makeEl('BUTTON', { 'aria-label': 'Start Voice' }, form);
+  const sendAttrs = composerMarkers
+    ? { 'data-testid': 'send-button', 'aria-label': 'Send message' }
+    : { 'aria-label': 'Send' };
+  const sendButton = makeEl('BUTTON', sendAttrs, form);
+  const doc = {
+    querySelectorAll: (selector) => root.querySelectorAll(selector),
+    querySelector: (selector) => root.querySelector(selector),
+  };
+  return { doc, writingEditor, mainEditor, voiceButton, sendButton };
+}
+
+test('main composer lookup ignores a preceding visible WritingBlock editor', () => {
+  const dom = makeComposerDom();
+  assert.equal(dom.doc.querySelectorAll('[contenteditable="true"]')[0], dom.writingEditor);
+  assert.equal(pickMainComposer(dom.doc), dom.mainEditor);
+  assert.equal(pickMainSendButton(dom.doc), dom.sendButton);
+  assert.ok(COMPOSER_EDITOR_SELECTOR.includes('[data-composer-markdown]'));
+  assert.ok(COMPOSER_EDITOR_SELECTOR.includes('form[data-chatgpt-composer]'));
+  assert.ok(COMPOSER_EDITOR_SELECTOR.includes('Ask ChatGPT'));
+});
+
+test('main composer fallback skips reading editors and prefers the form composer', () => {
+  const dom = makeComposerDom({ composerMarkers: false });
+  assert.equal(pickMainComposer(dom.doc), dom.mainEditor);
+  assert.equal(pickMainSendButton(dom.doc), dom.sendButton);
+});
 
 test('slugFromModelLabel converts visible model labels to stable slugs', () => {
   assert.equal(slugFromModelLabel('GPT-6.3 Astra'), 'gpt-6.3-astra');
@@ -636,6 +767,41 @@ test('startTurn calls unlocked model+power helper inside its existing UI lock (n
   assert.equal(lockedCalled, false);
   assert.equal(started.meta.powerLabel, '6.2 Sol 标准');
   assert.equal(started.meta.powerIndex, 1);
+});
+
+test('startTurn resolves the Ask ChatGPT composer instead of the first visible contenteditable', async () => {
+  const convId = '66666666-7777-8888-9999-aaaaaaaaaaaa';
+  const b = makeMockBridge({
+    convId,
+    sseChunks: [sseLines([{ type: 'message_stream_complete', conversation_id: convId }])],
+  });
+  const bodies = [];
+  const clickExpressions = [];
+  const origCall = b.callInPage;
+  const origClick = b.cdpClickElementByJs;
+  b.callInPage = async (body) => {
+    bodies.push(body);
+    return await origCall(body);
+  };
+  b.cdpClickElementByJs = async (expression) => {
+    clickExpressions.push(expression);
+    return await origClick(expression);
+  };
+  const run = b.startTurn({
+    threadId: null,
+    draftId: 'draft-composer-guard',
+    text: '测试',
+    displayText: '测试',
+    model: 'auto',
+    powerIndex: 0,
+    onEvent: () => {},
+  });
+  await run.readyPromise;
+  await run.promise;
+  const composerLookups = bodies.filter((body) => body.includes('pickMainComposer(document)'));
+  assert.ok(composerLookups.length >= 4, `expected main composer lookups, got ${composerLookups.length}`);
+  assert.equal(bodies.some((body) => body.includes("querySelectorAll('[contenteditable=\"true\"]')].find")), false);
+  assert.ok(clickExpressions.includes('() => pickMainComposer(document)'));
 });
 
 test('normalizeOfficialModelSlug maps backend model slugs to picker slugs', () => {
