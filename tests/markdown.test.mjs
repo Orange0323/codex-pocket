@@ -187,3 +187,44 @@ test('component-looking markup inside code stays literal and unsupported rich bl
   assert.match(placeholders, /图片/);
   assert.doesNotMatch(placeholders, /<svg|<path|private\.png|MemoryCite|AsyncImage/);
 });
+
+test('ChatGPT sandbox file links render as interactive file entries instead of indented code blocks', () => {
+  const raw = [
+    '<row align="start">',
+    '  <icon name="file-text" size="3xl" color="#159b83"/>',
+    '  <box flex={1} gap={1}>',
+    '    **[2612290931_v1_A_request.md](sandbox:/mnt/data/2612290931_v1_A_request.md)**',
+    '    <caption>任务编号：2612290931 · v1 · CPU / 静态分析</caption>',
+    '  </box>',
+    '</row>',
+  ].join('\n');
+  const html = renderReply(raw);
+  assert.doesNotMatch(html, /code-block|<pre><code/);
+  assert.match(html, /data-cg-sandbox="\/mnt\/data\/2612290931_v1_A_request\.md"/);
+  assert.match(html, /class="cg-file-link"/);
+  assert.match(html, /role="button"/);
+  assert.match(html, /aria-label="打开 2612290931_v1_A_request\.md"/);
+  assert.match(html, /任务编号：2612290931 · v1 · CPU \/ 静态分析/);
+  assert.doesNotMatch(html, /href="sandbox:/i);
+
+  const chinese = renderReply('**[Heart-VLM-项目与实验介绍-2026-12-28.md](sandbox:/mnt/data/Heart-VLM-项目与实验介绍-2026-12-28.md)**');
+  assert.match(chinese, /data-cg-sandbox="\/mnt\/data\/Heart-VLM-项目与实验介绍-2026-12-28\.md"/);
+  assert.match(chinese, /aria-label="打开 Heart-VLM-项目与实验介绍-2026-12-28\.md"/);
+
+  const fenced = renderReply([
+    '<box>',
+    '  ```js',
+    '  const answer = 42;',
+    '  ```',
+    '</box>',
+  ].join('\n'));
+  assert.match(fenced, /<pre><code data-lang="js">const answer = 42;/);
+
+  const unsafe = renderReply([
+    '[越界](sandbox:/mnt/data/../secret.txt)',
+    '[反斜杠](sandbox:/mnt/data/a\\\\b.txt)',
+    '[目录](sandbox:/mnt/data/)',
+    '[其他目录](sandbox:/etc/passwd)',
+  ].join('\n\n'));
+  assert.doesNotMatch(unsafe, /data-cg-sandbox/);
+});

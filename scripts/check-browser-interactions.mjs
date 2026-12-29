@@ -184,7 +184,7 @@ const chatGptBridge = {
       meta: { id: 'cg-1', title: 'ChatGPT历史甲', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 3000, gizmoId: 'g-p-self' },
       turns: [
         { id: 'turn-u1', status: 'completed', items: [{ id: 'u1', type: 'userMessage', content: [{ type: 'text', text: '你好 ChatGPT' }] }] },
-        { id: 'turn-a1', status: 'completed', items: [{ id: 'a1', type: 'agentMessage', text: '这是来自 ChatGPT 网页的真实回答。' }] },
+      { id: 'turn-a1', status: 'completed', items: [{ id: 'a1', type: 'agentMessage', text: '这是来自 ChatGPT 网页的真实回答。\n\n<row align="start">\n  <icon name="file-text" size="3xl" color="#159b83"/>\n  <box flex={1} gap={1}>\n    **[2612290931_v1_A_request.md](sandbox:/mnt/data/2612290931_v1_A_request.md)**\n    <caption>任务编号：2612290931 · v1 · CPU / 静态分析</caption>\n  </box>\n</row>' }] },
       ],
     }],
     ['cg-2', { meta: { id: 'cg-2', title: '已归档的 ChatGPT 对话', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: true, updatedAt: 2000, gizmoId: 'g-p-codes' }, turns: [] }],
@@ -212,6 +212,13 @@ const chatGptBridge = {
     { id: 'g-p-codes', name: 'Codes', description: '编程项目', emoji: '⌘', archived: false, starred: false, updatedAt: 4000 },
   ],
   cdp: { close() {} },
+  sandboxFiles: new Map([
+    ['cg-1|a1|/mnt/data/2612290931_v1_A_request.md', {
+      name: '2612290931_v1_A_request.md',
+      mime: 'text/markdown',
+      bytes: Buffer.from('# 任务清单\n\n- 第一项\n', 'utf8'),
+    }],
+  ]),
   async listThreads() { this.calls.push('listThreads'); return [...this.threads.values()].map((x) => ({ ...x.meta })); },
   async listProjects() { this.calls.push('listProjects'); return this.projects.map((project) => ({ ...project })); },
   async getModels() { return [
@@ -240,6 +247,12 @@ const chatGptBridge = {
   async stop(id) { this.calls.push(['stop', id]); this.running.delete(id); },
   async renameThread(id, title) { this.calls.push(['rename', id, title]); const t = this.threads.get(id); t.meta.title = title; return t.meta; },
   async setArchived(id, archived) { this.calls.push(['archive', id, archived]); const t = this.threads.get(id); t.meta.archived = archived; return t.meta; },
+  async resolveSandboxFile(conversationId, messageId, sandboxPath) {
+    this.calls.push(['resolveSandboxFile', conversationId, messageId, sandboxPath]);
+    const file = this.sandboxFiles.get(`${conversationId}|${messageId}|${sandboxPath}`);
+    if (!file) throw Object.assign(new Error('ChatGPT 中已找不到这个附件。'), { status: 404 });
+    return { name: file.name, mime: file.mime, size: file.bytes.length, bytes: Buffer.from(file.bytes) };
+  },
   startTurn(params) {
     this.calls.push(['startTurn', { threadId: params.threadId, draftId: params.draftId || null, text: params.text, model: params.model, powerIndex: params.powerIndex }]);
     const realId = params.threadId || 'cg-new-9';
@@ -325,6 +338,7 @@ try {
   await click('#login-submit');
   await until(() => evaluate(`document.getElementById('connection-text').textContent==='已连接'`));
   await until(() => evaluate(`document.getElementById('usage-short-summary').textContent.includes('5h 65%') && document.getElementById('usage-weekly-summary').textContent.includes('本周 45%')`));
+  assert.equal(chatGptBridge.calls.includes('listThreads'), false);
   assert.match(await evaluate(`document.getElementById('usage-short-reset').textContent`), /重置$/);
   assert.match(await evaluate(`document.getElementById('usage-weekly-reset').textContent`), /重置$/);
   assert.equal(await evaluate(`document.getElementById('model-select').value`), 'new-model');
@@ -936,8 +950,50 @@ try {
 
   // ChatGPT web history bridge regression (isolated bridge, never touches Codex backend for chat turns).
   const codexTurnStartBeforeChat = backend.calls.filter((c) => c.method === 'turn/start').length;
+  for (let index = 0; index < 543; index++) {
+    const id = `cg-sidebar-${index}`;
+    chatGptBridge.threads.set(id, {
+      meta: { id, title: index === 43 ? '这是一个非常长的聊天侧栏标题用来验证两行显示不会被隐藏按钮挤成短短的省略号' : `侧栏历史 ${index}`, kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: 1500 - index, gizmoId: index < 43 ? 'g-p-codes' : null },
+      turns: [],
+    });
+  }
   await evaluate(`document.getElementById('codex-view-mode').click(); document.getElementById('chat-view-mode').click()`);
   await until(() => evaluate(`document.querySelectorAll('.chat-project-section').length === 2`));
+  assert.equal(await evaluate(`document.getElementById('thread-count').textContent`), '545');
+  assert.equal(await evaluate(`document.querySelectorAll('#thread-list .thread-row').length`), 30);
+  const longTitle = await evaluate(`(() => { const row = document.querySelector('#thread-list .thread-row'); const name = row.querySelector('.thread-name'); const style = getComputedStyle(name); return { text: name.textContent, height: Math.round(name.getBoundingClientRect().height), lineClamp: style.webkitLineClamp || style.lineClamp, title: name.title }; })()`);
+  assert.match(longTitle.text, /^这是一个非常长的聊天侧栏标题/);
+  assert.ok(longTitle.height >= 28, `chat sidebar title should use two lines, got ${longTitle.height}px`);
+  assert.equal(longTitle.lineClamp, '2');
+  assert.equal(longTitle.title, longTitle.text);
+  await evaluate(`document.querySelector('#thread-list .thread-row .chat-thread-more').click()`);
+  await until(() => evaluate(`!!document.querySelector('#thread-list .chat-thread-actions:popover-open')`));
+  assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('#thread-list .chat-thread-actions:popover-open button')).map(b=>b.textContent)`), ['改名', '归档']);
+  const popoverRect = await evaluate(`(() => { const r = document.querySelector('#thread-list .chat-thread-actions:popover-open').getBoundingClientRect(); return { width: r.width, left: r.left, top: r.top }; })()`);
+  assert.ok(popoverRect.width > 0 && popoverRect.left >= 0 && popoverRect.top >= 0, 'chat action popover must be visible within the viewport');
+  await evaluate(`document.getElementById('thread-list').scrollTop = 10`);
+  await until(() => evaluate(`!document.querySelector('#thread-list .chat-thread-actions:popover-open')`));
+  await evaluate(`document.getElementById('thread-list').scrollTop = 0`);
+  await evaluate(`document.querySelector('#thread-list .thread-row .chat-thread-more').click()`);
+  await until(() => evaluate(`!!document.querySelector('#thread-list .chat-thread-actions:popover-open')`));
+  await evaluate(`document.querySelector('#thread-list .chat-thread-actions:popover-open .thread-rename').click()`);
+  await until(() => evaluate(`!!document.querySelector('#thread-list .thread-rename-input')`));
+  await evaluate(`(() => { const input = document.querySelector('#thread-list .thread-rename-input'); input.value = '侧栏历史 0 · 已改名'; input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); })()`);
+  await until(() => chatGptBridge.calls.some((c) => Array.isArray(c) && c[0] === 'rename' && c[1] === 'cg-sidebar-43' && c[2] === '侧栏历史 0 · 已改名'));
+  console.log(JSON.stringify({ phase: 'chat-sidebar-title-actions', mobile, twoLineTitle: true, popover: true, renameViaMenu: true }));
+  const listsBeforeScroll = chatGptBridge.calls.filter(call => call === 'listThreads').length;
+  if (mobile && await evaluate(`document.getElementById('menu-toggle').getAttribute('aria-expanded') !== 'true'`)) {
+    await click('#menu-toggle');
+  }
+  await evaluate(`(() => { const list = document.getElementById('thread-list'); list.scrollTop = list.scrollHeight; })()`);
+  await until(() => evaluate(`document.querySelectorAll('#thread-list .thread-row').length === 60`));
+  assert.equal(chatGptBridge.calls.filter(call => call === 'listThreads').length, listsBeforeScroll);
+  await evaluate(`(() => { const search = document.getElementById('thread-search'); search.value = '侧栏历史 542'; search.dispatchEvent(new Event('input')); })()`);
+  assert.equal(await evaluate(`document.querySelector('#thread-list .thread-name')?.textContent`), '侧栏历史 542');
+  assert.equal(await evaluate(`document.getElementById('thread-count').textContent`), '1');
+  await evaluate(`(() => { const search = document.getElementById('thread-search'); search.value = ''; search.dispatchEvent(new Event('input')); })()`);
+  assert.equal(await evaluate(`document.querySelectorAll('#thread-list .thread-row').length`), 60);
+  console.log(JSON.stringify({ phase: 'chat-sidebar-batches', mobile, total: 545, initialRows: 30, afterScroll: 60, fullTitleSearch: true, extraListRequests: 0 }));
   assert.equal(await evaluate(`document.querySelectorAll('.chat-project-icon').length`), 0);
   assert.equal(await evaluate(`document.getElementById('history-filter').value`), 'chat-all');
   assert.deepEqual(await evaluate(`Array.from(document.querySelectorAll('.chat-project-name')).map(e=>e.textContent)`), ['自我提问', 'Codes']);
@@ -948,6 +1004,9 @@ try {
   await until(() => evaluate(`document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-toggle').getAttribute('aria-expanded') === 'true' && document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-body')?.textContent.includes('ChatGPT历史甲')`));
   await evaluate(`document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-toggle').click()`);
   await until(() => evaluate(`document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-body')?.textContent.includes('超长会话')`));
+  assert.equal(await evaluate(`document.querySelectorAll('[data-chat-project-id="g-p-codes"] .thread-row').length`), 30);
+  await evaluate(`document.querySelector('[data-chat-project-id="g-p-codes"] .chat-threads-more').click()`);
+  assert.equal(await evaluate(`document.querySelectorAll('[data-chat-project-id="g-p-codes"] .thread-row').length`), 44);
   assert.equal(await evaluate(`document.querySelector('[data-chat-project-id="g-p-self"] .chat-project-body').textContent.includes('ChatGPT历史甲')`), true);
   assert.equal(await evaluate(`document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-body').textContent.includes('超长会话')`), true);
   assert.equal(await evaluate(`document.querySelector('[data-chat-project-id="g-p-codes"] .chat-project-body').textContent.includes('已归档的 ChatGPT 对话')`), false);
@@ -963,6 +1022,18 @@ try {
   await until(() => evaluate(`document.querySelectorAll('.chat-project-section').length === 2`));
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('ChatGPT历史甲')).click()`);
   await until(() => evaluate(`document.getElementById('thread-title').textContent==='ChatGPT历史甲' && document.getElementById('messages').textContent.includes('这是来自 ChatGPT 网页的真实回答。')`));
+  assert.equal(await evaluate(`document.querySelectorAll('#message-list .code-block').length`), 0);
+  assert.equal(await evaluate(`document.querySelector('#message-list [data-cg-sandbox]')?.dataset.cgSandbox`), '/mnt/data/2612290931_v1_A_request.md');
+  assert.match(await evaluate(`document.querySelector('#message-list [data-cg-sandbox]')?.getAttribute('aria-label')`), /^打开 2612290931_v1_A_request\.md$/);
+  await evaluate(`document.querySelector('#message-list [data-cg-sandbox]').click()`);
+  await until(() => evaluate(`document.getElementById('files-dialog').open && document.getElementById('files-preview-content').textContent.includes('第一项')`), { timeout: 15000 });
+  assert.equal(await evaluate(`document.getElementById('files-preview-name').textContent`), '2612290931_v1_A_request.md');
+  assert.match(await evaluate(`document.getElementById('files-preview-actions').textContent`), /下载/);
+  assert.equal(await evaluate(`document.body.classList.contains('files-side-open')`), !mobile);
+  assert.ok(chatGptBridge.calls.some((c) => Array.isArray(c) && c[0] === 'resolveSandboxFile' && c[1] === 'cg-1' && c[2] === 'a1'));
+  await evaluate(`document.getElementById('close-files').click()`);
+  await until(() => evaluate(`!document.getElementById('files-dialog').open`));
+  console.log(JSON.stringify({ phase: 'chatgpt-sandbox-attachment', mobile, renderedAsFileLink: true, rightPanelPreview: true }));
   assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:selected-thread')`), 'cg-1');
   assert.equal(await evaluate(`localStorage.getItem('codex-pocket:selected-thread')`), 'cg-1');
   assert.equal(await evaluate(`sessionStorage.getItem('codex-pocket:view-kind')`), 'chat');
@@ -1100,7 +1171,9 @@ try {
   await evaluate(`(()=>{const f=document.getElementById('history-filter');f.value='archived';f.dispatchEvent(new Event('change',{bubbles:true}));})()`);
   await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('已归档的 ChatGPT 对话'))`));
   assert.equal(await evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e=>e.textContent.includes('ChatGPT历史甲'))`), false);
-  await evaluate(`Array.from(document.querySelectorAll('.thread-archive')).find(e=>e.getAttribute('aria-label').startsWith('取消归档')).click()`);
+  await evaluate(`(() => { const row = Array.from(document.querySelectorAll('.thread-row')).find(r => r.textContent.includes('已归档的 ChatGPT 对话')); row.querySelector('.chat-thread-more').click(); })()`);
+  await until(() => evaluate(`!!document.querySelector('.chat-thread-actions:popover-open .thread-archive')`));
+  await evaluate(`document.querySelector('.chat-thread-actions:popover-open .thread-archive').click()`);
   await until(() => chatGptBridge.calls.some((c) => Array.isArray(c) && c[0] === 'archive' && c[1] === 'cg-2' && c[2] === false));
 
   // Switch back to Codex restores Codex list and filters cleanly

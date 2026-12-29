@@ -3107,6 +3107,17 @@ html[data-ui-style="codex"] body .wordmark-text { font-size: 19px; font-weight: 
 .cg-writing-body > :first-child { margin-top: 0; }
 .cg-chart-placeholder, .cg-image-placeholder { display: inline-block; margin: 5px 4px 5px 0; padding: 3px 9px; border: 1px dashed var(--line); border-radius: 8px; background: var(--paper); color: var(--muted); font-size: 12px; }
 .cg-link { color: var(--pocket-link, var(--ink)); text-decoration: underline; text-underline-offset: 2px; }
+.cg-file-link {
+  display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; margin: 2px 0;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--paper);
+  color: var(--ink); font-weight: 600; text-decoration: none; cursor: pointer;
+}
+.cg-file-link::before {
+  content: ''; width: 18px; height: 18px; flex: none;
+  background: center / contain no-repeat
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23159b83' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z'/%3E%3Cpolyline points='14 2 14 8 20 8'/%3E%3C/svg%3E");
+}
+.cg-file-link:hover, .cg-file-link:focus-visible { background: var(--pocket-fill, var(--soft-green)); border-color: var(--line-strong); }
 @media (max-width: 680px) {
   .cg-grid, .cg-grid.cg-cols-3, .cg-grid.cg-cols-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cg-writing-card { min-height: 62px; padding: 11px 12px; }
@@ -3229,12 +3240,59 @@ html #app-view[data-view-kind="chat"] #sync-history:hover { background: var(--ch
 html #app-view[data-view-kind="chat"] .section-caption { padding: 8px 10px 6px !important; color: var(--chat-muted) !important; font-size: 12px !important; letter-spacing: 0 !important; }
 html #app-view[data-view-kind="chat"] .section-create-button { display: none !important; }
 html #app-view[data-view-kind="chat"] .thread-list { padding: 0 2px 8px !important; }
+html #app-view[data-view-kind="chat"] .chat-threads-more {
+  display: block;
+  width: 100%;
+  color: var(--chat-muted);
+}
+html #app-view[data-view-kind="chat"] .chat-threads-more:hover {
+  color: var(--chat-ink);
+  background: var(--chat-surface-2);
+}
 html #app-view[data-view-kind="chat"] .thread-button { min-height: 36px !important; margin-bottom: 2px !important; padding: 8px 10px !important; border-radius: 10px !important; color: var(--chat-ink) !important; font-size: 13px !important; }
 html #app-view[data-view-kind="chat"] .thread-button:hover { background: var(--chat-hover) !important; }
 html #app-view[data-view-kind="chat"] .thread-button.active { background: var(--chat-active) !important; color: var(--chat-ink) !important; }
-html #app-view[data-view-kind="chat"] .thread-button .thread-name { font-weight: 400 !important; }
+html #app-view[data-view-kind="chat"] .thread-button .thread-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-weight: 400 !important;
+}
 html #app-view[data-view-kind="chat"] .thread-button .thread-time { display: none !important; }
-html #app-view[data-view-kind="chat"] .thread-archive { color: var(--chat-muted) !important; }
+html #app-view[data-view-kind="chat"] .chat-thread-more {
+  flex: 0 0 30px;
+  padding: 0;
+  color: var(--chat-muted) !important;
+  font-size: 18px;
+}
+html #app-view[data-view-kind="chat"] .chat-thread-more:hover { background: var(--chat-hover) !important; }
+html #app-view[data-view-kind="chat"] .chat-thread-actions {
+  position: fixed;
+  inset: auto;
+  width: 136px;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--chat-line);
+  border-radius: 10px;
+  background: var(--chat-surface);
+  color: var(--chat-ink);
+  box-shadow: 0 6px 20px #0002;
+}
+html #app-view[data-view-kind="chat"] .chat-thread-actions button {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--chat-ink) !important;
+  opacity: 1;
+  font-size: 13px;
+  text-align: left;
+}
+html #app-view[data-view-kind="chat"] .chat-thread-actions button:hover { background: var(--chat-hover) !important; }
 html #app-view[data-view-kind="chat"] .network-button { min-height: 38px !important; padding: 7px 10px !important; border-radius: 10px !important; background: transparent !important; color: var(--chat-ink) !important; }
 html #app-view[data-view-kind="chat"] .network-button:hover { background: var(--chat-hover) !important; }
 html #app-view[data-view-kind="chat"] .network-button-copy small { color: var(--chat-muted) !important; }
@@ -3726,8 +3784,8 @@ html #app-view[data-view-kind="chat"] .chat-project-count {
   font-variant-numeric: tabular-nums;
 }
 html #app-view[data-view-kind="chat"] .chat-project-body {
-  margin: 1px 0 5px 20px;
-  padding-left: 8px;
+  margin: 1px 0 5px 11px;
+  padding-left: 5px;
   border-left: 1px solid var(--chat-line);
 }
 html #app-view[data-view-kind="chat"] .chat-project-body .thread-row {

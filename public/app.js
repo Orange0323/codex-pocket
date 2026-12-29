@@ -6,6 +6,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   const mobileLayout = matchMedia('(max-width:680px)');
   const selectedThreadKey = 'codex-pocket:selected-thread';
   const viewKindKey = 'codex-pocket:view-kind';
+  const chatSidebarPageSize = 30;
   const automaticNode = 'CODEX-Pocket-Auto';
   const nodeLabel = name => name === automaticNode ? '自动优选' : name;
   const themeKey = 'codex-pocket:theme';
@@ -85,6 +86,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     socket: null, authenticated: false, ready: false, backend: { connected: false },
     workspaces: [], threads: [], models: [], requests: new Map(), pending: new Map(),
     chatThreads: [], chatModels: [], chatProjects: [], expandedChatProjects: new Set(), chatLoading: false, chatError: '', chatLoadedAt: 0,
+    chatSidebarLimits: new Map(), chatSearchLimits: new Map(),
     thread: null, meta: null, viewKind: initialViewKind.kind, selectedId: readSavedThreadId(), optimistic: [], activeTurnId: null,
     requestSequence: 0, openSequence: 0, reconnectAttempt: 0, reconnectTimer: null,
     loggingOut: false, sending: false, stopBusy: false, creating: false, compacting: new Set(), readOnly: true, account: null,
@@ -231,14 +233,13 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         updateStatus();
         loadWeeklyUsage();
         loadClashStatus();
-        const chatListReady = loadChatGptThreads({ silent: true });
-        chatListReady.then(() => {
-          if (state.viewKind === 'chat') renderModels();
-        });
+        if (state.viewKind === 'chat') void loadChatGptThreads({ silent: true });
         if (state.selectedId && state.backend.connected) {
-          if (!initialViewKind.restored && state.viewKind === 'codex') {
-            await chatListReady;
-            if (state.chatThreads.some((thread) => thread.id === state.selectedId)) {
+          const savedId = state.selectedId;
+          if (!initialViewKind.restored && state.viewKind === 'codex' && !state.threads.some((thread) => thread.id === savedId)) {
+            await loadChatGptThreads({ silent: true });
+            if (state.socket !== socket || state.selectedId !== savedId || state.viewKind !== 'codex') return;
+            if (state.chatThreads.some((thread) => thread.id === savedId)) {
               state.viewKind = 'chat';
               rememberViewKind('chat');
             }
@@ -295,6 +296,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         if (!wasConnected && state.backend.connected && state.ready) refreshState();
       } else if (message.method === 'threads/changed') {
         state.threads = message.params?.threads || [];
+        if (state.viewKind === 'chat') return;
         state.meta = state.threads.find(t => t.id === state.selectedId) || state.meta;
         if (state.sharedBackend && state.selectedId && state.thread?.id === state.selectedId) {
           const authActive = state.meta && 'activeTurnId' in state.meta ? state.meta.activeTurnId : undefined;
@@ -325,7 +327,8 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         const incoming = Array.isArray(message.params?.threads) ? message.params.threads : [];
         const localDrafts = state.chatThreads.filter((t) => t.draft && !incoming.some((i) => i.id === t.id));
         state.chatThreads = [...incoming, ...localDrafts].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-        if (state.meta && state.viewKind === 'chat') {
+        if (state.viewKind !== 'chat') return;
+        if (state.meta) {
           state.meta = state.chatThreads.find((t) => t.id === state.selectedId) || state.meta;
         }
         renderThreads(); updateTitle(); updateComposer();
@@ -1149,18 +1152,18 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       state.chatProjects = Array.isArray(result.projects) ? result.projects : state.chatProjects;
       state.chatLoadedAt = Date.now();
       state.chatError = '';
-      renderModels();
-      renderThreads();
-      if (state.viewKind === 'chat') updateComposer();
       return true;
     } catch (error) {
       state.chatError = errorMessage(error);
       if (!silent) toast(state.chatError, true);
-      renderThreads();
       return false;
     } finally {
       state.chatLoading = false;
-      if (state.viewKind === 'chat') renderThreads();
+      if (state.viewKind === 'chat') {
+        renderModels();
+        renderThreads();
+        updateComposer();
+      }
     }
   }
   function blockWhileAutoContinuing() {
@@ -1238,10 +1241,14 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     button.disabled = state.autoContinuing || state.ownershipBusy;
     button.setAttribute('aria-current', thread.id === state.selectedId ? 'page' : 'false');
     const body = el('span', 'thread-button-body');
-    body.append(el('span', 'thread-name', thread.title || '新会话'));
-    const workspace = state.workspaces.find((w) => w.id === thread.workspaceId);
-    const secondary = [chat ? '聊天' : thread.source === 'desktop' ? '桌面' : thread.continuedFrom ? '网页续聊' : '网页', workspace?.name, formatDate(thread.updatedAt)].filter(Boolean).join(' · ');
-    if (secondary) body.append(el('span', 'thread-time', secondary));
+    const name = el('span', 'thread-name', thread.title || '新会话');
+    if (chat) name.title = name.textContent;
+    body.append(name);
+    if (!chat) {
+      const workspace = state.workspaces.find((w) => w.id === thread.workspaceId);
+      const secondary = [thread.source === 'desktop' ? '桌面' : thread.continuedFrom ? '网页续聊' : '网页', workspace?.name, formatDate(thread.updatedAt)].filter(Boolean).join(' · ');
+      body.append(el('span', 'thread-time', secondary));
+    }
     button.append(body);
     const count = [...state.requests.values()].filter((r) => r.params?.threadId === thread.id).length;
     if (count) { const badge = el('span', 'pending-count', count); badge.title = `${count} 项待确认`; button.append(badge); }
@@ -1304,7 +1311,30 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       archive.title = thread.archived ? `取消归档 ${thread.title || '对话'}` : `归档 ${thread.title || '对话'}`;
       archive.setAttribute('aria-label', archive.title);
       archive.addEventListener('click', async (event) => { event.stopPropagation(); await toggleArchive(thread); });
-      row.append(button, archive, rename);
+      const actions = el('button', 'thread-action chat-thread-more', '⋯');
+      actions.type = 'button';
+      actions.title = `会话操作：${name.textContent}`;
+      actions.setAttribute('aria-label', actions.title);
+      const popover = el('div', 'chat-thread-actions');
+      popover.setAttribute('popover', 'auto');
+      popover.setAttribute('role', 'group');
+      popover.setAttribute('aria-label', actions.title);
+      archive.classList.remove('thread-action');
+      rename.classList.remove('thread-action');
+      popover.append(rename, archive);
+      actions.popoverTargetElement = popover;
+      popover.addEventListener('beforetoggle', (event) => {
+        if (event.newState !== 'open') return;
+        const bounds = actions.getBoundingClientRect();
+        const fitsBelow = window.innerHeight - bounds.bottom >= 96;
+        popover.style.left = `${Math.max(8, bounds.right - 136)}px`;
+        popover.style.top = fitsBelow ? `${bounds.bottom + 4}px` : 'auto';
+        popover.style.bottom = fitsBelow ? 'auto' : `${window.innerHeight - bounds.top + 4}px`;
+      });
+      popover.addEventListener('click', (event) => {
+        if (event.target.closest('button') && popover.matches(':popover-open')) popover.hidePopover();
+      }, { capture: true });
+      row.append(button, actions, popover);
     }
     return row;
   }
@@ -1526,6 +1556,32 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     else state.expandedChatProjects.add(projectId);
     renderThreads();
   }
+  function renderChatThreadRows(container, rows, key, { searching = false, auto = false } = {}) {
+    const limits = searching ? state.chatSearchLimits : state.chatSidebarLimits;
+    let end = Math.min(rows.length, limits.get(key) || chatSidebarPageSize);
+    for (const thread of rows.slice(0, end)) container.append(renderThreadRow(thread, true));
+    if (end === rows.length) return;
+
+    const selectedIndex = rows.findIndex(thread => thread.id === state.selectedId);
+    const selectedRow = selectedIndex >= end ? renderThreadRow(rows[selectedIndex], true) : null;
+    if (selectedRow) container.append(selectedRow);
+    const more = el('button', 'text-button chat-threads-more', '显示更多会话');
+    more.type = 'button';
+    if (auto) more.dataset.autoLoad = '';
+    more.addEventListener('click', () => {
+      const nextEnd = Math.min(rows.length, end + chatSidebarPageSize);
+      if (selectedIndex < nextEnd) selectedRow?.remove();
+      const batch = document.createDocumentFragment();
+      for (const thread of rows.slice(end, nextEnd)) batch.append(renderThreadRow(thread, true));
+      const firstButton = batch.querySelector('button');
+      (selectedRow?.isConnected ? selectedRow : more).before(batch);
+      end = nextEnd;
+      limits.set(key, end);
+      if (document.activeElement === more) firstButton?.focus({ preventScroll: true });
+      if (end === rows.length) more.remove();
+    });
+    container.append(more);
+  }
   function renderChatProjectSection(project, rows, { searching = false } = {}) {
     const collapsed = !searching && !state.expandedChatProjects.has(project.id);
     const node = el('section', 'chat-project-section');
@@ -1545,7 +1601,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     if (!collapsed) {
       const body = el('div', 'chat-project-body');
       if (rows.length) {
-        for (const thread of rows) body.append(renderThreadRow(thread, true));
+        renderChatThreadRows(body, rows, `project:${project.id}`, { searching });
       } else {
         body.append(el('p', 'chat-project-empty', searching ? '没有匹配的聊天。' : '这个项目里还没有已加载的聊天。'));
       }
@@ -1583,7 +1639,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     }
     if (ungrouped.length) {
       if (sections.length) list.append(el('div', 'chat-group-caption', '其他聊天'));
-      for (const thread of ungrouped) list.append(renderThreadRow(thread, true));
+      renderChatThreadRows(list, ungrouped, 'recent', { searching: Boolean(needle), auto: true });
     }
     return true;
   }
@@ -1592,9 +1648,9 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     const chat = state.viewKind === 'chat';
     const query = $('thread-search').value.trim().toLocaleLowerCase();
     const list = $('thread-list');
-    list.replaceChildren();
+    if (!chat) list.replaceChildren();
     const workspaceFilter = $('history-workspace').value;
-    const options = $('history-workspace'); options.replaceChildren(new Option('所有工作区', ''));
+    const options = $('history-workspace');
     options.hidden = chat;
     $('history-filter').parentElement.hidden = false;
     if (chat) {
@@ -1616,8 +1672,11 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     $('history-status').textContent = chat
       ? (state.chatLoading ? '正在读取 ChatGPT 网页历史…' : state.chatError ? `读取失败：${state.chatError}` : state.chatLoadedAt ? `已连接 ChatGPT · ${formatDate(state.chatLoadedAt)}` : '')
       : (state.historySyncing ? '正在同步本机历史…' : state.history.error || (state.history.lastSyncedAt ? '已同步 · ' + formatDate(state.history.lastSyncedAt) : ''));
-    for (const workspace of state.workspaces) options.append(new Option(workspace.name, workspace.id));
-    if ([...options.options].some(o => o.value === workspaceFilter)) options.value = workspaceFilter;
+    if (!chat) {
+      options.replaceChildren(new Option('所有工作区', ''));
+      for (const workspace of state.workspaces) options.append(new Option(workspace.name, workspace.id));
+      if ([...options.options].some(o => o.value === workspaceFilter)) options.value = workspaceFilter;
+    }
     const sourceThreads = chat ? state.chatThreads : state.threads;
     const threads = sourceThreads.filter((thread) => (thread.kind === 'chat') === chat &&
       String(thread.title || '新会话').toLocaleLowerCase().includes(query) &&
@@ -1629,15 +1688,26 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     const newSection = $('new-section-button');
     newSection.hidden = chat || !state.sectionsSupported;
     newSection.disabled = !canWork() || state.autoContinuing || state.ownershipBusy;
-    const chatGrouped = chat && filter !== 'archived' && state.chatProjects.length > 0;
-    if (chatGrouped && renderChatThreadGroups(list, threads, query, sourceThreads)) return;
+    if (chat) {
+      const content = document.createDocumentFragment();
+      const grouped = filter !== 'archived' && renderChatThreadGroups(content, threads, query, sourceThreads);
+      if (!grouped && threads.length) {
+        renderChatThreadRows(content, threads, filter === 'archived' ? 'archived' : 'recent', { searching: Boolean(query), auto: true });
+      } else if (!grouped) {
+        content.append(el('p', 'thread-empty', query ? '没有找到匹配的会话。' : state.chatLoading ? '正在读取你的 ChatGPT 历史会话…' : state.chatError || '这里还没有 ChatGPT 对话，直接输入问题开始第一段吧。'));
+      }
+      const top = list.scrollTop;
+      list.replaceChildren(content);
+      list.scrollTop = top;
+      return;
+    }
     if (!threads.length) {
-      list.append(el('p', 'thread-empty', query ? '没有找到匹配的会话。' : chat ? state.chatLoading ? '正在读取你的 ChatGPT 历史会话…' : state.chatError || '这里还没有 ChatGPT 对话，直接输入问题开始第一段吧。' : '这里会留下你的想法。\n开始第一段会话吧。'));
+      list.append(el('p', 'thread-empty', query ? '没有找到匹配的会话。' : '这里会留下你的想法。\n开始第一段会话吧。'));
       return;
     }
     const grouped = !chat && state.sectionsSupported && state.sections.length > 0;
     if (!grouped) {
-      for (const thread of threads) list.append(renderThreadRow(thread, chat));
+      for (const thread of threads) list.append(renderThreadRow(thread, false));
       return;
     }
     const bySection = new Map(state.sections.map(section => [section.id, []]));
@@ -2952,6 +3022,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         node.append(content); state.nodes.set(key, node);
       }
       node.classList.toggle('pending-message', Boolean(pendingLabel));
+      if (item.id) node.dataset.messageId = item.id;
       const label = item.type === 'userMessage' ? `你${pendingLabel ? ` · ${pendingLabel}` : ''}` : state.viewKind === 'chat' ? '助手' : 'Codex';
       const labelNode = node.querySelector('.message-label');
       const labelChanged = labelNode.dataset.label !== label;
@@ -3760,6 +3831,72 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     showPreviewContent(content);
     enhanceCodeBlocks?.(content);
   }
+  async function openChatGptSandboxFile(sandboxPath, messageId) {
+    if (!state.selectedId) { toast('先选择一个聊天会话。', true); return; }
+    if (!messageId) { toast('无法确定这条消息的编号，请刷新页面后重试。', true); return; }
+    const dialog = $('files-dialog');
+    state.filesThread = state.selectedId;
+    const sequence = ++state.previewSequence;
+    state.previewFile = null;
+    $('files-title').textContent = '附件';
+    $('files-description').textContent = '来自 ChatGPT 的附件（只读）。';
+    $('files-workspace').textContent = state.meta?.title || 'ChatGPT';
+    $('files-path-form').hidden = true;
+    $('files-list').replaceChildren();
+    $('files-status').textContent = '';
+    $('files-preview-name').textContent = sandboxPath.split('/').pop() || '附件';
+    $('files-preview-meta').textContent = '正在读取…';
+    $('files-preview-actions').replaceChildren();
+    $('files-preview-actions').hidden = true;
+    $('files-preview-back').hidden = true;
+    $('files-preview-close').hidden = true;
+    dialog.classList.remove('side-panel');
+    dialog.classList.add('inline-preview');
+    if (!mobileLayout.matches) document.body.classList.add('files-side-open');
+    if (!dialog.open) dialog.show();
+    showPreviewContent(el('p', 'files-preview-empty', '正在读取附件…'));
+    try {
+      const query = new URLSearchParams({ threadId: state.selectedId, messageId, sandboxPath });
+      const response = await fetch('/api/chatgpt-file?' + query.toString(), { credentials: 'same-origin' });
+      if (sequence !== state.previewSequence) return;
+      if (!response.ok) {
+        const info = await response.json().catch(() => ({}));
+        throw new Error(info.error || `读取失败（HTTP ${response.status}）`);
+      }
+      const file = await response.json();
+      if (sequence !== state.previewSequence) return;
+      const binary = atob(file.base64 || '');
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const name = file.name || sandboxPath.split('/').pop() || '附件';
+      $('files-preview-name').textContent = name;
+      $('files-preview-meta').textContent = `${name} · ${formatSize(file.size || bytes.length)} · ChatGPT 附件（只读）`;
+      const download = el('a', 'text-button', '下载');
+      download.href = '/api/chatgpt-file?' + new URLSearchParams({ threadId: state.selectedId, messageId, sandboxPath, download: '1' }).toString();
+      download.setAttribute('download', name);
+      $('files-preview-actions').replaceChildren(download);
+      $('files-preview-actions').hidden = false;
+      const mime = String(file.mime || '');
+      const isText = /^(text\/|application\/(json|xml|javascript|x-yaml|yaml|toml|sql))/.test(mime)
+        || /\.(md|markdown|txt|json|ya?ml|toml|ini|csv|tsv|log|xml|html?|css|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|java|c|h|cpp|hpp|sh|ps1|sql)$/i.test(name);
+      if (isText && bytes.length <= 2 * 1024 * 1024) {
+        const text = new TextDecoder('utf-8').decode(bytes);
+        showPreviewContent(previewText(text, name));
+      } else if (/^image\//.test(mime) && bytes.length <= 20 * 1024 * 1024) {
+        const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+        const image = el('img', 'files-preview-image');
+        image.src = url;
+        image.alt = name;
+        showPreviewContent(image);
+      } else {
+        showPreviewContent(el('p', 'files-preview-notice', '该附件暂不支持在线预览，请使用右上角「下载」。'));
+      }
+    } catch (error) {
+      if (sequence !== state.previewSequence) return;
+      $('files-preview-meta').textContent = '读取失败';
+      showPreviewContent(el('p', 'files-preview-notice', error.message || '无法读取 ChatGPT 附件。'));
+    }
+  }
   function previewText(text, name) {
     if (renderReply && /\.(md|markdown)$/i.test(name)) {
       const container = el('div', 'files-preview-markdown');
@@ -4041,7 +4178,19 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     if (event.key === 'Enter' && event.target instanceof HTMLInputElement) event.preventDefault();
   });
   $('network-form').addEventListener('submit', (event) => { event.preventDefault(); switchClashNode(); });
-  $('thread-search').addEventListener('input', renderThreads);
+  $('thread-search').addEventListener('input', () => {
+    state.chatSearchLimits.clear();
+    if (state.viewKind === 'chat') $('thread-list').scrollTop = 0;
+    renderThreads();
+  });
+  $('thread-list').addEventListener('scroll', (event) => {
+    if (state.viewKind !== 'chat') return;
+    const list = event.currentTarget;
+    list.querySelector('.chat-thread-actions:popover-open')?.hidePopover();
+    if (list.scrollTop > 0 && list.scrollHeight - list.clientHeight - list.scrollTop <= 64) {
+      list.querySelector('.chat-threads-more[data-auto-load]')?.click();
+    }
+  }, { passive: true });
   $('new-section-button').addEventListener('click', () => {
     state.pendingSectionThreadId = null;
     openSectionDialog();
@@ -4083,6 +4232,13 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   $('message-list').addEventListener('click', async event => {
     const artifactButton = event.target.closest('[data-cg-artifact-open]');
     if (artifactButton) { event.preventDefault(); openChatGptArtifact(artifactButton); return; }
+    const sandboxLink = event.target.closest('[data-cg-sandbox]');
+    if (sandboxLink) {
+      event.preventDefault();
+      const message = sandboxLink.closest('[data-message-id]');
+      await openChatGptSandboxFile(sandboxLink.dataset.cgSandbox, message?.dataset.messageId || '');
+      return;
+    }
     if (await handlePreviewLinkClick(event)) return;
     await copyCodeBlock(event);
   });

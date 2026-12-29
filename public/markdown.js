@@ -15,6 +15,40 @@ function replyLink(href, workspace) {
   return target ? { href: target, preview: true } : null;
 }
 
+function validSandboxPath(path) {
+  if (typeof path !== 'string' || !path.startsWith('/mnt/data/')) return false;
+  if (path.endsWith('/') || path.includes('\\') || path.includes('..')) return false;
+  if (/[\x00-\x1f\x7f?#]/.test(path)) return false;
+  const rest = path.slice('/mnt/data/'.length);
+  return rest.length > 0 && rest.split('/').every(segment => segment && segment !== '.' && segment !== '..');
+}
+
+function sandboxFilePath(href) {
+  const value = String(href || '').trim();
+  if (!/^sandbox:/i.test(value)) return null;
+  let path = value.slice('sandbox:'.length);
+  try { path = decodeURIComponent(path); } catch { return null; }
+  return validSandboxPath(path) ? path : null;
+}
+
+function dedentBlockText(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  if (!lines.length) return '';
+  const indents = lines.filter(line => line.trim()).map(line => /^[ \t]*/.exec(line)[0]);
+  if (!indents.length) return lines.join('\n');
+  let common = indents[0];
+  for (const indent of indents) {
+    let i = 0;
+    while (i < common.length && i < indent.length && common[i] === indent[i]) i++;
+    common = common.slice(0, i);
+    if (!common) break;
+  }
+  if (!common) return lines.join('\n');
+  return lines.map(line => (line.startsWith(common) ? line.slice(common.length) : line)).join('\n');
+}
+
 function workspacePath(value, workspace) {
   return workspaceFilePath(value, workspace?.path || '');
 }
@@ -29,6 +63,17 @@ function replyCode(token, workspace) {
 markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
   const token = tokens[index];
   const href = token.attrGet('href');
+  const sandboxPath = sandboxFilePath(href);
+  if (sandboxPath) {
+    const name = sandboxPath.split('/').pop();
+    token.attrs = token.attrs.filter(([name]) => name !== 'href' && name !== 'title');
+    token.attrSet('href', '#');
+    token.attrSet('data-cg-sandbox', sandboxPath);
+    token.attrSet('class', 'cg-file-link');
+    token.attrSet('role', 'button');
+    token.attrSet('aria-label', `打开 ${name}`);
+    return renderer.renderToken(tokens, index, options);
+  }
   const link = replyLink(href, env.workspace);
   if (link) {
     token.attrSet('href', link.href);
@@ -282,7 +327,8 @@ function chatGptChildren(node, context) {
 
 function renderChatGptNode(node, context) {
   if (node.type === 'text') {
-    const text = node.text || '';
+    const rawText = node.text || '';
+    const text = context.inline ? rawText : dedentBlockText(rawText);
     if (!text.trim()) return context.inline ? text : '';
     return context.inline
       ? markdown.renderInline(text, { workspace: context.workspace })

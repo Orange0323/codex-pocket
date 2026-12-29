@@ -252,6 +252,7 @@ class FakeChatGptBridge {
     this.generating = new Set();
     this.calls = [];
     this.cdp = { close: () => {} };
+    this.sandboxFiles = new Map();
   }
   async listThreads() {
     this.calls.push(['listThreads']);
@@ -285,6 +286,12 @@ class FakeChatGptBridge {
     const item = this.threads.get(id); item.meta.archived = archived; item.meta.updatedAt = Date.now(); return item.meta;
   }
   async stop(id) { this.calls.push(['stop', id]); this.running.delete(id); }
+  async resolveSandboxFile(conversationId, messageId, sandboxPath) {
+    this.calls.push(['resolveSandboxFile', conversationId, messageId, sandboxPath]);
+    const file = this.sandboxFiles.get(`${conversationId}|${messageId}|${sandboxPath}`);
+    if (!file) throw Object.assign(new Error('ChatGPT 中已找不到这个附件。'), { status: 404, code: 'CHATGPT_SANDBOX_NOT_FOUND' });
+    return { name: file.name, mime: file.mime, size: file.bytes.length, bytes: Buffer.from(file.bytes) };
+  }
   startTurn(params) {
     this.onEvent = params.onEvent;
     this.calls.push(['startTurn', {
@@ -1068,6 +1075,61 @@ test('file transfers require login and same-origin uploads, preserve bytes, and 
   assert.equal(call.params.collaborationMode.settings.developer_instructions, null);
   const rejected = await fetch(f.origin + '/api/files/download?' + new URLSearchParams({ workspaceId: 'default', path: '../config.json' }), { headers: { Cookie: cookie } });
   assert.equal(rejected.status, 400);
+});
+
+test('ChatGPT sandbox attachments require login, stay scoped to a known chat message, and never leak signed URLs', async t => {
+  const f = await fixture(t);
+  const login = await f.login(); const cookie = login.headers.get('set-cookie').split(';')[0];
+  const threadId = 'cg-sandbox-thread';
+  const messageId = 'msg-file-1';
+  const sandboxPath = '/mnt/data/2612290931_v1_A_request.md';
+  f.cgFake.threads.set(threadId, {
+    meta: { id: threadId, title: '心脏大模型对话定位', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: Date.now() },
+    turns: [],
+  });
+  f.cgFake.sandboxFiles.set(`${threadId}|${messageId}|${sandboxPath}`, {
+    name: '2612290931_v1_A_request.md',
+    mime: 'text/markdown',
+    bytes: Buffer.from('# 任务清单\n\n- 第一项\n', 'utf8'),
+  });
+  const client = await f.connect(cookie);
+  await client.rpc('chatgpt/list');
+  const query = new URLSearchParams({ threadId, messageId, sandboxPath });
+  const endpoint = f.origin + '/api/chatgpt-file?' + query;
+
+  assert.equal((await fetch(endpoint)).status, 401);
+  assert.equal((await fetch(endpoint, { headers: { Cookie: cookie, 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+
+  const preview = await fetch(endpoint, { headers: { Cookie: cookie } });
+  assert.equal(preview.status, 200);
+  const payload = await preview.json();
+  assert.equal(payload.name, '2612290931_v1_A_request.md');
+  assert.equal(payload.mime, 'text/markdown');
+  assert.equal(Buffer.from(payload.base64, 'base64').toString('utf8'), '# 任务清单\n\n- 第一项\n');
+  assert.doesNotMatch(JSON.stringify(payload), /download_url|estuary|accessToken|Bearer/i);
+
+  const chinesePath = '/mnt/data/Heart-VLM-项目与实验介绍-2026-12-28.md';
+  f.cgFake.sandboxFiles.set(`${threadId}|${messageId}|${chinesePath}`, {
+    name: 'Heart-VLM-项目与实验介绍-2026-12-28.md',
+    mime: 'text/plain',
+    bytes: Buffer.from('# 项目介绍\n', 'utf8'),
+  });
+  const chinese = await fetch(f.origin + '/api/chatgpt-file?' + new URLSearchParams({ threadId, messageId, sandboxPath: chinesePath }), { headers: { Cookie: cookie } });
+  assert.equal(chinese.status, 200);
+  assert.equal((await chinese.json()).name, 'Heart-VLM-项目与实验介绍-2026-12-28.md');
+
+  const download = await fetch(endpoint + '&download=1', { headers: { Cookie: cookie } });
+  assert.equal(download.status, 200);
+  assert.match(download.headers.get('content-disposition'), /^attachment;/);
+  assert.equal(download.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(await download.text(), '# 任务清单\n\n- 第一项\n');
+
+  const invalidPath = await fetch(f.origin + '/api/chatgpt-file?' + new URLSearchParams({ threadId, messageId, sandboxPath: '/mnt/data/../secret.txt' }), { headers: { Cookie: cookie } });
+  assert.equal(invalidPath.status, 400);
+  const unknownThread = await fetch(f.origin + '/api/chatgpt-file?' + new URLSearchParams({ threadId: 'missing-thread', messageId, sandboxPath }), { headers: { Cookie: cookie } });
+  assert.equal(unknownThread.status, 404);
+  const missing = await fetch(f.origin + '/api/chatgpt-file?' + new URLSearchParams({ threadId, messageId, sandboxPath: '/mnt/data/not-there.md' }), { headers: { Cookie: cookie } });
+  assert.equal(missing.status, 404);
 });
 
 test('file previews require login and same-origin access, return bounded text and guard binary headers', async t => {

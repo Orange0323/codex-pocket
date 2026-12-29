@@ -1354,3 +1354,32 @@ test('getThread caches parsed history in memory and on disk, invalidates on list
   await first.flushThreadDetailCache();
   await second.flushThreadDetailCache();
 });
+
+test('resolveSandboxFile validates paths, scopes to the referenced message, and decodes attachment bytes', async () => {
+  const bridge = new ChatGptBridge();
+  let captured = '';
+  bridge.callInPage = async (body) => {
+    captured = body;
+    return { name: '2612290931_v1_A_request.md', mime: 'text/markdown', size: 9, base64: Buffer.from('附件内容').toString('base64') };
+  };
+  for (const bad of ['/mnt/data/../secret.txt', '/mnt/data/a\\b.txt', '/etc/passwd', '/mnt/data/', '']) {
+    await assert.rejects(bridge.resolveSandboxFile('c1', 'm1', bad), { code: 'CHATGPT_SANDBOX_INVALID' });
+  }
+  assert.equal(captured, '', 'invalid paths must be rejected before touching the browser page');
+
+  const file = await bridge.resolveSandboxFile('c1', 'm1', '/mnt/data/2612290931_v1_A_request.md');
+  assert.equal(file.name, '2612290931_v1_A_request.md');
+  assert.equal(file.mime, 'text/markdown');
+  assert.equal(file.size, 12);
+  assert.equal(file.bytes.toString('utf8'), '附件内容');
+  assert.match(captured, /POCKET_SANDBOX_NOT_REFERENCED/);
+  assert.match(captured, /\/backend-api\/conversation\/.*\/interpreter\/download\?download_intent=false&sandbox_path=/);
+  assert.match(captured, /const node = detail && detail\.mapping && detail\.mapping\[mid\]/);
+
+  const chinese = await bridge.resolveSandboxFile('c1', 'm1', '/mnt/data/Heart-VLM-项目与实验介绍-2026-12-28.md');
+  assert.equal(chinese.bytes.toString('utf8'), '附件内容');
+  assert.match(captured, /Heart-VLM-项目与实验介绍-2026-12-28\.md/);
+
+  bridge.callInPage = async () => { throw new Error('POCKET_SANDBOX_NOT_REFERENCED'); };
+  await assert.rejects(bridge.resolveSandboxFile('c1', 'm1', '/mnt/data/a.md'), { code: 'CHATGPT_SANDBOX_NOT_REFERENCED', status: 403 });
+});
