@@ -4058,6 +4058,7 @@ html #app-view[data-view-kind="codex"] .chatgpt-icon-button {
 }
 html #app-view[data-view-kind="codex"] .chatgpt-icon-button svg { width: 16px; height: 16px; }
 html #app-view[data-view-kind="codex"] .chatgpt-icon-button:hover:not(:disabled) { background: var(--pocket-fill); color: var(--ink); }
+html #app-view[data-view-kind="chat"] #fast-control { display: none !important; }
 html[data-ui-style="codex"] body .dialog-actions .button.primary {
   background: #0B57D0 !important;
   border-color: #0B57D0 !important;
