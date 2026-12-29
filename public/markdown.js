@@ -2,6 +2,7 @@ export { latestQuestions, readReply, replyText } from './questions.js';
 import MarkdownIt from 'markdown-it';
 import cjkFriendly from 'markdown-it-cjk-friendly';
 import { previewLinkHref, workspaceFilePath, workspaceLinkHref } from './file-preview.js';
+import { createScope, evaluateExpression, evaluateStatements } from './chatgpt-expr.js';
 const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true }).use(cjkFriendly);
 const escapeHtml = markdown.utils.escapeHtml;
 
@@ -146,15 +147,30 @@ function chatGptAttrText(node, name) {
 
 function chatGptAttrBool(node, name) {
   const value = node?.attrs?.[name];
-  return value === true || (typeof value === 'string' && !/^(?:false|0|off)$/i.test(value));
+  return value === true
+    || (typeof value === 'object' && value !== null)
+    || (typeof value === 'string' && !/^(?:false|0|off)$/i.test(value));
 }
 
 function chatGptAttrNumber(node, name, min, max) {
-  const raw = chatGptAttrText(node, name).trim();
-  if (!raw) return null;
-  const value = Number(raw);
+  const raw = node?.attrs?.[name];
+  if (raw === undefined || raw === null || raw === '') return null;
+  const value = typeof raw === 'number' ? raw : Number(String(raw).trim());
   if (!Number.isFinite(value)) return null;
   return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+function resolveChatGptAttrs(attrs, scope) {
+  const resolved = {};
+  for (const [name, value] of Object.entries(attrs || {})) {
+    if (value && typeof value === 'object' && !Array.isArray(value) && 'expression' in value) {
+      const evaluated = evaluateExpression(value.expression, scope);
+      if (evaluated !== undefined) resolved[name] = evaluated;
+    } else {
+      resolved[name] = value;
+    }
+  }
+  return resolved;
 }
 
 function findChatGptTagEnd(text, start) {
@@ -225,7 +241,7 @@ function parseChatGptAttrs(source) {
       else if (inner === 'true' || inner === 'false') attrs[name] = inner === 'true';
       else if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
         attrs[name] = inner[0] === '"' ? (() => { try { return JSON.parse(inner); } catch { return ''; } })() : inner.slice(1, -1);
-      } else attrs[name] = { expression: true };
+      } else attrs[name] = { expression: inner };
       continue;
     }
     const start = i;
@@ -233,6 +249,49 @@ function parseChatGptAttrs(source) {
     attrs[name] = source.slice(start, i);
   }
   return attrs;
+}
+
+function isMarkdownTableLineAt(text, index) {
+  const lineStart = text.lastIndexOf('\n', index - 1) + 1;
+  return text.slice(lineStart, index).trimStart().startsWith('|');
+}
+
+function findSvelteBlockEnd(text, start) {
+  let depth = 0;
+  let quote = '';
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function parseSvelteBlock(raw) {
+  const content = raw.slice(1, -1).trim();
+  if (content.startsWith('#each')) {
+    const rest = content.slice(5).trim();
+    const match = /^([\s\S]+?)\s+as\s+([A-Za-z_$][\w$]*)(?:\s*,\s*([A-Za-z_$][\w$]*))?\s*$/.exec(rest);
+    if (!match) return null;
+    return { kind: 'each', expr: match[1].trim(), item: match[2], index: match[3] || null };
+  }
+  if (content.startsWith('#if')) return { kind: 'if', expr: content.slice(3).trim() };
+  if (content.startsWith(':else if')) return { kind: 'elseIf', expr: content.slice(8).trim() };
+  if (content === ':else') return { kind: 'else' };
+  if (content === '/each') return { kind: 'close', name: 'each' };
+  if (content === '/if') return { kind: 'close', name: 'if' };
+  if (content.startsWith('@body')) return { kind: 'body', source: content.slice(5).trim() };
+  if (content.startsWith('@html')) return { kind: 'html', expr: content.slice(5).trim() };
+  return null;
 }
 
 function tokenizeChatGpt(text) {
@@ -256,6 +315,11 @@ function tokenizeChatGpt(text) {
     if (text[i] === '<') {
       const match = /^<\/?([A-Za-z][A-Za-z0-9:_-]*)/.exec(text.slice(i));
       if (match && CHATGPT_ALL_TAGS.has(match[1])) {
+        if (isMarkdownTableLineAt(text, i)) {
+          hasComponent = true;
+          i++;
+          continue;
+        }
         const closing = text[i + 1] === '/';
         const end = findChatGptTagEnd(text, i);
         if (end > i) {
@@ -273,6 +337,20 @@ function tokenizeChatGpt(text) {
         }
       }
     }
+    if (text[i] === '{') {
+      const end = findSvelteBlockEnd(text, i);
+      if (end > i) {
+        const block = parseSvelteBlock(text.slice(i, end + 1));
+        if (block) {
+          flushText(i);
+          tokens.push({ type: 'block', ...block });
+          hasComponent = true;
+          i = end + 1;
+          textStart = i;
+          continue;
+        }
+      }
+    }
     i++;
   }
   flushText(text.length);
@@ -280,22 +358,48 @@ function tokenizeChatGpt(text) {
 }
 
 function buildChatGptTree(tokens) {
-  const root = { name: 'root', attrs: {}, children: [] };
-  const stack = [root];
+  const root = { type: 'root', name: 'root', attrs: {}, children: [] };
+  const stack = [{ kind: 'root', children: root.children }];
+  const current = () => stack[stack.length - 1];
   for (const token of tokens) {
     if (token.type === 'text') {
-      stack[stack.length - 1].children.push({ type: 'text', text: token.text });
+      current().children.push({ type: 'text', text: token.text });
+      continue;
+    }
+    if (token.type === 'block') {
+      if (token.kind === 'each') {
+        const node = { type: 'each', expr: token.expr, item: token.item, index: token.index, children: [] };
+        current().children.push(node);
+        stack.push({ kind: 'each', children: node.children });
+      } else if (token.kind === 'if') {
+        const node = { type: 'if', branches: [{ expr: token.expr, children: [] }] };
+        current().children.push(node);
+        stack.push({ kind: 'if', node, children: node.branches[0].children });
+      } else if (token.kind === 'elseIf' || token.kind === 'else') {
+        const frame = [...stack].reverse().find(item => item.kind === 'if');
+        if (frame) {
+          const branch = { expr: token.kind === 'elseIf' ? token.expr : null, children: [] };
+          frame.node.branches.push(branch);
+          frame.children = branch.children;
+        }
+      } else if (token.kind === 'close') {
+        for (let i = stack.length - 1; i >= 1; i--) {
+          if (stack[i].kind === token.name) { stack.length = i; break; }
+        }
+      } else if (token.kind === 'body') {
+        current().children.push({ type: 'body', source: token.source });
+      }
       continue;
     }
     if (token.closing) {
       for (let i = stack.length - 1; i >= 1; i--) {
-        if (stack[i].name === token.name) { stack.length = i; break; }
+        if (stack[i].kind === 'tag' && stack[i].name === token.name) { stack.length = i; break; }
       }
       continue;
     }
     const node = { type: 'element', name: token.name, attrs: token.attrs, children: [] };
-    stack[stack.length - 1].children.push(node);
-    if (!token.selfClosing) stack.push(node);
+    current().children.push(node);
+    if (!token.selfClosing) stack.push({ kind: 'tag', name: token.name, children: node.children });
   }
   return root;
 }
@@ -325,90 +429,269 @@ function chatGptChildren(node, context) {
   return (node.children || []).map(child => renderChatGptNode(child, context)).join('');
 }
 
-function renderChatGptNode(node, context) {
-  if (node.type === 'text') {
-    const rawText = node.text || '';
-    const text = context.inline ? rawText : dedentBlockText(rawText);
-    if (!text.trim()) return context.inline ? text : '';
-    return context.inline
-      ? markdown.renderInline(text, { workspace: context.workspace })
-      : markdown.render(text, { workspace: context.workspace });
+function stringifyInterpolated(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try { return JSON.stringify(value); } catch { return ''; }
+}
+
+function substituteInterpolations(text, scope) {
+  const source = String(text || '');
+  let out = '';
+  let i = 0;
+  let inFence = false;
+  while (i < source.length) {
+    if (i === 0 || source[i - 1] === '\n') {
+      const lineEnd = source.indexOf('\n', i);
+      const line = source.slice(i, lineEnd < 0 ? source.length : lineEnd);
+      if (/^\s*```/.test(line)) {
+        inFence = !inFence;
+        out += line;
+        i = lineEnd < 0 ? source.length : lineEnd;
+        continue;
+      }
+    }
+    if (inFence) { out += source[i++]; continue; }
+    if (source[i] === '`') {
+      const end = source.indexOf('`', i + 1);
+      if (end > i) { out += source.slice(i, end + 1); i = end + 1; continue; }
+    }
+    if (source[i] === '{') {
+      const end = findSvelteBlockEnd(source, i);
+      if (end > i) {
+        const content = source.slice(i + 1, end).trim();
+        if (content && !/^[#/:@]/.test(content)) {
+          const value = evaluateExpression(content, scope);
+          if (value !== undefined) {
+            out += stringifyInterpolated(value);
+            i = end + 1;
+            continue;
+          }
+        }
+      }
+    }
+    out += source[i++];
   }
-  const { name, attrs } = node;
+  return out;
+}
+
+function inlineTextClasses(attrs) {
+  const classes = ['cg-text'];
+  const color = String(attrs.color || '');
+  if (color === 'secondary') classes.push('cg-muted');
+  if (color === 'success') classes.push('cg-success');
+  if (color === 'warning') classes.push('cg-warning');
+  if (color === 'danger') classes.push('cg-danger');
+  if (attrs.size === 'sm') classes.push('cg-small');
+  return classes.join(' ');
+}
+
+function iconGlyph(name) {
+  return ({
+    'arrow-right': '→', 'arrow-down': '↓', 'arrow-up': '↑', 'arrow-left': '←',
+    folder: '▸', lock: '🔒', square: '■', check: '✓',
+  })[name] || '';
+}
+
+function protectInlineTableComponents(text) {
+  return String(text || '').split('\n').map(line => {
+    if (!line.trimStart().startsWith('|')) return line;
+    let out = line.replace(/<text\b([^>]*)>([\s\S]*?)<\/text>/g, (_, attrSource, body) => {
+      const attrs = parseChatGptAttrs(attrSource);
+      return `\uE000cgtext:${inlineTextClasses(attrs)}\uE001${body}\uE000/cgtext\uE001`;
+    });
+    out = out.replace(/<badge\b[^>]*>([\s\S]*?)<\/badge>/g, '\uE000cgbadge\uE001$1\uE000/cgbadge\uE001');
+    out = out.replace(/<caption\b[^>]*>([\s\S]*?)<\/caption>/g, '\uE000cgcaption\uE001$1\uE000/cgcaption\uE001');
+    out = out.replace(/<label\b[^>]*>([\s\S]*?)<\/label>/g, '\uE000cglabel\uE001$1\uE000/cglabel\uE001');
+    out = out.replace(/<icon\b([^>]*)\/?\s*>/g, (_, attrSource) => {
+      const attrs = parseChatGptAttrs(attrSource);
+      return `\uE000cgicon:${escapeHtml(iconGlyph(String(attrs.name || '')))}\uE001`;
+    });
+    return out;
+  }).join('\n');
+}
+
+function restoreInlineTableComponents(html) {
+  return String(html || '')
+    .replace(/\uE000cgtext:([a-z0-9 -]*)\uE001/g, '<span class="$1">')
+    .replaceAll('\uE000/cgtext\uE001', '</span>')
+    .replaceAll('\uE000cgbadge\uE001', '<span class="cg-badge">')
+    .replaceAll('\uE000/cgbadge\uE001', '</span>')
+    .replaceAll('\uE000cgcaption\uE001', '<span class="cg-caption">')
+    .replaceAll('\uE000/cgcaption\uE001', '</span>')
+    .replaceAll('\uE000cglabel\uE001', '<span class="cg-label">')
+    .replaceAll('\uE000/cglabel\uE001', '</span>')
+    .replace(/\uE000cgicon:([^\uE001]*)\uE001/g, '<span class="cg-icon" aria-hidden="true">$1</span>');
+}
+
+const SVG_ATTRS = new Set([
+  'viewBox', 'width', 'height', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'cx', 'cy', 'r',
+  'rx', 'ry', 'd', 'points', 'fill', 'fillOpacity', 'fillRule', 'fill-rule', 'stroke',
+  'strokeWidth', 'strokeOpacity', 'strokeDasharray', 'strokeLinecap', 'strokeLinejoin',
+  'opacity', 'transform', 'fontSize', 'fontWeight', 'fontFamily', 'textAnchor',
+  'dominantBaseline', 'clipRule', 'clip-rule', 'markerEnd', 'markerStart', 'id',
+  'defs', 'markerWidth', 'markerHeight', 'refX', 'refY', 'orient', 'preserveAspectRatio',
+]);
+
+function svgAttrName(name) {
+  if (name === 'viewBox' || name === 'preserveAspectRatio') return name;
+  return name.replace(/[A-Z]/g, ch => '-' + ch.toLowerCase());
+}
+
+function renderSvgNode(node, context) {
+  const attrs = resolveChatGptAttrs(node.attrs, context.scope);
+  const parts = [];
+  for (const [key, value] of Object.entries(attrs)) {
+    if (!SVG_ATTRS.has(key) || /^on/i.test(key)) continue;
+    if (value === false || value === null || value === undefined || typeof value === 'object') continue;
+    const name = svgAttrName(key);
+    if (value === true) { parts.push(name); continue; }
+    parts.push(`${name}="${escapeHtml(String(value))}"`);
+  }
+  const suffix = parts.length ? ' ' + parts.join(' ') : '';
+  if (node.name === 'text') {
+    const inner = substituteInterpolations(chatGptPlainText(node), context.scope);
+    return `<text${suffix}>${escapeHtml(inner)}</text>`;
+  }
+  const inner = (node.children || []).map(child => {
+    if (child.type === 'text') return escapeHtml(substituteInterpolations(child.text || '', context.scope));
+    return renderChatGptNode(child, { ...context, svg: true });
+  }).join('');
+  return `<${node.name}${suffix}>${inner}</${node.name}>`;
+}
+
+function renderChatGptNode(node, context) {
+  if (node.type === 'root') return chatGptChildren(node, context);
+  if (node.type === 'text') {
+    const rawText = substituteInterpolations(node.text || '', context.scope);
+    if (context.svg) return escapeHtml(rawText);
+    const text = context.inline ? rawText.replace(/\s*\n\s*/g, ' ') : dedentBlockText(rawText);
+    if (!text.trim()) return context.inline ? text : '';
+    const safeText = protectInlineTableComponents(text);
+    const rendered = context.inline
+      ? markdown.renderInline(safeText, { workspace: context.workspace })
+      : markdown.render(safeText, { workspace: context.workspace });
+    return restoreInlineTableComponents(rendered);
+  }
+  if (node.type === 'body') {
+    evaluateStatements(node.source, context.scope);
+    return '';
+  }
+  if (node.type === 'each') {
+    const value = evaluateExpression(node.expr, context.scope);
+    const items = Array.isArray(value) ? value
+      : (value && typeof value === 'object' && Number.isFinite(Number(value.length)) ? Array.from(value) : []);
+    return items.map((item, index) => {
+      const childScope = createScope(context.scope);
+      childScope[node.item] = item;
+      if (node.index) childScope[node.index] = index;
+      return chatGptChildren(node, { ...context, scope: childScope });
+    }).join('');
+  }
+  if (node.type === 'if') {
+    for (const branch of node.branches) {
+      if (branch.expr === null || evaluateExpression(branch.expr, context.scope)) {
+        return chatGptChildren({ children: branch.children }, context);
+      }
+    }
+    return '';
+  }
+  const { name } = node;
+  const attrs = resolveChatGptAttrs(node.attrs, context.scope);
+  const resolved = { ...node, attrs };
   const childInline = { ...context, inline: true };
   const childBlock = { ...context, inline: false };
-  if (name === 'MemoryCite' || name === 'Cite' || name === 'icon' || CHATGPT_SVG_TAGS.has(name)) return '';
+  if (context.svg && (CHATGPT_SVG_TAGS.has(name) || name === 'text')) return renderSvgNode(node, context);
+  if (name === 'svg') return `<div class="cg-svg">${renderSvgNode(node, context)}</div>`;
+  if (name === 'MemoryCite' || name === 'Cite') return '';
+  if (name === 'icon') {
+    const glyph = iconGlyph(String(attrs.name || ''));
+    return glyph ? `<span class="cg-icon" aria-hidden="true">${escapeHtml(glyph)}</span>` : '';
+  }
   if (name === 'WritingBlock') {
-    const variant = chatGptAttrText(node, 'variant');
-    const body = chatGptChildren(node, childBlock);
+    const variant = chatGptAttrText(resolved, 'variant');
+    const body = chatGptChildren(resolved, childBlock);
     if (variant === 'chat_message') return `<div class="cg-writing-inline">${body}</div>`;
-    const title = chatGptWritingTitle(node);
+    const title = chatGptWritingTitle(resolved);
     return `<div class="cg-writing-artifact"><button type="button" class="cg-writing-card" data-cg-artifact-open aria-label="打开附件：${escapeHtml(title)}"><span class="cg-writing-icon" aria-hidden="true">▤</span><span class="cg-writing-copy"><span class="cg-writing-title">${escapeHtml(title)}</span><span class="cg-writing-hint">ChatGPT 附件</span></span><span class="cg-writing-open" aria-hidden="true">打开 ›</span></button><template class="cg-writing-template"><div class="cg-writing-body">${body}</div></template></div>`;
   }
   if (name === 'Entity') {
-    const value = chatGptAttrText(node, 'value');
-    return escapeHtml(value || chatGptPlainText(node));
+    const value = chatGptAttrText(resolved, 'value');
+    return escapeHtml(value || chatGptPlainText(resolved));
   }
   if (name === 'Link') {
-    const href = chatGptAttrText(node, 'url') || chatGptAttrText(node, 'href');
-    const label = chatGptChildren(node, childInline) || escapeHtml(href);
+    const href = chatGptAttrText(resolved, 'url') || chatGptAttrText(resolved, 'href');
+    const label = chatGptChildren(resolved, childInline) || escapeHtml(href);
     if (/^https?:\/\//i.test(href)) return `<a class="cg-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     return label;
   }
   if (name === 'box' || name === 'card' || name === 'grid' || name === 'grid-item' || name === 'row') {
     const classes = [`cg-${name}`];
-    if (chatGptAttrBool(node, 'border')) classes.push('cg-bordered');
-    if (chatGptAttrText(node, 'background')) classes.push('cg-surface');
-    if (chatGptAttrText(node, 'align') === 'center') classes.push('cg-align-center');
+    if (chatGptAttrBool(resolved, 'border')) classes.push('cg-bordered');
+    if (chatGptAttrText(resolved, 'background')) classes.push('cg-surface');
+    if (chatGptAttrText(resolved, 'align') === 'center') classes.push('cg-align-center');
     if (name === 'grid') {
-      const columns = chatGptAttrNumber(node, 'columns', 1, 4);
+      const columns = chatGptAttrNumber(resolved, 'columns', 1, 4);
       if (columns) classes.push(`cg-cols-${columns}`);
     }
-    if (name === 'box' || name === 'row' || name === 'card') classes.push(...chatGptGapClass(node).trim().split(/\s+/).filter(Boolean));
+    if (name === 'box' || name === 'row' || name === 'card') classes.push(...chatGptGapClass(resolved).trim().split(/\s+/).filter(Boolean));
     if (name === 'box') {
-      const padding = chatGptAttrNumber(node, 'padding', 0, 6);
+      const padding = chatGptAttrNumber(resolved, 'padding', 0, 6);
       if (padding !== null) classes.push(`cg-pad-${padding}`);
-      const radius = chatGptAttrText(node, 'radius');
+      const radius = chatGptAttrText(resolved, 'radius');
       if (['lg', 'xl', 'full'].includes(radius)) classes.push(`cg-radius-${radius}`);
     }
-    return `<div class="${classes.join(' ')}">${chatGptChildren(node, name === 'row' ? childInline : childBlock)}</div>`;
+    return `<div class="${classes.join(' ')}">${chatGptChildren(resolved, name === 'row' ? childInline : childBlock)}</div>`;
   }
   if (name === 'title') {
-    const size = chatGptAttrText(node, 'size');
-    return `<div class="cg-title${size ? ` cg-title-${escapeHtml(size.replace(/[^a-z0-9-]/gi, '').slice(0, 12))}` : ''}">${chatGptChildren(node, childInline)}</div>`;
+    const size = chatGptAttrText(resolved, 'size');
+    return `<div class="cg-title${size ? ` cg-title-${escapeHtml(size.replace(/[^a-z0-9-]/gi, '').slice(0, 12))}` : ''}">${chatGptChildren(resolved, childInline)}</div>`;
   }
-  if (name === 'caption') return `<div class="cg-caption">${chatGptChildren(node, childInline)}</div>`;
-  if (name === 'label') return `<span class="cg-label">${chatGptChildren(node, childInline)}</span>`;
+  if (name === 'caption') return `<div class="cg-caption">${chatGptChildren(resolved, childInline)}</div>`;
+  if (name === 'label') return `<span class="cg-label">${chatGptChildren(resolved, childInline)}</span>`;
   if (name === 'text') {
     const classes = ['cg-text'];
-    if (chatGptAttrText(node, 'color') === 'secondary') classes.push('cg-muted');
-    if (chatGptAttrText(node, 'size') === 'sm') classes.push('cg-small');
-    return `<span class="${classes.join(' ')}">${chatGptChildren(node, childInline)}</span>`;
+    if (chatGptAttrText(resolved, 'color') === 'secondary') classes.push('cg-muted');
+    if (chatGptAttrText(resolved, 'color') === 'success') classes.push('cg-success');
+    if (chatGptAttrText(resolved, 'color') === 'warning') classes.push('cg-warning');
+    if (chatGptAttrText(resolved, 'color') === 'danger') classes.push('cg-danger');
+    if (chatGptAttrText(resolved, 'size') === 'sm') classes.push('cg-small');
+    return `<span class="${classes.join(' ')}">${chatGptChildren(resolved, childInline)}</span>`;
   }
   if (name === 'list') {
-    const tag = chatGptAttrText(node, 'marker') === 'number' ? 'ol' : 'ul';
-    return `<${tag} class="cg-list">${chatGptChildren(node, childBlock)}</${tag}>`;
+    const tag = chatGptAttrText(resolved, 'marker') === 'number' ? 'ol' : 'ul';
+    return `<${tag} class="cg-list">${chatGptChildren(resolved, childBlock)}</${tag}>`;
   }
-  if (name === 'list-item') return `<li class="cg-list-item">${chatGptChildren(node, childInline)}</li>`;
-  if (name === 'badge') return `<span class="cg-badge">${chatGptChildren(node, childInline)}</span>`;
+  if (name === 'list-item') return `<li class="cg-list-item">${chatGptChildren(resolved, childInline)}</li>`;
+  if (name === 'badge') return `<span class="cg-badge">${chatGptChildren(resolved, childInline)}</span>`;
   if (name === 'divider') return '<hr class="cg-divider">';
   if (name === 'spacer') return '<div class="cg-spacer" aria-hidden="true"></div>';
-  if (name === 'radio-group') return `<div class="cg-radio-group">${chatGptChildren(node, childBlock)}</div>`;
+  if (name === 'radio-group') return `<div class="cg-radio-group">${chatGptChildren(resolved, childBlock)}</div>`;
   if (name === 'radio') {
-    const label = chatGptChildren(node, childInline) || escapeHtml(chatGptAttrText(node, 'value'));
+    const label = chatGptChildren(resolved, childInline) || escapeHtml(chatGptAttrText(resolved, 'value'));
     return `<div class="cg-radio"><span class="cg-radio-mark" aria-hidden="true">○</span><span class="cg-radio-label">${label}</span></div>`;
   }
   if (name === 'button') {
-    const label = chatGptChildren(node, childInline) || escapeHtml(chatGptAttrText(node, 'label') || chatGptAttrText(node, 'value'));
+    const label = chatGptChildren(resolved, childInline) || escapeHtml(chatGptAttrText(resolved, 'label') || chatGptAttrText(resolved, 'value'));
     return label ? `<span class="cg-button">${label}</span>` : '';
   }
-  if (name === 'input' || name === 'slider' || name === 'checkbox') {
-    const label = chatGptChildren(node, childInline) || escapeHtml(chatGptAttrText(node, 'label') || chatGptAttrText(node, 'value'));
+  if (name === 'slider') {
+    const min = Number(attrs.min ?? 0);
+    const max = Number(attrs.max ?? 100);
+    const step = Number(attrs.step ?? 1);
+    const value = Number(attrs.value ?? min);
+    const safe = [min, max, step, value].every(Number.isFinite);
+    if (!safe || max <= min) return '';
+    return `<div class="cg-slider"><input type="range" min="${min}" max="${max}" step="${step}" value="${Math.min(max, Math.max(min, value))}" disabled aria-label="滑块"></div>`;
+  }
+  if (name === 'input' || name === 'checkbox') {
+    const label = chatGptChildren(resolved, childInline) || escapeHtml(chatGptAttrText(resolved, 'label') || chatGptAttrText(resolved, 'value'));
     return label ? `<span class="cg-control">${label}</span>` : '';
   }
   if (name === 'Chart') return '<div class="cg-chart-placeholder">图表</div>';
   if (name === 'AsyncImage' || name === 'AsyncImageGroup') return '<span class="cg-image-placeholder">图片</span>';
-  return chatGptChildren(node, context);
+  return chatGptChildren(resolved, context);
 }
 
 export function renderReply(text, workspace) {
@@ -416,7 +699,7 @@ export function renderReply(text, workspace) {
   const parsed = tokenizeChatGpt(source);
   if (!parsed.hasComponent) return markdown.render(source, { workspace });
   const tree = buildChatGptTree(parsed.tokens);
-  return renderChatGptNode(tree, { inline: false, workspace });
+  return renderChatGptNode(tree, { inline: false, workspace, scope: createScope(null) });
 }
 
 let highlightModulePromise = null;

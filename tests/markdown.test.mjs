@@ -185,7 +185,54 @@ test('component-looking markup inside code stays literal and unsupported rich bl
   assert.match(placeholders, /陈龙/);
   assert.match(placeholders, /图表/);
   assert.match(placeholders, /图片/);
-  assert.doesNotMatch(placeholders, /<svg|<path|private\.png|MemoryCite|AsyncImage/);
+  assert.match(placeholders, /<svg><path d="M0 0"><\/path><\/svg>/);
+  assert.doesNotMatch(placeholders, /private\.png|MemoryCite|AsyncImage|\bon\w+\s*=|style=/);
+});
+
+test('ChatGPT table cells keep inline component text inside the table', () => {
+  const html = renderReply([
+    '| 编号 | 事项 | 意见 |',
+    '| --- | --- | --- |',
+    '| ① | Raw Token | <text color="warning">暂缓</text> |',
+    '| ② | 18项预注册 | <text color="success">同意</text> |',
+  ].join('\n'));
+  assert.equal((html.match(/<tr>/g) || []).length, 3);
+  assert.match(html, /<span class="cg-text cg-warning">暂缓<\/span>/);
+  assert.match(html, /<span class="cg-text cg-success">同意<\/span>/);
+  assert.doesNotMatch(html, /&lt;text|\{/);
+});
+
+test('ChatGPT each/if blocks and reactive state render static values', () => {
+  const html = renderReply([
+    '{@body const [samples,setSamples]=DIL.useState(4580)}',
+    '<card gap={3}>',
+    '  <title>资源估算</title>',
+    '  {#each [{n:"甲",v:1},{n:"乙",v:2}] as d,i}',
+    '    <box><caption>{i + 1}. {d.n}</caption><text>{d.v * 10}</text></box>',
+    '  {/each}',
+    '  {#if samples > 1000}<caption>大样本 {samples.toLocaleString()}</caption>{:else}<caption>小样本</caption>{/if}',
+    '</card>',
+  ].join('\n'));
+  assert.doesNotMatch(html, /\{#each|\{@body|\{d\.|\{samples|\{i \+ 1\}/);
+  assert.match(html, /1\. 甲/);
+  assert.match(html, /2\. 乙/);
+  assert.match(html, /10/);
+  assert.match(html, /20/);
+  assert.match(html, /大样本 4,580/);
+});
+
+test('ChatGPT dynamic SVG renders sanitized static markup', () => {
+  const html = renderReply([
+    '<svg viewBox="0 0 100 20" width="100%">',
+    '  {#each [{x:4,c:"#6489bd"},{x:54,c:"#94a3b8"}] as d,i}',
+    '    <rect x={d.x + i} y="2" width="20" height="10" fill={d.c} onclick="alert(1)" />',
+    '  {/each}',
+    '</svg>',
+  ].join('\n'));
+  assert.match(html, /<div class="cg-svg"><svg viewBox="0 0 100 20" width="100%">/);
+  assert.match(html, /<rect x="4" y="2" width="20" height="10" fill="#6489bd"><\/rect>/);
+  assert.match(html, /<rect x="55" y="2" width="20" height="10" fill="#94a3b8"><\/rect>/);
+  assert.doesNotMatch(html, /\bonclick|\{#each|\{d\./);
 });
 
 test('ChatGPT sandbox file links render as interactive file entries instead of indented code blocks', () => {

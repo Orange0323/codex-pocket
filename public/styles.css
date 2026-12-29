@@ -881,6 +881,15 @@ input[type="checkbox"], input[type="radio"] { accent-color: #ddd; }
 .message-body .markdown-align-center { text-align: center; }
 .message-body .markdown-align-right { text-align: right; }
 
+html[data-theme="light"] .message-body strong { color: #0D0D0D; }
+html[data-theme="light"] .message-body :is(h1, h2, h3, h4, h5, h6) { color: #0D0D0D; }
+html[data-theme="light"] .message-body blockquote { border-inline-start-color: #D9D9D9; color: #5D5D5D; }
+html[data-theme="light"] .message-body hr { border-top-color: #E5E5E5; }
+html[data-theme="light"] .message-body :not(pre) > code { border-color: #E2E2E2; background: #F4F4F4; }
+html[data-theme="light"] .message-body .markdown-table { border-color: #E5E5E5; }
+html[data-theme="light"] .message-body :is(th, td) { border-bottom-color: #E8E8E8; }
+html[data-theme="light"] .message-body th { background: #F6F6F6; }
+
 .upload-status:not(:empty) { display: block; margin: 0 4px 6px; color: #bbb; }
 .thread-modes { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 16px; padding: 4px; border: 1px solid var(--line); border-radius: 12px; flex-shrink: 0; }
 .thread-modes button { min-height: 34px; padding: 4px 8px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--muted); }
@@ -3166,6 +3175,15 @@ html[data-ui-style="codex"] body .wordmark-text { font-size: 19px; font-weight: 
 .cg-text { line-height: 1.8; color: var(--ink); }
 .cg-label { color: var(--ink); font-size: 12px; font-weight: 600; line-height: 1.5; }
 .cg-muted { color: var(--muted); } .cg-small { font-size: 12px; }
+.cg-success { color: #16803C; } .cg-warning { color: #9A6700; } .cg-danger { color: #B42318; }
+html[data-theme="dark"] .cg-success { color: #5EC269; }
+html[data-theme="dark"] .cg-warning { color: #E2B04A; }
+html[data-theme="dark"] .cg-danger { color: #FF8A80; }
+.cg-icon { display: inline-block; margin: 0 2px; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.cg-slider { margin: 8px 0; }
+.cg-slider input { width: 100%; accent-color: var(--pocket-action, #2F8DF4); }
+.cg-svg { margin: 10px 0; overflow-x: auto; }
+.cg-svg svg { display: block; max-width: 100%; height: auto; }
 .cg-list { margin: 8px 0 8px 22px; padding: 0; }
 .cg-list-item { margin: 4px 0; line-height: 1.7; }
 .cg-divider { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
@@ -4100,5 +4118,178 @@ html[data-ui-style="codex"] body .dialog-actions .button.primary:hover:not(:disa
   html #app-view[data-view-kind="codex"] .composer > .composer-toolbar {
     order: 4;
     margin-left: auto;
+  }
+}
+
+/* Codex view: Claude Desktop-like quiet execution rail and compact composer. */
+html body #app-view[data-view-kind="codex"] #composer-guidance {
+  display: none !important;
+}
+html body #app-view[data-view-kind="codex"] .tool-item {
+  margin: 0 0 0 40px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  overflow: visible;
+}
+html body #app-view[data-view-kind="codex"] .tool-item + .tool-item {
+  margin-top: -2px !important;
+}
+html body #app-view[data-view-kind="codex"] .tool-item > summary {
+  position: relative;
+  display: block;
+  min-height: 32px;
+  padding: 6px 8px 6px 28px !important;
+  overflow: hidden;
+  border-radius: 8px;
+  color: var(--muted) !important;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  list-style: none;
+}
+html body #app-view[data-view-kind="codex"] .tool-item > summary::-webkit-details-marker {
+  display: none;
+}
+html body #app-view[data-view-kind="codex"] .tool-item > summary::before {
+  content: "›";
+  position: absolute;
+  top: 50%;
+  left: 8px;
+  width: 12px;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1;
+  text-align: center;
+  opacity: .72;
+  transform: translateY(-50%);
+  transition: transform .12s ease;
+}
+html body #app-view[data-view-kind="codex"] .tool-item[open] > summary::before {
+  transform: translateY(-50%) rotate(90deg);
+}
+html body #app-view[data-view-kind="codex"] .tool-item > summary:hover {
+  background: var(--pocket-fill, var(--soft-green));
+  color: var(--ink) !important;
+}
+html body #app-view[data-view-kind="codex"] .tool-item > pre,
+html body #app-view[data-view-kind="codex"] .tool-item > .diff-sections {
+  margin: 2px 0 10px 20px !important;
+  padding: 10px 12px !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 10px !important;
+  background: var(--pocket-fill, var(--paper)) !important;
+  color: var(--ink) !important;
+  font-size: 12px;
+  line-height: 1.65;
+  max-height: 280px;
+  overflow: auto;
+}
+html body #app-view[data-view-kind="codex"] .turn-note {
+  margin: 2px 0 10px 40px !important;
+  font-size: 12px;
+}
+html body #app-view[data-view-kind="codex"] .message + .tool-item {
+  margin-top: 4px !important;
+}
+html body #app-view[data-view-kind="codex"] .tool-item + .message {
+  margin-top: 8px !important;
+}
+
+@media (min-width: 761px) {
+  html body #app-view[data-view-kind="codex"] .composer {
+    gap: 4px 6px !important;
+    padding: 9px 11px 8px !important;
+    border: 1px solid var(--line) !important;
+    border-radius: 20px !important;
+    background: var(--paper) !important;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, .06) !important;
+  }
+  html body #app-view[data-view-kind="codex"] .composer:focus-within {
+    border-color: var(--line-strong, var(--line)) !important;
+    box-shadow: 0 2px 14px rgba(0, 0, 0, .09) !important;
+  }
+  html body #app-view[data-view-kind="codex"] .composer > #attachments:empty,
+  html body #app-view[data-view-kind="codex"] .composer > #upload-status:empty {
+    display: none !important;
+  }
+  html body #app-view[data-view-kind="codex"] .composer > textarea {
+    order: 1;
+    flex: 1 0 100%;
+    min-height: 34px;
+    padding: 4px 5px 2px !important;
+    font-size: 15px !important;
+    line-height: 22px !important;
+  }
+  html body #app-view[data-view-kind="codex"] .composer > #chatgpt-tools-wrap {
+    order: 2;
+    align-self: center;
+  }
+  html body #app-view[data-view-kind="codex"] .composer > #composer-tools {
+    order: 3;
+    flex: 0 1 auto;
+    min-width: 0;
+    gap: 2px 4px !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+  html body #app-view[data-view-kind="codex"] #composer-tools #goal-button {
+    display: none !important;
+  }
+  html body #app-view[data-view-kind="codex"] #composer-tools :is(.text-button, select) {
+    height: 30px;
+    min-height: 30px;
+    padding: 0 5px;
+    border-radius: 8px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  html body #app-view[data-view-kind="codex"] #composer-tools label {
+    min-width: 0;
+  }
+  html body #app-view[data-view-kind="codex"] #composer-tools select {
+    max-width: 104px;
+  }
+  html body #app-view[data-view-kind="codex"] .composer > .composer-toolbar {
+    order: 4;
+    min-width: 0;
+    gap: 4px !important;
+    margin-left: auto !important;
+  }
+  html body #app-view[data-view-kind="codex"] .model-controls {
+    min-width: 0;
+    gap: 0 !important;
+  }
+  html body #app-view[data-view-kind="codex"] .model-controls select {
+    height: 32px;
+    max-width: 190px;
+    padding: 0 5px;
+    font-size: 12px;
+  }
+  html body #app-view[data-view-kind="codex"] .chatgpt-plus-button,
+  html body #app-view[data-view-kind="codex"] .chatgpt-icon-button {
+    width: 32px;
+    height: 32px;
+  }
+  html body #app-view[data-view-kind="codex"] .chatgpt-plus-button svg,
+  html body #app-view[data-view-kind="codex"] .chatgpt-icon-button svg {
+    width: 15px;
+    height: 15px;
+  }
+  html body #app-view[data-view-kind="codex"] .stop-button {
+    height: 32px;
+    padding: 0 10px;
+  }
+  html body #app-view[data-view-kind="codex"] .send-button {
+    width: 32px;
+    height: 32px;
+  }
+  html body #app-view[data-view-kind="codex"] .send-button svg {
+    width: 18px;
+    height: 18px;
   }
 }

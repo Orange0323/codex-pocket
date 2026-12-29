@@ -787,6 +787,9 @@ test('applyChatModelAndPower switches model + power, picks older models via hove
   assert.equal(await b.selectChatModel('gpt-6.2-sol'), true);
   assert.equal(sim.model, 'GPT-6.2 Sol');
   assert.equal(sim.power, 0);
+  assert.equal(b.modelMatchesHeader('gpt-6.2-sol', 'GPT-6.2 Sol', 5), true);
+  assert.equal(b.modelMatchesHeader('gpt-6.2-sol', '6.2 Sol', 5), true);
+  assert.equal(b.modelMatchesHeader('gpt-6.2-sol', 'GPT-6.3 Astra', 5), false);
 });
 
 test('startTurn calls unlocked model+power helper inside its existing UI lock (no nested-lock deadlock)', async () => {
