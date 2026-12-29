@@ -2606,11 +2606,20 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         if (text) rendered.push(text);
       } else if (part.type === 'skill') {
         rendered.push(`[技能] ${part.name || '未命名技能'}`);
-      } else if (part.type === 'image' || part.type === 'localImage') {
-        rendered.push('[图片]');
       }
     }
-    return rendered.join('\n');
+    let text = rendered.join('\n');
+    if (userImageParts(item).length) {
+      const requestMarker = '## My request:';
+      const requestIndex = text.indexOf(requestMarker);
+      if (requestIndex >= 0 && text.slice(0, requestIndex).includes('# Files mentioned by the user:')) {
+        text = text.slice(requestIndex + requestMarker.length).replace(/^\r?\n/, '').trimEnd();
+      }
+    }
+    return text;
+  }
+  function userImageParts(item) {
+    return (item.content || []).filter(part => part && (part.type === 'localImage' || part.type === 'image'));
   }
   function upsertItem(turnId, item) {
     const turn = ensureTurn(turnId);
@@ -3009,7 +3018,8 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     if (item.type === 'imageGeneration' && item.image) return generatedImageNode(`generated:${item.image.name}`, item.image);
     let node = state.nodes.get(key);
     const text = item.type === 'userMessage' ? userText(item) : item.type === 'agentMessage' ? item.text || '' : null;
-    if (text !== null) {
+    const imageParts = item.type === 'userMessage' ? userImageParts(item) : [];
+    if (text !== null || imageParts.length) {
       if (!node) {
         const user = item.type === 'userMessage';
         node = el('article', `message${user ? ' user' : ''}`);
@@ -3035,14 +3045,45 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         });
         labelNode.append(copy);
       }
-      if (node._text !== text) {
+      const renderKey = `${text ?? ''}\u0000${imageParts.length}\u0000${item.id || ''}`;
+      if (node._renderKey !== renderKey) {
         const body = node.querySelector('.message-body');
-        if (item.type === 'userMessage') body.textContent = text;
-        else if (renderReply) {
+        if (item.type === 'userMessage') {
+          body.replaceChildren();
+          if (imageParts.length) {
+            const grid = el('div', 'user-message-images');
+            const threadId = state.selectedId || state.thread?.id || '';
+            imageParts.forEach((_, index) => {
+              const src = '/api/thread-image?' + new URLSearchParams({
+                threadId,
+                itemId: item.id || '',
+                index: String(index),
+              });
+              const link = el('a', 'user-message-image-link');
+              link.href = src;
+              link.target = '_blank';
+              link.rel = 'noopener';
+              const image = el('img', 'user-message-image');
+              image.src = src;
+              image.alt = `用户发送的图片 ${index + 1}`;
+              image.loading = 'lazy';
+              image.decoding = 'async';
+              image.addEventListener('error', () => {
+                link.classList.add('is-error');
+                link.title = '图片文件已不存在或无法读取';
+              });
+              link.append(image);
+              grid.append(link);
+            });
+            body.append(grid);
+          }
+          if (text) body.append(el('div', 'user-message-text', text));
+        } else if (renderReply) {
           const workspace = state.workspaces.find(w => w.id === state.meta?.workspaceId);
           body.innerHTML = renderReply(text, workspace);
           enhanceCodeBlocks?.(body);
         } else body.replaceChildren(el('div', 'markdown-plain', text));
+        node._renderKey = renderKey;
         node._text = text;
       }
       const showChatActions = state.viewKind === 'chat' && item.type === 'agentMessage' && !pendingLabel && turnStatus !== 'inProgress' && Boolean((item.text || '').trim());

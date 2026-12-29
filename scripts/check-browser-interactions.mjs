@@ -11,6 +11,8 @@ import { createGateway } from '../lib/gateway.mjs';
 import { CodexHistory } from '../lib/history.mjs';
 const root = path.resolve(import.meta.dirname, '..');
 const scratch = await mkdtemp(path.join(tmpdir(), 'pocket-browser-check-'));
+const userImagePath = path.join(scratch, 'user-message.png');
+await writeFile(userImagePath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/iQAAAAASUVORK5CYII=', 'base64'));
 const pause = ms => new Promise(r => setTimeout(r, ms));
 const until = async fn => { for (let i = 0; i < 100; i++) { try { const v = await fn(); if (v) return v; } catch {} await pause(100); } throw new Error('Condition timed out'); };
 function contrastAuditInPage() {
@@ -1326,6 +1328,32 @@ try {
   await assertReadable('sections after cleanup');
   assert.deepEqual(errors, [], 'Session sections must not throw client errors');
   console.log(JSON.stringify({ phase: 'codex-session-sections', mobile, created: true, moved: true, collapsed: true, renamed: true, deleted: true, contrastClean: true }));
+
+  // Desktop Codex localImage messages render as real thumbnails, with the generated file header hidden.
+  await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
+  await until(() => evaluate(`document.getElementById('thread-title').textContent.includes('交互验证')`));
+  const imageTurn = {
+    id: 'image-turn',
+    status: 'completed',
+    items: [{
+      id: 'image-user-message',
+      type: 'userMessage',
+      content: [
+        { type: 'text', text: '# Files mentioned by the user:\n\n## codex-clipboard-test.png: C:/tmp/test.png\nImage attachment: true\n\n## My request:\n请看这张图' },
+        { type: 'localImage', path: userImagePath },
+      ],
+    }],
+  };
+  backend.thread.turns.push(imageTurn);
+  backend.emit('notification', { method: 'turn/started', params: { threadId: backend.thread.id, turn: imageTurn } });
+  await until(() => evaluate(`Boolean(document.querySelector('#message-list .user-message-image'))`));
+  const imageMessage = `Array.from(document.querySelectorAll('#message-list .message.user')).find(m=>m.querySelector('.user-message-image'))`;
+  assert.equal(await evaluate(`(${imageMessage})?.querySelector('.user-message-text')?.textContent`), '请看这张图');
+  assert.equal(await evaluate(`(${imageMessage})?.textContent.includes('# Files mentioned by the user:')`), false);
+  await evaluate(`document.querySelector('#message-list .user-message-image').scrollIntoView({ block: 'center' })`);
+  await until(() => evaluate(`document.querySelector('#message-list .user-message-image')?.naturalWidth > 0`));
+  assert.match(await evaluate(`document.querySelector('#message-list .user-message-image').getAttribute('src')`), /\/api\/thread-image\?/);
+  console.log(JSON.stringify({ phase: 'desktop-user-images', mobile, rendered: true, headerHidden: true }));
   console.log(JSON.stringify({ phase: 'submitted', mobile, errors: errors.map(e => e.text) }));
   assert.equal(errors.length, 0);
   }

@@ -1308,6 +1308,53 @@ test('generated images restore from summary history, stream exact PNG bytes and 
   assert.equal((await fetch(traversal, { headers: { Cookie: cookie } })).status, 404);
 });
 
+test('desktop user-message local images stream through the authorized thread-image endpoint', async t => {
+  const f = await fixture(t);
+  const threadId = 'image-thread-1';
+  const imageDir = path.join(f.root, 'user-images');
+  const imagePath = path.join(imageDir, 'photo.png');
+  const textPath = path.join(imageDir, 'not-image.txt');
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/iQAAAAASUVORK5CYII=', 'base64');
+  await mkdir(imageDir, { recursive: true });
+  await writeFile(imagePath, png);
+  await writeFile(textPath, 'not an image');
+  f.backend.threads.set(threadId, {
+    id: threadId,
+    turns: [{
+      id: 'turn-1',
+      status: 'completed',
+      items: [
+        { id: 'msg-images', type: 'userMessage', content: [
+          { type: 'text', text: '看这张图' },
+          { type: 'localImage', path: imagePath },
+          { type: 'localImage', path: imagePath },
+        ] },
+        { id: 'msg-text-file', type: 'userMessage', content: [
+          { type: 'text', text: '不是图片' },
+          { type: 'localImage', path: textPath },
+        ] },
+      ],
+    }],
+  });
+  const cookie = (await f.login()).headers.get('set-cookie').split(';')[0];
+  const url = `${f.origin}/api/thread-image?` + new URLSearchParams({ threadId, itemId: 'msg-images', index: '0' });
+  assert.equal((await fetch(url)).status, 401);
+  assert.equal((await fetch(url, { headers: { Cookie: cookie, 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  const response = await fetch(url, { headers: { Cookie: cookie } });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'image/png');
+  assert.equal(response.headers.get('content-disposition'), 'inline');
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
+  assert.equal((await fetch(url.replace('index=0', 'index=9'), { headers: { Cookie: cookie } })).status, 404);
+  assert.equal((await fetch(url.replace('msg-images', 'missing-item'), { headers: { Cookie: cookie } })).status, 404);
+  const nonImage = `${f.origin}/api/thread-image?` + new URLSearchParams({ threadId, itemId: 'msg-text-file', index: '0' });
+  assert.equal((await fetch(nonImage, { headers: { Cookie: cookie } })).status, 415);
+  await rm(imagePath);
+  const cached = await fetch(url, { headers: { Cookie: cookie } });
+  assert.equal(cached.status, 200);
+  assert.deepEqual(Buffer.from(await cached.arrayBuffer()), png);
+});
+
 test('desktop handoff resumes the same ID with gateway policy and is required again after backend restart', async t => {
   const f = await fixture(t, { historyEnabled: true }); const client = await f.connect(); await client.rpc('bootstrap');
   await assert.rejects(client.rpc('thread/continue', { threadId: 'desktop-1', mode: 'resume' }), /确认/);
