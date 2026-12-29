@@ -216,7 +216,7 @@ const chatGptBridge = {
     ['cg-1|a1|/mnt/data/2612290931_v1_A_request.md', {
       name: '2612290931_v1_A_request.md',
       mime: 'text/markdown',
-      bytes: Buffer.from('# 任务清单\n\n- 第一项\n', 'utf8'),
+      bytes: Buffer.from("---\nproject: Heart-VLM\ntask_id: '2612290931'\n---\n\n# 任务清单\n\n- 第一项\n", 'utf8'),
     }],
   ]),
   async listThreads() { this.calls.push('listThreads'); return [...this.threads.values()].map((x) => ({ ...x.meta })); },
@@ -1029,6 +1029,9 @@ try {
   await until(() => evaluate(`document.getElementById('files-dialog').open && document.getElementById('files-preview-content').textContent.includes('第一项')`), { timeout: 15000 });
   assert.equal(await evaluate(`document.getElementById('files-preview-name').textContent`), '2612290931_v1_A_request.md');
   assert.match(await evaluate(`document.getElementById('files-preview-actions').textContent`), /下载/);
+  assert.equal(await evaluate(`!!document.querySelector('#files-preview-content .files-preview-frontmatter')`), true);
+  assert.equal(await evaluate(`document.querySelector('#files-preview-content .files-preview-frontmatter').textContent.includes('project: Heart-VLM')`), true);
+  assert.equal(await evaluate(`document.querySelector('#files-preview-content .files-preview-markdown-body h1')?.textContent`), '任务清单');
   assert.equal(await evaluate(`document.body.classList.contains('files-side-open')`), !mobile);
   assert.ok(chatGptBridge.calls.some((c) => Array.isArray(c) && c[0] === 'resolveSandboxFile' && c[1] === 'cg-1' && c[2] === 'a1'));
   await evaluate(`document.getElementById('close-files').click()`);

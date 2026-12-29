@@ -409,6 +409,7 @@ body.sidebar-open{overflow:hidden}
 .files-preview-empty{font-size:12px;color:#a9a9a9;margin:18px 4px}
 .files-preview-text{white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.7 Consolas,"SFMono-Regular",monospace;margin:0;color:#ddd}
 .files-preview-markdown{font-size:13px;line-height:1.8;overflow-wrap:anywhere}
+.files-preview-frontmatter{margin:0 0 16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--paper);color:var(--muted);font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 .files-preview-markdown pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .files-preview-image,.files-preview-document{display:block;max-width:100%;max-height:48dvh;object-fit:contain;margin:auto}
 .files-preview-document{width:100%;height:48dvh;border:0;background:#fff}

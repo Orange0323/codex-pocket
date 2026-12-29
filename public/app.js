@@ -3901,8 +3901,17 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     if (renderReply && /\.(md|markdown)$/i.test(name)) {
       const container = el('div', 'files-preview-markdown');
       const workspace = state.workspaces.find(w => w.id === state.meta?.workspaceId);
-      container.innerHTML = renderReply(text, { ...workspace, previewPath: state.previewFile?.path || '' });
-      enhanceCodeBlocks?.(container);
+      const frontMatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(text);
+      if (frontMatter) {
+        container.append(el('pre', 'files-preview-frontmatter', frontMatter[1]));
+        const body = el('div', 'files-preview-markdown-body');
+        body.innerHTML = renderReply(text.slice(frontMatter[0].length), { ...workspace, previewPath: state.previewFile?.path || '' });
+        container.append(body);
+        enhanceCodeBlocks?.(body);
+      } else {
+        container.innerHTML = renderReply(text, { ...workspace, previewPath: state.previewFile?.path || '' });
+        enhanceCodeBlocks?.(container);
+      }
       return container;
     }
     const pre = el('pre', 'files-preview-text', text);
