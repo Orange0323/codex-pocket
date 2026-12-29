@@ -2045,7 +2045,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     const chat = state.viewKind === 'chat' || state.meta?.kind === 'chat';
     $('chatgpt-model-picker').hidden = !chat;
     $('chatgpt-tools-wrap').hidden = false;
-    $('chatgpt-voice-controls').hidden = !chat;
+    $('chatgpt-voice-controls').hidden = false;
     $('native-model-control').hidden = chat;
     $('chatgpt-plus-goal').hidden = chat;
     $('chatgpt-plus-files-label').textContent = chat ? '会话附件' : '工作区文件';

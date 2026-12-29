@@ -12,7 +12,7 @@ import { CodexHistory } from '../lib/history.mjs';
 const root = path.resolve(import.meta.dirname, '..');
 const scratch = await mkdtemp(path.join(tmpdir(), 'pocket-browser-check-'));
 const pause = ms => new Promise(r => setTimeout(r, ms));
-const until = async fn => { for (let i = 0; i < 100; i++) { const v = await fn(); if (v) return v; await pause(100); } throw new Error('Condition timed out'); };
+const until = async fn => { for (let i = 0; i < 100; i++) { try { const v = await fn(); if (v) return v; } catch {} await pause(100); } throw new Error('Condition timed out'); };
 function contrastAuditInPage() {
   const parse = (value) => {
     const match = value.match(/rgba?\(([^)]+)\)/);
@@ -929,7 +929,7 @@ try {
   assert.deepEqual(await readClaudeSidebar(), { radius: '0px', shadow: 'none', activeRadius: '10px', activeBg: 'rgb(51, 45, 39)', marker: 'none' });
   await assertReadable('Claude dark workspace');
   await setUiStyle('codex');
-  assert.deepEqual(await evaluate(`[document.documentElement.dataset.uiStyle, document.documentElement.dataset.theme, getComputedStyle(document.body).backgroundColor]`), ['codex', 'dark', 'rgb(25, 27, 34)']);
+  assert.deepEqual(await evaluate(`[document.documentElement.dataset.uiStyle, document.documentElement.dataset.theme, getComputedStyle(document.body).backgroundColor]`), ['codex', 'dark', 'rgb(0, 0, 0)']);
   await assertReadable('Codex dark workspace');
   await setComposer('/');
   await until(() => evaluate(`!document.getElementById('slash-menu').hidden`));

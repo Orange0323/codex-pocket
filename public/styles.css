@@ -2039,9 +2039,9 @@ html body .brand-mark.small { background: transparent !important; color: #A64D27
 html body .thread-modes { background: #E8DDD3; border-color: transparent; border-radius: 12px; }
 html body .thread-modes button { color: #4A4543; border-radius: 8px; }
 html body .thread-modes button[aria-pressed=true] { color: #1A1A1A; background: #FFFFFF; border-color: transparent; box-shadow: 0 2px 8px rgba(193, 165, 140, .14); }
-html body .search-wrap { background: #FFFFFF !important; border-color: #E8DDD3 !important; border-radius: 12px; }
-html body .search-wrap:focus-within { border-color: #D97757 !important; box-shadow: 0 0 0 3px rgba(217, 119, 87, .1) !important; }
-html body .search-wrap input { color: #1A1A1A; }
+html[data-ui-style="claude"] body .search-wrap { background: #FFFFFF !important; border-color: #E8DDD3 !important; border-radius: 12px; }
+html[data-ui-style="claude"] body .search-wrap:focus-within { border-color: #D97757 !important; box-shadow: 0 0 0 3px rgba(217, 119, 87, .1) !important; }
+html[data-ui-style="claude"] body .search-wrap input { color: #1A1A1A; }
 html body .history-filters select, html body .history-workspace { background: #FFFFFF; color: #4A4543; border-color: #E8DDD3; border-radius: 8px; }
 html body .ownership-switch-button {
   background: #FFFFFF !important;
@@ -2527,39 +2527,39 @@ html[data-theme="dark"] { color-scheme: dark; }
 }
 
 html[data-ui-style="codex"] {
-  --bg: #F6F7FB;
+  --bg: #FFFFFF;
   --paper: #FFFFFF;
-  --sidebar: #EDF0F7;
-  --ink: #1B2436;
-  --muted: #4B566C;
-  --line: #DCE1EB;
-  --line-strong: #A8B3C8;
-  --focus: #365CC4;
-  --pocket-fill: #E2E8F4;
-  --pocket-bubble: #E4EBFA;
-  --pocket-link: #244FAD;
-  --pocket-action: #3156B5;
-  --pocket-action-hover: #23438F;
-  --pocket-error: #A42A24;
-  --pocket-shadow: 0 4px 20px #293C6312;
+  --sidebar: #F9F9F9;
+  --ink: #0D0D0D;
+  --muted: #5D5D5D;
+  --line: #E5E5E5;
+  --line-strong: #C4C4C4;
+  --focus: #2563EB;
+  --pocket-fill: #ECECEC;
+  --pocket-bubble: #E7F0FF;
+  --pocket-link: #0B57D0;
+  --pocket-action: #2F8DF4;
+  --pocket-action-hover: #207AE2;
+  --pocket-error: #B42318;
+  --pocket-shadow: 0 2px 12px rgba(0, 0, 0, .07);
   --font-display: var(--font-body);
 }
 html[data-ui-style="codex"][data-theme="dark"] {
-  --bg: #191B22;
-  --paper: #222630;
-  --sidebar: #20232E;
-  --ink: #F0F3FB;
-  --muted: #BAC3D6;
-  --line: #353D50;
-  --line-strong: #68748C;
-  --focus: #A0B7FF;
-  --pocket-fill: #303A50;
-  --pocket-bubble: #2C3A56;
-  --pocket-link: #AFC6FF;
-  --pocket-action: #3156B5;
-  --pocket-action-hover: #3B60C0;
+  --bg: #000000;
+  --paper: #212121;
+  --sidebar: #000000;
+  --ink: #EDEDED;
+  --muted: #A8A8A8;
+  --line: #2F2F2F;
+  --line-strong: #4A4A4A;
+  --focus: #7AA7FF;
+  --pocket-fill: #212121;
+  --pocket-bubble: #173E76;
+  --pocket-link: #7AB0FF;
+  --pocket-action: #2F8DF4;
+  --pocket-action-hover: #1F7FE0;
   --pocket-error: #FFACA5;
-  --pocket-shadow: 0 4px 20px #00000038;
+  --pocket-shadow: 0 2px 12px rgba(0, 0, 0, .45);
 }
 
 html[data-ui-style="codex"],
@@ -2630,11 +2630,14 @@ html[data-ui-style="codex"] body :is(.file-row.selected, .workspace-option.selec
   background: var(--pocket-fill) !important;
   border-color: var(--line-strong) !important;
 }
-html[data-ui-style="codex"] body :is(#new-thread, #new-thread:hover:not(:disabled)) {
-  background: var(--pocket-fill) !important;
+html[data-ui-style="codex"] body #new-thread {
+  background: transparent !important;
   border-color: transparent !important;
   color: var(--ink) !important;
   box-shadow: none;
+}
+html[data-ui-style="codex"] body #new-thread:hover:not(:disabled) {
+  background: var(--pocket-fill) !important;
 }
 html[data-ui-style="codex"] body :is(.network-icon, .home-symbol, .workspace-count-badge, .shortcut, .slash-option-kind) {
   background: var(--pocket-fill) !important;
@@ -2672,7 +2675,7 @@ html[data-ui-style="codex"] body .message-list { max-width: 762px; }
 html[data-ui-style="codex"] body .message:not(.user) .message-avatar { display: none; }
 html[data-ui-style="codex"] body .message.user .message-body {
   background: var(--pocket-bubble) !important;
-  border: 1px solid var(--line) !important;
+  border: 0 !important;
   border-radius: 18px !important;
 }
 html[data-ui-style="codex"] body .message.user.pending-message .message-body {
@@ -2700,6 +2703,72 @@ html[data-ui-style="codex"] body .files-preview-heading {
   padding: 3px 8px;
   border-radius: 8px;
   background: var(--pocket-fill);
+}
+
+/* ChatGPT Desktop parity: quiet sidebar, flat nav rows, white workspace. */
+html[data-ui-style="codex"] body .sidebar-heading { min-height: 38px; padding: 0 4px; margin-bottom: 2px; }
+html[data-ui-style="codex"] body .wordmark { padding: 3px 6px; }
+html[data-ui-style="codex"] body #new-thread {
+  min-height: 38px;
+  margin: 6px 0 4px;
+  padding: 7px 10px;
+  justify-content: flex-start;
+  border-radius: 10px !important;
+  font-size: 14px;
+  font-weight: 400;
+}
+html[data-ui-style="codex"] body .sidebar .search-wrap {
+  min-height: 36px;
+  margin: 4px 0 6px;
+  padding: 0 10px;
+  border-radius: 10px !important;
+  background: var(--pocket-fill) !important;
+  border-color: transparent !important;
+}
+html[data-ui-style="codex"] body .sidebar .history-filters {
+  background: transparent !important;
+  border-color: transparent !important;
+  gap: 2px;
+}
+html[data-ui-style="codex"] body .sidebar :is(.history-filters select, #sync-history, .history-workspace) {
+  background: transparent !important;
+  border-color: transparent !important;
+  color: var(--muted) !important;
+  font-size: 12px;
+  box-shadow: none !important;
+}
+html[data-ui-style="codex"] body .sidebar :is(.history-filters select, #sync-history, .history-workspace):hover {
+  background: var(--pocket-fill) !important;
+  color: var(--ink) !important;
+}
+html[data-ui-style="codex"] body .section-caption {
+  padding: 8px 8px 6px;
+  font-size: 12px;
+  letter-spacing: 0;
+}
+html[data-ui-style="codex"] body .thread-list { padding: 0 2px 8px; }
+html[data-ui-style="codex"] body .thread-button { border-radius: 10px; }
+html[data-ui-style="codex"] body :is(.network-icon, .home-symbol, .workspace-count-badge) {
+  background: transparent !important;
+  border-color: transparent !important;
+}
+html[data-ui-style="codex"] body .appearance-controls {
+  padding: 8px 2px 2px;
+  border-top: 1px solid var(--line);
+}
+html[data-ui-style="codex"] body .title-group p { display: none; }
+html[data-ui-style="codex"] body .welcome { margin-top: clamp(60px, 16vh, 160px); }
+html[data-ui-style="codex"] body .welcome h2 {
+  font-size: clamp(26px, 3vw, 32px);
+  font-weight: 500;
+  letter-spacing: -.8px;
+}
+html[data-ui-style="codex"] body .starter { border-radius: 14px; box-shadow: none; }
+html[data-ui-style="codex"] body .message-body { font-size: 16px; line-height: 1.75; }
+html[data-ui-style="codex"] body .message.user .message-content { max-width: min(72%, 620px); }
+html[data-ui-style="codex"] body .message.user .message-body {
+  padding: 10px 16px;
+  border-radius: 22px !important;
 }
 
 @media (min-width: 681px) {
@@ -3155,7 +3224,7 @@ html[data-ui-style="codex"] #app-view[data-view-kind="chat"] {
   --chat-line: #E5E5E5;
   --chat-hover: #ECECEC;
   --chat-active: #E9E9E9;
-  --chat-user: #F4F4F4;
+  --chat-user: #E7F0FF;
   --chat-user-ink: #0D0D0D;
   --chat-composer: #FFFFFF;
   --chat-composer-border: #E3E3E3;
@@ -3957,4 +4026,66 @@ html #app-view[data-view-kind="codex"] .stop-button {
   html #app-view[data-view-kind="codex"] #composer:not(.tools-open) > #composer-tools { display: none !important; }
   html #app-view[data-view-kind="codex"] .model-controls { flex: 1; min-width: 0; }
   html #app-view[data-view-kind="codex"] .model-controls select { max-width: 44vw; }
+}
+
+/* ChatGPT Desktop parity: final cascade guards */
+html body #app-view .sidebar .search-wrap {
+  background: var(--pocket-fill) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+html body #app-view .sidebar :is(.history-filters, .history-workspace, #sync-history, .history-filters select) {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+html #app-view[data-view-kind="codex"] .control-divider { display: none !important; }
+html #app-view[data-view-kind="codex"] .composer textarea:is(:focus, :focus-visible) {
+  outline: none !important;
+  box-shadow: none !important;
+}
+html #app-view[data-view-kind="codex"] #chatgpt-voice-controls { display: flex; align-items: center; }
+html #app-view[data-view-kind="codex"] .chatgpt-icon-button {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+}
+html #app-view[data-view-kind="codex"] .chatgpt-icon-button svg { width: 16px; height: 16px; }
+html #app-view[data-view-kind="codex"] .chatgpt-icon-button:hover:not(:disabled) { background: var(--pocket-fill); color: var(--ink); }
+html[data-ui-style="codex"] body .dialog-actions .button.primary {
+  background: #0B57D0 !important;
+  border-color: #0B57D0 !important;
+}
+html[data-ui-style="codex"] body .dialog-actions .button.primary:hover:not(:disabled) {
+  background: #084298 !important;
+  border-color: #084298 !important;
+}
+
+/* Codex Desktop composer: input on the first row, controls on the second row. */
+@media (min-width: 761px) {
+  html #app-view[data-view-kind="codex"] .composer > textarea {
+    order: 1;
+    flex: 1 0 100%;
+    width: 100%;
+    min-height: 40px;
+    padding: 6px 6px 2px;
+  }
+  html #app-view[data-view-kind="codex"] .composer > #chatgpt-tools-wrap { order: 2; }
+  html #app-view[data-view-kind="codex"] .composer > #composer-tools {
+    order: 3;
+    flex: 0 0 auto;
+    width: auto;
+    margin: 0;
+    padding: 0;
+  }
+  html #app-view[data-view-kind="codex"] .composer > .composer-toolbar {
+    order: 4;
+    margin-left: auto;
+  }
 }
