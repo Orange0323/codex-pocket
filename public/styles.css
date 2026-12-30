@@ -4293,3 +4293,10 @@ html body #app-view[data-view-kind="codex"] .tool-item + .message {
     height: 18px;
   }
 }
+
+/* Long conversations: skip layout/paint for off-screen messages so typing
+   in the composer does not force a full-history reflow on every keystroke. */
+#message-list:has(> article.message:nth-of-type(9)) > article.message {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 600px;
+}

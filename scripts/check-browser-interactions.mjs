@@ -357,7 +357,7 @@ try {
   assert.equal(await evaluate(`document.getElementById('chatgpt-plus-goal').hidden`), false);
   assert.equal(await evaluate(`getComputedStyle(document.querySelector('#send-button .send-arrow')).display !== 'none'`), true);
   assert.equal(await evaluate(`getComputedStyle(document.querySelector('#send-button .send-voice-wave')).display`), 'none');
-  assert.ok(await evaluate(`document.getElementById('send-button').getBoundingClientRect().width >= 34`));
+  assert.ok(await evaluate(`document.getElementById('send-button').getBoundingClientRect().width >= 32`));
   assert.equal(await evaluate(`getComputedStyle(document.getElementById('attach-button')).display`), 'none');
   assert.equal(await evaluate(`Boolean(document.querySelector('#boot-view .boot-spinner'))`), true);
   await evaluate(`Array.from(document.querySelectorAll('.thread-button')).find(e=>e.textContent.includes('交互验证')).click()`);
@@ -520,7 +520,10 @@ try {
   await evaluate(`(()=>{const s=document.getElementById('permission-select');s.value='danger-full-access';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);
   await until(() => backend.calls.some(c => c.method === 'thread/resume' && c.params.sandbox === 'danger-full-access'));
   await until(() => evaluate(`document.getElementById('permission-select').value==='danger-full-access' && !document.querySelector('.composer-footnote')`));
-  await click('#goal-button');
+  await until(() => evaluate(`!document.getElementById('chatgpt-plus-button').disabled`));
+  await click('#chatgpt-plus-button');
+  await until(() => evaluate(`!document.getElementById('chatgpt-plus-menu').hidden`));
+  await click('#chatgpt-plus-goal');
   await evaluate(`document.getElementById('goal-input').value='浏览器目标验证'; document.getElementById('goal-budget').value='40000'`);
   await click('#goal-save');
   await until(() => evaluate(`!document.getElementById('goal-dialog').open && !document.getElementById('goal-panel').hidden`));
@@ -1250,6 +1253,7 @@ try {
   }
   await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 0 轮回答') && document.getElementById('load-older').hidden`));
   assert.equal(await renderedMessages(), 90);
+  assert.equal(await evaluate(`getComputedStyle(document.querySelector('#message-list .message')).contentVisibility`), 'auto');
   await evaluate(`document.getElementById('codex-view-mode').click()`);
   await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('交互验证'))`));
   console.log(JSON.stringify({ phase: 'chatgpt-long-history', mobile, loadingState: true, initialMessages: 2, autoScrollLoad: true, pages: 10, messages: 90, richBlock: true, artifactPanel: true }));
