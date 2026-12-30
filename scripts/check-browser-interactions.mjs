@@ -285,7 +285,11 @@ const chatGptBridge = {
       entry.turns[entry.turns.length - 1].status = 'completed';
       entry.turns[entry.turns.length - 1].items.push({ id: 'agent-' + turnId, type: 'agentMessage', text: '流式第一句 完整回答' });
       params.onEvent('item/completed', { threadId: realId, turnId, item: { id: 'agent-' + turnId, type: 'agentMessage', text: '流式第一句 完整回答' } });
-      params.onEvent('chat/thread/refreshed', { threadId: realId, turns: structuredClone(entry.turns), meta: { ...meta, title: params.threadId ? meta.title : 'ChatGPT自动标题' } });
+      params.onEvent('chat/thread/refreshed', {
+        threadId: realId,
+        turn: structuredClone(entry.turns[entry.turns.length - 1]),
+        meta: { ...meta, title: params.threadId ? meta.title : 'ChatGPT自动标题' },
+      });
       self.running.delete(realId);
       params.onEvent('turn/completed', { threadId: realId, turn: { id: entry.turns[entry.turns.length - 1].id, status: 'completed', items: entry.turns[entry.turns.length - 1].items } });
     })();
@@ -301,7 +305,7 @@ const chatGptBridge = {
     const items = [...structuredClone(userItems), { id: 'agent-' + turnId, type: 'agentMessage', text: answer }];
     entry.turns[entry.turns.length - 1] = { id: 'turn-' + turnId, status: 'completed', items };
     params.onEvent('item/completed', { threadId: realId, turnId, item: { id: 'agent-' + turnId, type: 'agentMessage', text: answer } });
-    params.onEvent('chat/thread/refreshed', { threadId: realId, turns: structuredClone(entry.turns), meta });
+    params.onEvent('chat/thread/refreshed', { threadId: realId, turn: structuredClone(entry.turns[entry.turns.length - 1]), meta });
     this.running.delete(realId);
     params.onEvent('turn/completed', { threadId: realId, turn: { id: entry.turns[entry.turns.length - 1].id, status: 'completed', items } });
   },

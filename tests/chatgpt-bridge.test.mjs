@@ -916,6 +916,8 @@ test('startTurn waits through metadata-only async tasks and emits the final repl
   const refreshed = events.findIndex(([method]) => method === 'chat/thread/refreshed');
   const completedIndex = events.findIndex(([method]) => method === 'turn/completed');
   assert.ok(refreshed >= 0 && completedIndex > refreshed);
+  assert.equal(events[refreshed][1].turns, undefined);
+  assert.equal(events[refreshed][1].turn?.status, 'completed');
 });
 
 test('startTurn reports active generation clearly instead of send button unavailable', async () => {

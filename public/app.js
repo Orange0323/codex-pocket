@@ -324,9 +324,16 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         }
         renderThreads(); updateTitle(); updateComposer();
       } else if (message.method === 'chat/threads/changed') {
-        const incoming = Array.isArray(message.params?.threads) ? message.params.threads : [];
-        const localDrafts = state.chatThreads.filter((t) => t.draft && !incoming.some((i) => i.id === t.id));
-        state.chatThreads = [...incoming, ...localDrafts].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        if (Array.isArray(message.params?.threads)) {
+          const incoming = message.params.threads;
+          const localDrafts = state.chatThreads.filter((t) => t.draft && !incoming.some((i) => i.id === t.id));
+          state.chatThreads = [...incoming, ...localDrafts].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        } else {
+          const byId = new Map(state.chatThreads.map((thread) => [thread.id, thread]));
+          for (const id of message.params?.removed || []) byId.delete(id);
+          for (const thread of message.params?.upsert || []) if (thread?.id) byId.set(thread.id, thread);
+          state.chatThreads = [...byId.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        }
         if (state.viewKind !== 'chat') return;
         if (state.meta) {
           state.meta = state.chatThreads.find((t) => t.id === state.selectedId) || state.meta;
@@ -1145,7 +1152,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     state.chatLoading = true;
     if (!silent) { state.chatError = ''; renderThreads(); }
     try {
-      const result = await rpc('chatgpt/list', {}, 60000);
+      const result = await rpc('chatgpt/list', { fresh: !silent }, 60000);
       const drafts = state.chatThreads.filter((t) => t.draft && (t.id === state.selectedId));
       state.chatThreads = [...(result.threads || []), ...drafts.filter((d) => !(result.threads || []).some((t) => t.id === d.id))];
       state.chatModels = Array.isArray(result.models) && result.models.length ? result.models : state.chatModels;
@@ -2638,9 +2645,17 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         state.chatThreads = [params.meta, ...state.chatThreads.filter((t) => t.id !== params.meta.id)];
       }
       if (state.selectedId === params.threadId) {
-        const refreshedTurns = params.turns || [];
-        const lastTurn = refreshedTurns[refreshedTurns.length - 1];
-        state.thread = { id: params.threadId, turns: refreshedTurns };
+        let lastTurn = null;
+        const legacyTurns = Array.isArray(params.turns) ? params.turns : null;
+        if (params.turn?.id) {
+          if (!state.thread || state.thread.id !== params.threadId) state.thread = { id: params.threadId, turns: [] };
+          lastTurn = ensureTurn(params.turn.id);
+          mergeTurn(lastTurn, params.turn);
+        } else if (legacyTurns) {
+          state.thread = { id: params.threadId, turns: legacyTurns };
+          lastTurn = legacyTurns[legacyTurns.length - 1] || null;
+          state.nodes.clear();
+        }
         if (params.meta) {
           const keepModel = state.meta?.model;
           state.meta = { ...state.meta, ...params.meta, model: keepModel || params.meta.model };
@@ -2648,8 +2663,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         }
         state.activeTurnId = lastTurn?.status === 'inProgress' ? lastTurn.id : null;
         state.optimistic = state.optimistic.filter((p) => p.threadId !== params.threadId || p.queuedForChat);
-        state.nodes.clear();
-        renderMessages(true); updateTitle(); renderThreads(); updateComposer();
+        renderMessages(Boolean(legacyTurns)); updateTitle(); renderThreads(); updateComposer();
       }
       return;
     }

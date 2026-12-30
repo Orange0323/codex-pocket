@@ -5,7 +5,7 @@
 
 ## 第一梯队：安全前置项与高频阅读体验
 
-- [ ] **修复 Cloudflare Tunnel 下的登录限流 IP 识别**：当前登录限流使用 `req.socket.remoteAddress`，经本机 `cloudflared` 转发时恒为 `127.0.0.1`，单人多次输错密码可能触发全员 429。仅在确认对端是本机可信回环隧道进程时读取 `CF-Connecting-IP`（并校验格式）作为限流键，直连本地时保持原逻辑。
+- [x] **修复 Cloudflare Tunnel 下的登录限流 IP 识别**：仅在本机回环来源时读取并校验 `CF-Connecting-IP`，登录密码校验改为异步 scrypt，失败记录增加过期清理与容量上限；单测覆盖独立访客限流与直连回退。
 - [x] **接入 `diff2html` 渲染文件变更（Diff 预览）**（已完成，见 `public/diff.js`）：
   - 同时消费 `fileChange.changes`、`item/fileChange/patchUpdated` 与 `turn/diff/updated` 聚合 diff；
   - 为裸 `@@` hunk 补齐 `--- a/<path>` / `+++ b/<path>` 文件头，`add`/`delete` 原文按行补 `+`/`-` 并生成 `/dev/null` 头；
@@ -26,6 +26,9 @@
 - [ ] **协议契约快照与入站参数校验**：使用 `codex app-server generate-json-schema`（draft-07）生成协议 Schema 快照纳入 CI 对比，升级 Codex 时提前发现字段变更；服务端按需引入 `ajv`（仅服务端依赖）收敛浏览器 RPC 入参白名单校验。后端下发给前端的事件保持宽松解析，不因未知新增字段丢弃推送。
 - [ ] **非共享模式下的写锁冲突只读降级**：当 Pocket 未连入共享桥（退回私有 `app-server`）且 `thread/resume` 返回 `already has an active writer` 时，参考 `yunhaoli24/codex-gateway` 的思路降级为只读快照预览并显示明确提示，不自动强抢或创建分支。共享模式仍保持直接读写同一后端。
 - [x] **长会话首屏与滚动分页**：ChatGPT 聊天页首屏仅渲染最近 1 轮，向上滚动自动按 5 轮加载更早历史，并保留“加载更早记录”按钮兜底；附件卡片在桌面右侧面板 / 移动端抽屉展开。
+- [x] **长会话完成事件增量刷新**：ChatGPT 回答完成时仅广播最后变更的 turn，前端增量合并，不再把完整历史重新灌回页面或清空节点缓存。
+- [x] **静态资源安全缓存与预压缩**：公共资源使用内容 ETag/304 与 Brotli/Gzip 预压缩，HTML、API 和私人资源继续 `no-store`。
+- [x] **ChatGPT 列表缓存与增量事件**：列表/模型/项目增加 30 秒服务端缓存与并发合并，手动刷新强制穿透；会话开始、完成、改名、归档仅更新受影响条目。
 - [ ] **RPC 面收敛**：复核前端 WebSocket RPC 白名单，确保高风险后端接口不直接透传给浏览器。
 - [ ] **可选 Web Push 任务完成/审批提醒（`web-push`）**：仅在完成桌面浏览器与 iOS 16.4+ 主屏 PWA 到达率实测后合入。通知文案只写“有任务/审批待处理”（不含命令与文件路径），点击仅打开对应会话页，**绝不提供 URL 一键批准**；文档注明国内 Android Chrome 依赖 FCM、无代理网络下可能收不到系统推送。不引入需要额外 App 和境外 `ntfy.sh` 转发的 ntfy。
 

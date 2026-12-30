@@ -411,6 +411,29 @@ test('password login creates HttpOnly session; wrong password and foreign origin
   assert.ok(!JSON.stringify(await response.json()).includes('correct-test-password'));
 });
 
+test('login rate limiting uses the validated Cloudflare visitor address behind a local tunnel', async t => {
+  const f = await fixture(t);
+  const loginFrom = (address, password = 'wrong-password') => new Promise((resolve, reject) => {
+    const req = request(`${f.origin}/api/login`, {
+      method: 'POST',
+      headers: {
+        Origin: f.origin,
+        'Content-Type': 'application/json',
+        ...(address ? { 'CF-Connecting-IP': address } : {}),
+      },
+    }, response => {
+      response.resume();
+      response.once('end', () => resolve(response.statusCode));
+    });
+    req.once('error', reject);
+    req.end(JSON.stringify({ password }));
+  });
+  for (let i = 0; i < 8; i++) assert.equal(await loginFrom('203.0.113.10'), 401);
+  assert.equal(await loginFrom('203.0.113.10'), 429);
+  assert.equal(await loginFrom('203.0.113.11'), 401);
+  assert.equal(await loginFrom('203.0.113.11', 'correct-test-password'), 200);
+});
+
 test('WebSocket rejects missing authentication and a malicious or missing Origin', async t => {
   const f = await fixture(t);
   const cookie = (await f.login()).headers.get('set-cookie').split(';')[0];
@@ -509,6 +532,21 @@ test('static asset allowlist never exposes private data or configuration', async
   assert.equal(index.headers.get('cache-control'), 'no-store');
   await mkdir(path.join(f.root, 'public', 'fonts'));
   await writeFile(path.join(f.root, 'public', 'fonts', 'pocket-sans-sc-v1.woff2'), 'FONT_ASSET');
+  await writeFile(path.join(f.root, 'public', 'styles.css'), '.pocket-test{display:block}'.repeat(80));
+  const compressedHeaders = await new Promise((resolve, reject) => {
+    const req = request(`${f.origin}/styles.css`, { headers: { 'Accept-Encoding': 'br' } }, response => {
+      response.resume();
+      response.once('end', () => resolve(response.headers));
+    });
+    req.once('error', reject);
+    req.end();
+  });
+  assert.equal(compressedHeaders['content-encoding'], 'br');
+  assert.match(compressedHeaders.vary || '', /Accept-Encoding/i);
+  assert.equal(compressedHeaders['cache-control'], 'public, max-age=0, must-revalidate');
+  assert.ok(compressedHeaders.etag);
+  const cachedStyle = await fetch(`${f.origin}/styles.css`, { headers: { 'If-None-Match': compressedHeaders.etag } });
+  assert.equal(cachedStyle.status, 304);
   const font = await fetch(f.origin + '/fonts/pocket-sans-sc-v1.woff2');
   assert.equal(font.status, 200);
   assert.equal(font.headers.get('content-type'), 'font/woff2');
@@ -2169,6 +2207,11 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   assert.equal(listed.threads[0].projectRoute, 'g-p-test-project-route');
   assert.deepEqual(listed.projects.map((project) => project.name), ['测试项目']);
   assert.ok(listed.models.some((m) => m.model === 'auto'));
+  const listCalls = f.cgFake.calls.filter((call) => call[0] === 'listThreads').length;
+  await client.rpc('chatgpt/list');
+  assert.equal(f.cgFake.calls.filter((call) => call[0] === 'listThreads').length, listCalls);
+  await client.rpc('chatgpt/list', { fresh: true });
+  assert.equal(f.cgFake.calls.filter((call) => call[0] === 'listThreads').length, listCalls + 1);
 
   // Opening an existing ChatGPT thread returns its turns and never resumes Codex.
   const codexCallsBefore = f.backend.calls.length;
@@ -2207,7 +2250,7 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   ];
   f.cgFake.projects[0].shortUrl = 'g-p-test-project-route-v2';
   assert.equal(f.cgFake.threads.get('cg-existing-1').meta.gizmoId, 'g-p-test');
-  const relisted = await client.rpc('chatgpt/list');
+  const relisted = await client.rpc('chatgpt/list', { fresh: true });
   assert.equal(relisted.projects[0].shortUrl, 'g-p-test-project-route-v2');
   assert.equal(relisted.threads.find((thread) => thread.id === 'cg-existing-1').projectRoute, 'g-p-test-project-route-v2');
   const reopenedWithNewRoute = await client.rpc('thread/open', { threadId: 'cg-existing-1', metaSource: 'chatgpt' });
@@ -2229,7 +2272,13 @@ test('ChatGPT chat view lists real conversations, streams replies, isolates Code
   await new Promise((resolve) => setTimeout(resolve, 10));
 
   // Rename and archive round-trip through bridge, never Codex backend.
+  const threadChange = client.event('chat/threads/changed');
   await client.rpc('thread/rename', { threadId: 'cg-existing-1', name: '改名后的 ChatGPT 对话' });
+  const changed = await threadChange;
+  assert.equal(changed.threads, undefined);
+  assert.equal(changed.upsert?.length, 1);
+  assert.equal(changed.upsert[0].id, 'cg-existing-1');
+  assert.equal(changed.upsert[0].title, '改名后的 ChatGPT 对话');
   assert.equal(f.cgFake.threads.get('cg-existing-1').meta.title, '改名后的 ChatGPT 对话');
   await client.rpc('thread/archive', { threadId: 'cg-existing-1' });
   assert.equal(f.cgFake.threads.get('cg-existing-1').meta.archived, true);
