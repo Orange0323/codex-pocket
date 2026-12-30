@@ -1260,6 +1260,8 @@ try {
   }
   await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 0 轮回答') && document.getElementById('load-older').hidden`));
   assert.equal(await renderedMessages(), 90);
+  assert.equal(await evaluate(`getComputedStyle(document.getElementById('messages')).contain`), 'strict');
+  assert.equal(await evaluate(`getComputedStyle(document.getElementById('message-input')).fieldSizing`), 'content');
   assert.equal(await evaluate(`getComputedStyle(document.querySelector('#message-list .message')).contentVisibility`), 'auto');
   assert.notEqual(await evaluate(`getComputedStyle(Array.from(document.querySelectorAll('#message-list .message')).at(-1)).contentVisibility`), 'auto');
   await evaluate(`document.getElementById('codex-view-mode').click()`);

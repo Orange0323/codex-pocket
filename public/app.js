@@ -590,6 +590,23 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     renderOwnershipControls();
     renderSlashMenu();
   }
+  function updateComposerInputState() {
+    const compacting = Boolean(state.selectedId && state.compacting.has(state.selectedId));
+    const chat = state.viewKind === 'chat';
+    const openingChat = chat && Boolean(state.selectedId) && state.openingChatId === state.selectedId;
+    const archived = Boolean(state.selectedId && state.meta?.archived);
+    const steering = Boolean(state.activeTurnId && !state.needsHandoff && !archived);
+    const inputText = $('message-input').value.trim();
+    const hasComposerContent = Boolean(inputText || currentAttachments().length);
+    const chatQueueReady = chat && Boolean(state.activeTurnId) && !state.sending && hasComposerContent;
+    const voiceReady = chat && !steering && !state.sending && !hasComposerContent && !state.activeTurnId;
+    $('send-button').disabled = !canWork() || state.needsHandoff || archived || compacting || openingChat || state.autoContinuing || state.ownershipBusy || (!voiceReady && !hasComposerContent) || state.sending || state.goalBusy || state.permissionSaving || state.creating || state.uploading;
+    $('send-button').classList.toggle('voice-ready', voiceReady);
+    $('send-button').classList.toggle('queue-ready', chatQueueReady);
+    $('send-button').setAttribute('aria-label', voiceReady ? '语音对话' : chatQueueReady ? '加入 ChatGPT 排队' : chat ? '发送消息到 ChatGPT' : steering ? '引导当前任务' : '发送消息');
+    $('send-button').title = chatQueueReady ? '当前回答结束后自动发送' : chat && state.activeTurnId ? 'ChatGPT 正在回答中，可点停止' : steering ? '发送以引导当前任务' : '发送消息';
+    renderSlashMenu();
+  }
   function slashQueryText(value = $('message-input').value) {
     if (!value.startsWith('/') || /\s/.test(value)) return null;
     return value.slice(1);
@@ -664,6 +681,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     const query = slashQueryText(input.value);
     const shouldOpen = query !== null && state.authenticated && state.slashDismissedValue !== input.value;
     if (!shouldOpen) {
+      if (menu.hidden && !menu.childElementCount && input.getAttribute('aria-expanded') === 'false' && !input.hasAttribute('aria-activedescendant')) return;
       state.slashItems = [];
       menu.replaceChildren();
       menu.hidden = true;
@@ -2591,6 +2609,12 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     } else {
       temporary.id = incomingId;
     }
+    const prefix = `${previousId}:`;
+    for (const [key, node] of [...state.nodes]) {
+      if (!key.startsWith(prefix)) continue;
+      state.nodes.delete(key);
+      state.nodes.set(`${incomingId}:${key.slice(prefix.length)}`, node);
+    }
   }
   function mergeTurn(turn, incoming) {
     // Turn notifications and start responses may contain only a subset of the
@@ -2675,7 +2699,9 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         }
         state.activeTurnId = lastTurn?.status === 'inProgress' ? lastTurn.id : null;
         state.optimistic = state.optimistic.filter((p) => p.threadId !== params.threadId || p.queuedForChat);
-        renderMessages(Boolean(legacyTurns)); updateTitle(); renderThreads(); updateComposer();
+        if (legacyTurns) renderMessages(true);
+        else for (const item of lastTurn?.items || []) scheduleRender(lastTurn.id, item.id);
+        updateTitle(); renderThreads(); updateComposer();
       }
       return;
     }
@@ -2750,8 +2776,12 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
           const delivered = (turn.items || []).some((item) => item.type === 'userMessage' && userText(item) === pending.text);
           if (!delivered) pending.notDelivered = true;
         }
-        renderRequests(); renderThreads();
+        renderRequests();
+        if (state.viewKind !== 'chat') renderThreads();
       }
+      for (const item of turn.items || []) scheduleRender(turn.id, item.id);
+      updateComposer();
+      return;
     } else if (method === 'item/started' || method === 'item/completed') {
       upsertItem(params.turnId, params.item);
       if (params.item?.type === 'userMessage') {
@@ -2817,16 +2847,17 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     if (state.renderAll) { renderMessages(); return; }
     const updates = [];
     for (const [key, { turnId, itemId }] of state.dirtyItems) {
-      const item = state.thread?.turns?.find(t => t.id === turnId)?.items?.find(i => i.id === itemId);
+      const turn = state.thread?.turns?.find(t => t.id === turnId);
+      const item = turn?.items?.find(i => i.id === itemId);
       if (!item) continue;
       if (!state.nodes.has(key) || item.type === 'imageGeneration') { renderMessages(); return; }
-      updates.push({ key, item });
+      updates.push({ key, item, turnStatus: turn.status || '' });
     }
     state.dirtyItems.clear();
     if (!updates.length) return;
     const viewport = $('messages');
     const nearBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 100;
-    for (const { key, item } of updates) itemNode(key, item);
+    for (const { key, item, turnStatus } of updates) itemNode(key, item, '', turnStatus);
     if (nearBottom) scrollMessagesToBottom(viewport);
   }
   const toolLabels = { commandExecution: '执行命令', fileChange: '文件更改', turnDiff: '本回合文件变更', mcpToolCall: '工具调用', dynamicToolCall: '工具调用', webSearch: '搜索资料', imageView: '查看图片', imageGeneration: '生成图片', plan: '任务计划', reasoning: '思考过程', collabAgentToolCall: '协作任务', contextCompaction: '整理上下文' };
@@ -3636,7 +3667,13 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       }
     } finally { state.sending = false; renderMessages(); updateComposer(); }
   }
-  function resizeInput() { $('message-input').style.height = 'auto'; $('message-input').style.height = `${Math.min($('message-input').scrollHeight, 160)}px`; }
+  const supportsFieldSizing = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+  function resizeInput() {
+    if (supportsFieldSizing) return;
+    const input = $('message-input');
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
+  }
   async function syncHistory() {
     if (state.historySyncing || !state.ready) return;
     if (state.viewKind === 'chat') { await loadChatGptThreads({ silent: false }); return; }
@@ -4484,7 +4521,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
   $('message-input').addEventListener('input', () => {
     state.slashDismissedValue = null;
     resizeInput();
-    updateComposer();
+    updateComposerInputState();
     if (slashQueryText() !== null) loadSkills(state.selectedId);
   });
   $('message-input').addEventListener('compositionstart', () => { composing = true; });

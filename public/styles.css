@@ -95,7 +95,7 @@ input,textarea,select{color:var(--ink)}
 .thread-lock[aria-checked=true] .thread-lock-thumb{transform:translateX(14px)}
 .thread-lock:disabled{opacity:.45;cursor:not-allowed}
 .connection-banner{font-size:12px;line-height:1.7;padding:10px 26px;background:rgba(36, 36, 36, .62);color:#a9a9a9;border-bottom:1px solid rgba(183, 183, 183, .14)}
-.messages{flex:1;overflow-y:auto;min-height:0;padding:30px max(30px,calc((100% - 850px)/2));scroll-behavior:smooth;scrollbar-width:thin}
+.messages{flex:1;overflow-y:auto;min-height:0;contain:strict;padding:30px max(30px,calc((100% - 850px)/2));scroll-behavior:smooth;scrollbar-width:thin}
 .welcome{max-width:650px;margin:clamp(22px,8vh,100px) auto 45px;text-align:center}
 .welcome-symbol{font-size:62px;font-weight:300;color:#a9a9a9;line-height:1.2;margin-bottom:22px}
 .welcome .eyebrow{font-size:9px;letter-spacing:1.9px}
@@ -134,7 +134,7 @@ input,textarea,select{color:var(--ink)}
 .bottom-area{padding:0 max(30px,calc((100% - 850px)/2)) 19px;flex-shrink:0}
 .composer{background:rgba(36, 36, 36, .62);border:1px solid rgba(183, 183, 183, .14);border-radius:17px;box-shadow:0 4px 14px rgba(5, 5, 5, .26);padding:16px 17px 12px}
 .composer:focus-within{border-color:rgba(183, 183, 183, .14);box-shadow:0 4px 20px rgba(5, 5, 5, .26)}
-.composer textarea{border:0;background:none;resize:none;width:100%;outline:none!important;box-shadow:none;min-height:40px;max-height:160px;font-size:13px;line-height:1.8;display:block;padding:2px}
+.composer textarea{border:0;background:none;resize:none;width:100%;outline:none!important;box-shadow:none;min-height:40px;max-height:160px;field-sizing:content;font-size:13px;line-height:1.8;display:block;padding:2px}
 .composer textarea::placeholder{color:#a9a9a9}
 .composer-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px}
 .model-controls{display:flex;align-items:center;min-width:0;gap:9px}
