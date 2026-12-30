@@ -2581,6 +2581,17 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     turn.items ||= [];
     return turn;
   }
+  function adoptCanonicalTurn(previousId, incomingId) {
+    if (!previousId || previousId === incomingId || !state.thread) return;
+    const turns = state.thread.turns || [];
+    const temporary = turns.find((turn) => turn.id === previousId);
+    if (!temporary) return;
+    if (turns.some((turn) => turn.id === incomingId)) {
+      state.thread.turns = turns.filter((turn) => turn !== temporary);
+    } else {
+      temporary.id = incomingId;
+    }
+  }
   function mergeTurn(turn, incoming) {
     // Turn notifications and start responses may contain only a subset of the
     // items. Keep first-seen order and merge newer versions by item ID.
@@ -2649,6 +2660,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
         const legacyTurns = Array.isArray(params.turns) ? params.turns : null;
         if (params.turn?.id) {
           if (!state.thread || state.thread.id !== params.threadId) state.thread = { id: params.threadId, turns: [] };
+          adoptCanonicalTurn(params.previousTurnId, params.turn.id);
           lastTurn = ensureTurn(params.turn.id);
           mergeTurn(lastTurn, params.turn);
         } else if (legacyTurns) {
@@ -2702,6 +2714,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     if (method === 'turn/started' || method === 'turn/completed') {
       const incoming = params.turn;
       if (!incoming?.id) return;
+      if (method === 'turn/completed') adoptCanonicalTurn(params.previousTurnId, incoming.id);
       const turn = ensureTurn(incoming.id);
       mergeTurn(turn, incoming);
       if (method === 'turn/started' && params.threadId && (params.draftHandoff || params.draftId || state.meta?.draft || state.selectedId === params.threadId)) {

@@ -918,6 +918,8 @@ test('startTurn waits through metadata-only async tasks and emits the final repl
   assert.ok(refreshed >= 0 && completedIndex > refreshed);
   assert.equal(events[refreshed][1].turns, undefined);
   assert.equal(events[refreshed][1].turn?.status, 'completed');
+  assert.equal(events[refreshed][1].previousTurnId, run.turnId);
+  assert.equal(events[completedIndex][1].previousTurnId, run.turnId);
 });
 
 test('startTurn reports active generation clearly instead of send button unavailable', async () => {
@@ -1047,6 +1049,43 @@ test('startTurn never reports success when the final history is still in progres
   const completed = events.find(([method]) => method === 'turn/completed');
   assert.equal(completed?.[1]?.turn?.status, 'failed');
   assert.equal(events.some(([method]) => method === 'chat/thread/refreshed'), false);
+});
+
+test('startTurn accepts a stream-confirmed answer when final history briefly lags in progress', async () => {
+  const convId = '44444444-5555-6666-7777-888888888888';
+  const b = makeMockBridge({
+    convId,
+    sseChunks: [
+      sseLines([
+        { p: '', o: 'add', v: { message: { id: 'a-stream-done', conversation_id: convId, author: { role: 'assistant' }, channel: 'final', content: { content_type: 'text', parts: ['流式回答'] }, status: 'in_progress' } } },
+      ]),
+      sseLines([
+        { p: '/message/content/parts/0', o: 'append', v: '已完成' },
+        { type: 'message_stream_complete', conversation_id: convId },
+      ]),
+    ],
+  });
+  b.refreshAttempts = 2;
+  b.refreshDelayMs = 5;
+  b.getThread = async (id) => ({
+    thread: { id, turns: [{ id: 'turn-stream-done', status: 'inProgress', items: [{ id: 'a-stream-done', type: 'agentMessage', text: '流式回答已完成' }] }] },
+    meta: { id, title: '历史状态延迟', kind: 'chat', chatSource: 'chatgpt', archived: false, updatedAt: Date.now() },
+  });
+  const events = [];
+  const run = b.startTurn({
+    threadId: null,
+    draftId: 'draft-stream-done',
+    text: '流式完成但历史延迟',
+    displayText: '流式完成但历史延迟',
+    onEvent: (method, params) => events.push([method, params]),
+  });
+  await run.readyPromise;
+  await run.promise;
+  const error = events.find(([method]) => method === 'error');
+  assert.equal(error, undefined, 'stream-confirmed completion must not surface a refresh error');
+  const completed = events.find(([method]) => method === 'turn/completed');
+  assert.equal(completed?.[1]?.turn?.status, 'completed');
+  assert.match(completed?.[1]?.turn?.items?.map((item) => item.text || '').join(''), /流式回答已完成/);
 });
 
 test('startTurn rejects readyPromise explicitly and emits error (never fake success with null id) when no conversation id arrives', async () => {

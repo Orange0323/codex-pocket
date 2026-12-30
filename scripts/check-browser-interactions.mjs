@@ -288,10 +288,11 @@ const chatGptBridge = {
       params.onEvent('chat/thread/refreshed', {
         threadId: realId,
         turn: structuredClone(entry.turns[entry.turns.length - 1]),
+        previousTurnId: turnId,
         meta: { ...meta, title: params.threadId ? meta.title : 'ChatGPT自动标题' },
       });
       self.running.delete(realId);
-      params.onEvent('turn/completed', { threadId: realId, turn: { id: entry.turns[entry.turns.length - 1].id, status: 'completed', items: entry.turns[entry.turns.length - 1].items } });
+      params.onEvent('turn/completed', { threadId: realId, turn: { id: entry.turns[entry.turns.length - 1].id, status: 'completed', items: entry.turns[entry.turns.length - 1].items }, previousTurnId: turnId });
     })();
     promise.catch(() => {});
     return { turnId, readyPromise: ready, promise };
@@ -305,9 +306,9 @@ const chatGptBridge = {
     const items = [...structuredClone(userItems), { id: 'agent-' + turnId, type: 'agentMessage', text: answer }];
     entry.turns[entry.turns.length - 1] = { id: 'turn-' + turnId, status: 'completed', items };
     params.onEvent('item/completed', { threadId: realId, turnId, item: { id: 'agent-' + turnId, type: 'agentMessage', text: answer } });
-    params.onEvent('chat/thread/refreshed', { threadId: realId, turn: structuredClone(entry.turns[entry.turns.length - 1]), meta });
+    params.onEvent('chat/thread/refreshed', { threadId: realId, turn: structuredClone(entry.turns[entry.turns.length - 1]), previousTurnId: turnId, meta });
     this.running.delete(realId);
-    params.onEvent('turn/completed', { threadId: realId, turn: { id: entry.turns[entry.turns.length - 1].id, status: 'completed', items } });
+    params.onEvent('turn/completed', { threadId: realId, turn: { id: entry.turns[entry.turns.length - 1].id, status: 'completed', items }, previousTurnId: turnId });
   },
 };
 const gateway = createGateway({ root, dataDir, history, handoffRunner: fakeHandoffRunner, password: 'browser-fixture-password', backend, chatgptBridge: chatGptBridge, config: { host: '127.0.0.1', port: 0, sandbox: 'read-only', defaultModel: 'new-model', defaultEffort: 'ultra', workspaces: [{ id: 'default', name: 'Test', path: scratch }] } });
@@ -1147,6 +1148,8 @@ try {
   const draftHandoffState = await evaluate(`({ title: document.getElementById('thread-title').textContent, hasSending: document.getElementById('messages').textContent.includes('发送中'), hasReply: document.getElementById('messages').textContent.includes('流式第一句 完整回答') })`);
   assert.equal(draftHandoffState.hasSending, false);
   assert.equal(draftHandoffState.hasReply, true);
+  const draftCounts = await evaluate(`(() => { const msgs = [...document.querySelectorAll('#message-list .message')]; return { user: msgs.filter(m => m.textContent.includes('草稿首条消息测试')).length, reply: msgs.filter(m => m.textContent.includes('流式第一句 完整回答')).length }; })()`);
+  assert.deepEqual(draftCounts, { user: 1, reply: 1 }, 'canonical ChatGPT turn must replace the temporary turn instead of duplicating it');
 
   // ChatGPT follow-up while an answer is running: visible queue, survives refresh, auto-sends after completion.
   chatGptBridge.holdNext = true;
