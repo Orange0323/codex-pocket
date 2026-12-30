@@ -4296,7 +4296,7 @@ html body #app-view[data-view-kind="codex"] .tool-item + .message {
 
 /* Long conversations: skip layout/paint for off-screen messages so typing
    in the composer does not force a full-history reflow on every keystroke. */
-#message-list:has(> article.message:nth-of-type(9)) > article.message {
+#message-list:has(> article.message:nth-of-type(9)) > article.message:not(:nth-last-of-type(-n+3)) {
   content-visibility: auto;
   contain-intrinsic-size: auto 600px;
 }

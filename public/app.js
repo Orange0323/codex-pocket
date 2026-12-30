@@ -2790,6 +2790,14 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     if (state.renderTimer || document.hidden) return;
     state.renderTimer = setTimeout(flushMessages, 70);
   }
+  function scrollMessagesToBottom(viewport, pin = false) {
+    viewport.scrollTo({ top: viewport.scrollHeight, behavior: 'instant' });
+    requestAnimationFrame(() => {
+      if (!viewport.isConnected) return;
+      const distance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+      if (pin || distance < 200) viewport.scrollTo({ top: viewport.scrollHeight, behavior: 'instant' });
+    });
+  }
   function flushMessages() {
     state.renderTimer = null;
     if (document.hidden) return;
@@ -2806,7 +2814,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     const viewport = $('messages');
     const nearBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 100;
     for (const { key, item } of updates) itemNode(key, item);
-    if (nearBottom) viewport.scrollTop = viewport.scrollHeight;
+    if (nearBottom) scrollMessagesToBottom(viewport);
   }
   const toolLabels = { commandExecution: '执行命令', fileChange: '文件更改', turnDiff: '本回合文件变更', mcpToolCall: '工具调用', dynamicToolCall: '工具调用', webSearch: '搜索资料', imageView: '查看图片', imageGeneration: '生成图片', plan: '任务计划', reasoning: '思考过程', collabAgentToolCall: '协作任务', contextCompaction: '整理上下文' };
   const diffKindLabels = { add: '新增', delete: '删除', update: '修改' };
@@ -3201,7 +3209,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
     const retained = new Set(children);
     for (const [key, node] of state.nodes) if (!retained.has(node)) state.nodes.delete(key);
     if (forceBottom) olderScrollArmed = false;
-    if (nearBottom || forceBottom) viewport.scrollTop = viewport.scrollHeight;
+    if (nearBottom || forceBottom) scrollMessagesToBottom(viewport, forceBottom);
   }
   function rememberRequestDraft(requestId, questionId, answer) {
     const key = String(requestId);
@@ -3700,7 +3708,7 @@ const { renderReply, latestQuestions, replyText, readReply, enhanceCodeBlocks, l
       const ids = new Set(state.thread.turns.map(t => t.id));
       state.thread.turns = [...result.thread.turns.filter(t => !ids.has(t.id)), ...state.thread.turns];
       state.nextHistoryCursor = result.nextCursor;
-      renderMessages(); viewport.scrollTop = top + viewport.scrollHeight - height;
+      renderMessages(); viewport.scrollTo({ top: top + viewport.scrollHeight - height, behavior: 'instant' });
     } catch (error) { toast(errorMessage(error), true); }
     finally { state.loadingOlder = false; updateComposer(); }
   }

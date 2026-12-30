@@ -2462,6 +2462,47 @@ test('ChatGPT history opens only the newest turn and pages older turns in batche
   await assert.rejects(client.rpc('thread/more', { threadId: 'cg-long', cursor: 'not-a-number' }), /历史分页参数无效/);
 });
 
+test('ChatGPT history pages older turns by character budget instead of a fixed turn count', async t => {
+  const f = await fixture(t);
+  const longTurn = (index, size) => ({
+    id: `cg-turn-${index}`,
+    status: 'completed',
+    items: [
+      { id: `cg-u-${index}`, type: 'userMessage', content: [{ type: 'text', text: '问'.repeat(size) }] },
+      { id: `cg-a-${index}`, type: 'agentMessage', text: '答'.repeat(size) },
+    ],
+  });
+  const turns = Array.from({ length: 7 }, (_, index) => longTurn(index, 3000));
+  f.cgFake.threads.set('cg-long-chars', {
+    meta: { id: 'cg-long-chars', title: '长消息会话', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 9000 },
+    turns,
+  });
+  const client = await f.connect();
+  const first = await client.rpc('thread/open', { threadId: 'cg-long-chars', metaSource: 'chatgpt' });
+  assert.deepEqual(first.thread.turns.map(turn => turn.id), ['cg-turn-6']);
+  assert.equal(first.nextCursor, '6');
+  const page1 = await client.rpc('thread/more', { threadId: 'cg-long-chars', cursor: '6' });
+  assert.deepEqual(page1.thread.turns.map(turn => turn.id), ['cg-turn-4', 'cg-turn-5']);
+  assert.equal(page1.nextCursor, '4');
+  const page2 = await client.rpc('thread/more', { threadId: 'cg-long-chars', cursor: '4' });
+  assert.deepEqual(page2.thread.turns.map(turn => turn.id), ['cg-turn-2', 'cg-turn-3']);
+  assert.equal(page2.nextCursor, '2');
+  const page3 = await client.rpc('thread/more', { threadId: 'cg-long-chars', cursor: '2' });
+  assert.deepEqual(page3.thread.turns.map(turn => turn.id), ['cg-turn-0', 'cg-turn-1']);
+  assert.equal(page3.nextCursor, null);
+
+  const huge = [longTurn(0, 100), longTurn(1, 30000), longTurn(2, 100)];
+  f.cgFake.threads.set('cg-huge-turn', {
+    meta: { id: 'cg-huge-turn', title: '单轮超大', kind: 'chat', chatSource: 'chatgpt', source: 'chatgpt', archived: false, updatedAt: 9000 },
+    turns: huge,
+  });
+  const hugeOpen = await client.rpc('thread/open', { threadId: 'cg-huge-turn', metaSource: 'chatgpt' });
+  assert.deepEqual(hugeOpen.thread.turns.map(turn => turn.id), ['cg-turn-2']);
+  const hugePage = await client.rpc('thread/more', { threadId: 'cg-huge-turn', cursor: '2' });
+  assert.deepEqual(hugePage.thread.turns.map(turn => turn.id), ['cg-turn-1']);
+  assert.equal(hugePage.nextCursor, '1');
+});
+
 test('ChatGPT draft handoff only removes the matching draft and never returns null conversationId on failure', async t => {
   class MultiDraftBridge extends FakeChatGptBridge {
     startTurn(params) {

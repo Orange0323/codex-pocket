@@ -1258,6 +1258,7 @@ try {
   await until(() => evaluate(`document.getElementById('messages').textContent.includes('长对话第 0 轮回答') && document.getElementById('load-older').hidden`));
   assert.equal(await renderedMessages(), 90);
   assert.equal(await evaluate(`getComputedStyle(document.querySelector('#message-list .message')).contentVisibility`), 'auto');
+  assert.notEqual(await evaluate(`getComputedStyle(Array.from(document.querySelectorAll('#message-list .message')).at(-1)).contentVisibility`), 'auto');
   await evaluate(`document.getElementById('codex-view-mode').click()`);
   await until(() => evaluate(`Array.from(document.querySelectorAll('.thread-button')).some(e => e.textContent.includes('交互验证'))`));
   console.log(JSON.stringify({ phase: 'chatgpt-long-history', mobile, loadingState: true, initialMessages: 2, autoScrollLoad: true, pages: 10, messages: 90, richBlock: true, artifactPanel: true }));
