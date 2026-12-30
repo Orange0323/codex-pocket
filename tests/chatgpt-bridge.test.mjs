@@ -792,6 +792,23 @@ test('applyChatModelAndPower switches model + power, picks older models via hove
   assert.equal(b.modelMatchesHeader('gpt-6.2-sol', 'GPT-6.3 Astra', 5), false);
 });
 
+test('openModelMenu waits for the model button while the ChatGPT page is still loading', async () => {
+  const b = new ChatGptBridge({ modelOpenRetries: 3, modelOpenRetryMs: 5 });
+  b.ensureChatGptMode = async () => true;
+  let clicks = 0;
+  b.modelMenuState = async () => clicks >= 3
+    ? { expanded: true, view: 'simple', pill: 'Instant' }
+    : { expanded: false, view: 'closed', pill: '' };
+  b.cdpClickElementByJs = async (expr) => {
+    if (!expr.includes('Select ChatGPT model')) return false;
+    clicks++;
+    return clicks >= 3;
+  };
+  const state = await b.openModelMenu();
+  assert.equal(state.expanded, true);
+  assert.equal(clicks, 3);
+});
+
 test('startTurn calls unlocked model+power helper inside its existing UI lock (no nested-lock deadlock)', async () => {
   const b = makeMockBridge({ convId: '22222222-3333-4444-5555-666666666666', sseChunks: [] });
   let unlockedCalledWith = null;
